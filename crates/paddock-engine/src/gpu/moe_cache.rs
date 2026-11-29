@@ -155,7 +155,7 @@ impl ExpertLayerLayout {
 
 /// Where a fill reads experts from: the device address of each of the six
 /// sections' expert 0, in [`ExpertLayerLayout`] order.
-struct ExpertFillSource([u64; 6]);
+struct ExpertFillSource([[u64; 2]; 3]);
 
 impl ExpertFillSource {
     /// The host-mapped mirrors, read zero-copy over PCIe.
@@ -165,14 +165,71 @@ impl ExpertFillSource {
         up: &HostMappedKq,
         down: &HostMappedKq,
     ) -> Self {
-        let mut src = [0u64; 6];
+        let mut src = [[0u64; 2]; 3];
         for (i, p) in [gate, up, down].into_iter().enumerate() {
             let (sp, _g1) = p.data.device_ptr(&exec.stream);
             let (ssp, _g2) = p.scales.device_ptr(&exec.stream);
-            src[2 * i] = sp;
-            src[2 * i + 1] = ssp;
+            src[i] = [sp, ssp];
         }
         Self(src)
+    }
+}
+
+/// Slot allocations and fill metadata, prepared without a device allocation.
+struct ExpertCachePlan {
+    planes: [ExpertSlotPlane; 3],
+    src: ExpertFillSource,
+    bytes: [u64; 6],
+}
+
+struct ExpertSlotPlane {
+    dims: Vec<usize>,
+    ty: GgmlType,
+    data_bytes: usize,
+    scales_bytes: usize,
+}
+
+struct ExpertFillDescriptors {
+    src: [u64; 6],
+    dst: [u64; 6],
+    bytes: [u64; 6],
+}
+
+impl ExpertCachePlan {
+    fn new(
+        layout: &ExpertLayerLayout,
+        src: ExpertFillSource,
+        slots: usize,
+    ) -> Result<Self, GpuError> {
+        let n_expert = layout.n_expert;
+        if slots == 0 || slots > n_expert {
+            return Err(GpuError::Driver(format!(
+                "expert cache: {slots} slots over {n_expert} experts"
+            )));
+        }
+        Ok(Self {
+            planes: layout.planes.each_ref().map(|p| {
+                let mut dims = p.dims.clone();
+                dims[2] = slots;
+                ExpertSlotPlane {
+                    dims,
+                    ty: p.ty,
+                    data_bytes: p.data_per_expert * slots,
+                    scales_bytes: p.scales_per_expert * slots,
+                }
+            }),
+            src,
+            bytes: layout.strides(),
+        })
+    }
+
+    /// Complete the descriptor order with addresses of the allocated slot planes.
+    fn descriptors(&self, dst: [[u64; 2]; 3]) -> ExpertFillDescriptors {
+        ExpertFillDescriptors {
+            src: std::array::from_fn(|i| self.src.0[i / 2][i % 2]),
+            dst: std::array::from_fn(|i| dst[i / 2][i % 2]),
+            bytes: self.bytes,
+        }
     }
 }
 
@@ -310,33 +367,26 @@ impl GpuExecutor {
         max_rows: usize,
     ) -> Result<ExpertCache, GpuError> {
         let n_expert = layout.n_expert;
-        if slots == 0 || slots > n_expert {
-            return Err(GpuError::Driver(format!(
-                "expert cache: {slots} slots over {n_expert} experts"
-            )));
-        }
-        let bytes = layout.strides();
-        let mut dst = [0u64; 6];
+        let plan = ExpertCachePlan::new(layout, src, slots)?;
+        let mut dst = [[0u64; 2]; 3];
         let mut planes = Vec::with_capacity(3);
-        for (i, p) in layout.planes.iter().enumerate() {
-            let data = self.alloc_u8(p.data_per_expert * slots)?;
-            let scales = self.alloc_u8(p.scales_per_expert * slots)?;
+        for (i, p) in plan.planes.iter().enumerate() {
+            let data = self.alloc_u8(p.data_bytes)?;
+            let scales = self.alloc_u8(p.scales_bytes)?;
             {
                 let (dp, _g3) = data.device_ptr(&self.stream);
                 let (dsp, _g4) = scales.device_ptr(&self.stream);
-                dst[2 * i] = dp;
-                dst[2 * i + 1] = dsp;
+                dst[i] = [dp, dsp];
             }
-            let mut dims = p.dims.clone();
-            dims[2] = slots;
             planes.push(RepackedKQ {
                 data,
                 scales,
-                dims,
+                dims: p.dims.clone(),
                 ty: p.ty,
                 act128: false,
             });
         }
+        let descriptors = plan.descriptors(dst);
         let n_waves = n_expert.div_ceil(slots);
         let down_p = planes.pop().expect("three planes pushed");
         let up_p = planes.pop().expect("three planes pushed");
@@ -365,9 +415,9 @@ impl GpuExecutor {
             n_pairs_w: self.to_device_u32(&[0u32])?,
             rows_w: self.to_device_u32(&vec![0u32; max_rows])?,
             n_rows_w: self.to_device_u32(&[0u32])?,
-            src: src.0,
-            dst,
-            bytes,
+            src: descriptors.src,
+            dst: descriptors.dst,
+            bytes: descriptors.bytes,
         })
     }
 
@@ -619,5 +669,82 @@ mod layout_tests {
             ])
             .is_err()
         );
+    }
+
+    fn layer() -> ExpertLayerLayout {
+        ExpertLayerLayout::new([
+            ExpertPlaneLayout::new(&[256, 640, 8], GgmlType::Q4K, 4096, 768).unwrap(),
+            ExpertPlaneLayout::new(&[512, 320, 8], GgmlType::Q5K, 8192, 1536).unwrap(),
+            ExpertPlaneLayout::new(&[640, 256, 8], GgmlType::Q6K, 2048, 384).unwrap(),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn cache_plan_maps_all_six_fill_descriptors() {
+        let plan = ExpertCachePlan::new(
+            &layer(),
+            ExpertFillSource([[0x1000, 0x2000], [0x3000, 0x4000], [0x5000, 0x6000]]),
+            3,
+        )
+        .unwrap();
+        let desc = plan.descriptors([[0x7000, 0x8000], [0x9000, 0xa000], [0xb000, 0xc000]]);
+        assert_eq!(desc.src, [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000]);
+        assert_eq!(desc.dst, [0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000]);
+        assert_eq!(desc.bytes, [512, 96, 1024, 192, 256, 48]);
+    }
+
+    #[test]
+    fn cache_plan_sizes_partial_and_full_slot_planes() {
+        let layout = layer();
+        for slots in [1, 3, 8] {
+            let plan = ExpertCachePlan::new(&layout, ExpertFillSource([[0; 2]; 3]), slots).unwrap();
+            let sizes = plan
+                .planes
+                .each_ref()
+                .map(|p| [p.data_bytes, p.scales_bytes]);
+            assert_eq!(
+                sizes,
+                [
+                    [512 * slots, 96 * slots],
+                    [1024 * slots, 192 * slots],
+                    [256 * slots, 48 * slots]
+                ]
+            );
+            assert_eq!(plan.planes[0].dims, [256, 640, slots]);
+            assert_eq!(plan.planes[1].dims, [512, 320, slots]);
+            assert_eq!(plan.planes[2].dims, [640, 256, slots]);
+            assert_eq!(
+                plan.planes.each_ref().map(|p| p.ty),
+                [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K]
+            );
+        }
+        assert_eq!(
+            layout.planes[0].dims[2], 8,
+            "the source layout is unchanged"
+        );
+    }
+
+    #[test]
+    fn cache_plan_rejects_slot_counts_outside_the_expert_count() {
+        for slots in [0, 9, usize::MAX] {
+            assert!(matches!(
+                ExpertCachePlan::new(&layer(), ExpertFillSource([[0; 2]; 3]), slots),
+                Err(GpuError::Driver(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn cache_plan_preserves_zero_length_sections() {
+        let layout =
+            ExpertLayerLayout::new([plane(8, 0, 0), plane(8, 0, 0), plane(8, 0, 0)]).unwrap();
+        let plan = ExpertCachePlan::new(&layout, ExpertFillSource([[0; 2]; 3]), 8).unwrap();
+        assert!(
+            plan.planes
+                .iter()
+                .all(|p| p.data_bytes == 0 && p.scales_bytes == 0)
+        );
+        assert_eq!(plan.descriptors([[0; 2]; 3]).bytes, [0; 6]);
     }
 }
