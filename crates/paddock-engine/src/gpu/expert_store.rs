@@ -802,6 +802,28 @@ impl<T: ExpertRecordSource> ExpertRecordSource for Arc<T> {
     }
 }
 
+/// `PADDOCK_STRICT_GATES` read as `tests/common`'s `strict()` reads it
+/// (that module serves the integration tests; the lib's GPU gates cannot
+/// reach it).
+#[cfg(test)]
+pub(super) fn strict_gates() -> bool {
+    matches!(
+        std::env::var("PADDOCK_STRICT_GATES").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+/// A GPU gate input that is missing: a `SKIP:` notice, or the failure under
+/// strict gates, as `tests/common`'s `unavailable` does.
+#[cfg(test)]
+pub(super) fn gate_unavailable(what: &str) {
+    assert!(
+        !strict_gates(),
+        "gate cannot run: {what}\n(PADDOCK_STRICT_GATES is set - a skipped gate counts as failed)"
+    );
+    eprintln!("SKIP: {what}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,25 +1110,41 @@ mod tests {
     /// The writer's GPU gate on a real MoE file: write every layer's experts
     /// from the GGUF, open the artifact against the layouts a fresh repack
     /// gives, read every record (each against its digest), and compare the
-    /// first, middle and last expert of each layer with that repack. Needs
-    /// `PADDOCK_PACK`, `QWEN36_MOE_UD_GGUF` (a k-quant MoE GGUF) and
-    /// `PADDOCK_HEAVY_TESTS=1`, and about the experts' size free in the temp
-    /// dir; a skip is a failure under `PADDOCK_STRICT_GATES=1`.
+    /// first, middle and last expert of each layer with that repack; prints
+    /// the times, peak RSS and the highest VRAM use it sampled. Opt in with
+    /// `PADDOCK_HEAVY_TESTS` (else a skip, also under strict gates, as
+    /// `tests/common`'s `heavy()`); needs `PADDOCK_PACK` and
+    /// `QWEN36_MOE_UD_GGUF` (a k-quant MoE GGUF), missing ones fail under
+    /// `PADDOCK_STRICT_GATES`. The artifact (about 19 GB on the 35B-A3B) goes
+    /// to the temp dir: point `TMPDIR` at an NVMe directory, not a tmpfs.
     #[test]
     fn gpu_the_artifact_written_from_a_gguf_reads_back_as_its_repack() {
-        let var = |k| std::env::var_os(k);
-        let heavy = std::env::var("PADDOCK_HEAVY_TESTS").as_deref() == Ok("1");
-        let (Some(pack), Some(model), true) =
-            (var("PADDOCK_PACK"), var("QWEN36_MOE_UD_GGUF"), heavy)
-        else {
-            let strict = std::env::var("PADDOCK_STRICT_GATES").as_deref() == Ok("1");
-            assert!(
-                !strict,
-                "gate cannot run: PADDOCK_PACK, QWEN36_MOE_UD_GGUF, PADDOCK_HEAVY_TESTS"
-            );
+        if std::env::var_os("PADDOCK_HEAVY_TESTS").is_none() {
+            eprintln!("SKIP: heavy gate (set PADDOCK_HEAVY_TESTS=1 to run it)");
             return;
+        }
+        let var = |k| std::env::var_os(k);
+        let (Some(pack), Some(model)) = (var("PADDOCK_PACK"), var("QWEN36_MOE_UD_GGUF")) else {
+            return gate_unavailable("PADDOCK_PACK and QWEN36_MOE_UD_GGUF");
         };
-        let exec = GpuExecutor::new(0, Path::new(&pack)).expect("executor");
+        let exec = match GpuExecutor::new(0, Path::new(&pack)) {
+            Ok(exec) => exec,
+            Err(e) => return gate_unavailable(&format!("no executor: {e}")),
+        };
+        // VRAM in use, sampled at points of the run (the writer's own peak
+        // falls between samples), and the process's peak RSS
+        let mut vram_max = 0u64;
+        let mut sample = || {
+            if let Ok((free, total)) = cudarc::driver::result::mem_get_info() {
+                vram_max = vram_max.max((total - free) as u64);
+            }
+        };
+        let peak_rss = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let kib = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+            kib.and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        };
+        sample();
         let map = MappedGguf::open(Path::new(&model)).expect("gguf");
         let blocks = (0..).take_while(|i| {
             map.tensor_info(&format!("blk.{i}.attn_norm.weight"))
@@ -1126,6 +1164,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         exec.write_expert_artifact(&map, &names, &path)
             .expect("write");
+        sample();
         let size = std::fs::metadata(&path).expect("written").len();
         eprintln!(
             "wrote {} layers, {:.2} GiB in {:.1} s",
@@ -1157,6 +1196,7 @@ mod tests {
                 samples.push((l, e, want));
             }
             layouts.push(layout);
+            sample();
         }
         let id = expert_identity(&map, &names, exec.pack_version()).expect("identity");
         let s = DiskExpertStore::open(&path, &[0u8; 32], &layouts).err();
@@ -1171,6 +1211,13 @@ mod tests {
             }
         }
         eprintln!("read every record in {:.1} s", t0.elapsed().as_secs_f64());
+        sample();
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "peak RSS {:.2} GiB (VmHWM), VRAM in use at most {:.2} GiB where sampled",
+            peak_rss().map_or(f64::NAN, |k| gib(k << 10)),
+            gib(vram_max)
+        );
         for (l, e, want) in &samples {
             let n = s.read_record(*l, *e, buf.slice_mut()).expect("read");
             assert!(
