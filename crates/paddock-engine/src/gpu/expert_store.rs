@@ -1034,4 +1034,99 @@ mod tests {
         assert!(failing.is_err());
         assert_eq!(calls, 1, "allocation stops at the first refusal");
     }
+
+    /// The writer's GPU gate on a real MoE file: write every layer's experts
+    /// from the GGUF, open the artifact against the layouts a fresh repack
+    /// gives, read every record (each against its digest), and compare the
+    /// first, middle and last expert of each layer with that repack. Needs
+    /// `PADDOCK_PACK`, `QWEN36_MOE_UD_GGUF` (a k-quant MoE GGUF) and
+    /// `PADDOCK_HEAVY_TESTS=1`, and about the experts' size free in the temp
+    /// dir; a skip is a failure under `PADDOCK_STRICT_GATES=1`.
+    #[test]
+    fn gpu_the_artifact_written_from_a_gguf_reads_back_as_its_repack() {
+        let var = |k| std::env::var_os(k);
+        let heavy = std::env::var("PADDOCK_HEAVY_TESTS").as_deref() == Ok("1");
+        let (Some(pack), Some(model), true) =
+            (var("PADDOCK_PACK"), var("QWEN36_MOE_UD_GGUF"), heavy)
+        else {
+            let strict = std::env::var("PADDOCK_STRICT_GATES").as_deref() == Ok("1");
+            assert!(
+                !strict,
+                "gate cannot run: PADDOCK_PACK, QWEN36_MOE_UD_GGUF, PADDOCK_HEAVY_TESTS"
+            );
+            return;
+        };
+        let exec = GpuExecutor::new(0, Path::new(&pack)).expect("executor");
+        let map = MappedGguf::open(Path::new(&model)).expect("gguf");
+        let blocks = (0..).take_while(|i| {
+            map.tensor_info(&format!("blk.{i}.attn_norm.weight"))
+                .is_some()
+        });
+        let names: Vec<String> = blocks
+            .flat_map(|i| ["gate", "up", "down"].map(|p| format!("blk.{i}.ffn_{p}_exps.weight")))
+            .filter(|n| map.tensor_info(n).is_some())
+            .collect();
+        assert!(
+            !names.is_empty() && names.len().is_multiple_of(3),
+            "{} expert tensors",
+            names.len()
+        );
+        let d = dir("gate");
+        let path = d.0.join("experts.pdxa");
+        let t0 = std::time::Instant::now();
+        exec.write_expert_artifact(&map, &names, &path)
+            .expect("write");
+        let size = std::fs::metadata(&path).expect("written").len();
+        eprintln!(
+            "wrote {} layers, {:.2} GiB in {:.1} s",
+            names.len() / 3,
+            size as f64 / (1u64 << 30) as f64,
+            t0.elapsed().as_secs_f64()
+        );
+        let (mut layouts, mut samples) = (Vec::new(), Vec::new());
+        for (l, layer) in names.chunks(3).enumerate() {
+            let repack = |n: &String| {
+                exec.try_repack_kquant(&map, n)
+                    .expect("repack")
+                    .expect("k-quant")
+            };
+            let planes: Vec<_> = layer.iter().map(repack).collect();
+            let seat = |p: &super::super::RepackedKQ| {
+                ExpertPlaneLayout::new(&p.dims, p.ty, p.data.len(), p.scales.len()).expect("plane")
+            };
+            let layout =
+                ExpertLayerLayout::new([seat(&planes[0]), seat(&planes[1]), seat(&planes[2])])
+                    .expect("layer");
+            let (n, per) = (layout.n_expert(), layout.strides().map(|b| b as usize));
+            for e in [0, n / 2, n - 1] {
+                let mut want = Vec::new();
+                for (k, s) in planes.iter().flat_map(|p| [&p.data, &p.scales]).enumerate() {
+                    let view = s.slice(e * per[k]..(e + 1) * per[k]);
+                    want.extend(exec.stream.clone_dtoh(&view).expect("read back"));
+                }
+                samples.push((l, e, want));
+            }
+            layouts.push(layout);
+        }
+        let id = expert_identity(&map, &names, exec.pack_version()).expect("identity");
+        let s = DiskExpertStore::open(&path, &[0u8; 32], &layouts).err();
+        assert!(s.is_some(), "a foreign identity is refused");
+        let s = DiskExpertStore::open(&path, &id, &layouts).expect("opens against the model");
+        let mut buf = staging(&s);
+        let t0 = std::time::Instant::now();
+        for (l, layout) in layouts.iter().enumerate() {
+            for e in 0..layout.n_expert() {
+                s.read_record(l, e, buf.slice_mut())
+                    .expect("a record passes its digest");
+            }
+        }
+        eprintln!("read every record in {:.1} s", t0.elapsed().as_secs_f64());
+        for (l, e, want) in &samples {
+            let n = s.read_record(*l, *e, buf.slice_mut()).expect("read");
+            assert!(
+                buf.slice()[..n] == want[..],
+                "layer {l} expert {e} differs from its repack"
+            );
+        }
+    }
 }
