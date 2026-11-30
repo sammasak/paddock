@@ -364,8 +364,21 @@ nix build .#paddock-runner     # the runner; no CUDA toolkit; runs its tests too
 nix build .#paddock-cuda-pack  # the kernel pack, sm_86, sm_100 and sm_120 (the release set)
 ```
 
-The version comes from `Cargo.toml`. For other GPUs, override `cudaArches` in
-`nix/cuda-pack.nix`, for example `.override { cudaArches = [ "120" ]; }`.
+The runner loads the pack at runtime:
+
+```sh
+./result/bin/paddock-runner --kernel-pack <pack>/lib/paddock/pd-cuda-sm86-sm100-sm120.so
+```
+
+where `<pack>` is the output path of `nix build .#paddock-cuda-pack` (the file
+name follows the arch list). The version comes from `Cargo.toml`. To build the
+pack for other GPUs, override `cudaArches` (`nix/cuda-pack.nix`), from the
+checkout:
+
+```sh
+nix build --impure --expr \
+  '((builtins.getFlake (toString ./.)).packages.x86_64-linux.paddock-cuda-pack.override { cudaArches = [ "120" ]; })'
+```
 
 ## Benchmarking
 

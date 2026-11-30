@@ -14,8 +14,9 @@
       rust-overlay,
     }:
     let
-      # Built on x86_64-linux (the pdfium prebuilt is linux-x64 only); aarch64-linux
-      # is not declared: untested.
+      # x86_64-linux is the supported and tested system. pdfium's prebuilt manifest
+      # and both build scripts also cover aarch64-linux, but it is not declared here:
+      # untested.
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
