@@ -1,7 +1,10 @@
 //! Qwen3.5/3.6 weight load, residency planes, VRAM sizing.
 
 use super::*;
-use crate::gpu::{DeviceTensor, GpuError, GpuExecutor, KvDtype, QuantW, RepackedMxfp4};
+use crate::gpu::{
+    DeviceTensor, ExpertPair, ExpertPlane, GpuError, GpuExecutor, KvDtype, QuantW, RepackedKQ,
+    RepackedMxfp4, RepackedQ8, RoutedExperts,
+};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
 use paddock_kernels::reference::ops::YarnRope;
@@ -25,27 +28,54 @@ fn e4m3_to_f32(b: u8) -> f32 {
     }
 }
 
-/// One routed-expert seat of block `i`: the k-quant plane repacked into
-/// VRAM, or under `[moe_offload]` into device-mapped host memory
-/// (gpu/host_plane.rs) for the slot cache to serve. `None` when the tensor
-/// is not k-quant (the caller's Q8 path) or the pack lacks the k-quant MoE
-/// pair (PADDOCK_NO_MOE_KQ=1 restores the old load error for A/B).
-fn kq_expert_seat(
+/// Block `i`'s routed experts. Under `[moe_offload]` the planes go to
+/// device-mapped host memory (gpu/host_plane.rs) for the slot cache to serve,
+/// when all three are k-quant; otherwise all three stay in VRAM. k-quant
+/// planes stay k-quant (gate and up only as a pair: one fused launch reads
+/// both); a plane that is not k-quant, or a pack without the k-quant MoE pair
+/// (PADDOCK_NO_MOE_KQ=1 restores the old load error for A/B), takes the Q8
+/// path through `qt8`.
+fn routed_experts(
     exec: &GpuExecutor,
     map: &MappedGguf,
     i: usize,
-    name: &str,
-) -> Result<Option<ExpW>, GpuError> {
-    if paddock_models::dev_var_os!("PADDOCK_NO_MOE_KQ").is_some() || !exec.has_kquant_moe() {
-        return Ok(None);
+    qt8: impl Fn(&str) -> Result<RepackedQ8, GpuError>,
+) -> Result<RoutedExperts, GpuError> {
+    const GATE: &str = "ffn_gate_exps.weight";
+    const UP: &str = "ffn_up_exps.weight";
+    const DOWN: &str = "ffn_down_exps.weight";
+    let kq_ok = paddock_models::dev_var_os!("PADDOCK_NO_MOE_KQ").is_none() && exec.has_kquant_moe();
+    let full = |name: &str| format!("blk.{i}.{name}");
+    if kq_ok && crate::gpu::moe_offload().host_mapped() {
+        let host = |name: &str| exec.try_repack_kquant_host_mapped(map, &full(name));
+        if let (Some(gate), Some(up), Some(down)) = (host(GATE)?, host(UP)?, host(DOWN)?) {
+            return Ok(RoutedExperts::HostMapped {
+                gate,
+                up,
+                down,
+                cache: None,
+            });
+        }
     }
-    let full = format!("blk.{i}.{name}");
-    Ok(if crate::gpu::moe_offload().enabled {
-        exec.try_repack_kquant_host_mapped(map, &full)?
-            .map(ExpW::KqHost)
-    } else {
-        exec.try_repack_kquant(map, &full)?.map(ExpW::Kq)
-    })
+    let kq = |name: &str| -> Result<Option<RepackedKQ>, GpuError> {
+        if kq_ok {
+            exec.try_repack_kquant(map, &full(name))
+        } else {
+            Ok(None)
+        }
+    };
+    let gate_up = match (kq(GATE)?, kq(UP)?) {
+        (Some(gate), Some(up)) => ExpertPair::Kq { gate, up },
+        _ => ExpertPair::Q8 {
+            gate: qt8(GATE)?,
+            up: qt8(UP)?,
+        },
+    };
+    let down = match kq(DOWN)? {
+        Some(d) => ExpertPlane::Kq(d),
+        None => ExpertPlane::Q8(qt8(DOWN)?),
+    };
+    Ok(RoutedExperts::Resident { gate_up, down })
 }
 
 impl GpuQwen35 {
@@ -312,17 +342,30 @@ impl GpuQwen35 {
         // charge are exactly the tensors the loader will mirror: k-quant
         // `*_exps` planes of the backbone; Q8 experts and the nextn/MTP
         // experts stay resident and stay charged.
-        let moe_host = crate::gpu::moe_offload().enabled
+        let moe_host = crate::gpu::moe_offload().host_mapped()
             && paddock_models::dev_var_os!("PADDOCK_NO_MOE_KQ").is_none()
             && exec.has_kquant_moe();
         let host_bytes: u64 = if moe_host {
-            map.tensor_infos()
-                .filter(|t| {
-                    t.name.starts_with("blk.")
-                        && t.name.ends_with("_exps.weight")
-                        && crate::gpu::kq_params(t.ggml_type).is_some()
-                })
-                .filter_map(|t| t.byte_size())
+            // per block, as `routed_experts` decides: a block's planes go to
+            // host memory only when all three are k-quant
+            let mut blocks = std::collections::BTreeMap::<&str, (usize, u64)>::new();
+            for t in map.tensor_infos().filter(|t| {
+                t.name.ends_with("_exps.weight") && crate::gpu::kq_params(t.ggml_type).is_some()
+            }) {
+                if let Some(blk) = t
+                    .name
+                    .strip_prefix("blk.")
+                    .and_then(|r| r.split('.').next())
+                {
+                    let e = blocks.entry(blk).or_default();
+                    e.0 += 1;
+                    e.1 += t.byte_size().unwrap_or(0);
+                }
+            }
+            blocks
+                .values()
+                .filter(|(n, _)| *n == 3)
+                .map(|(_, b)| b)
                 .sum()
         } else {
             0
@@ -993,28 +1036,11 @@ impl GpuQwen35 {
                 // per seat. gate and up must agree in residency (one fused
                 // kernel call); down is independent. Q8_0 tensors keep qt8 +
                 // the Q8 sorted family.
-                // Under [moe_offload] the k-quant seats land in host-mapped
-                // memory instead (gpu/host_plane.rs); Q8 seats stay resident.
-                let kq_exp = |name: &str| kq_expert_seat(&exec, map, i, name);
-                let (gate_exps, up_exps) = match (
-                    kq_exp("ffn_gate_exps.weight")?,
-                    kq_exp("ffn_up_exps.weight")?,
-                ) {
-                    (Some(g), Some(u)) => (g, u),
-                    _ => (
-                        ExpW::Q8(qt8("ffn_gate_exps.weight")?),
-                        ExpW::Q8(qt8("ffn_up_exps.weight")?),
-                    ),
-                };
-                let down_exps = match kq_exp("ffn_down_exps.weight")? {
-                    Some(d) => d,
-                    None => ExpW::Q8(qt8("ffn_down_exps.weight")?),
-                };
+                // Under [moe_offload] all-k-quant layers land in host-mapped
+                // memory instead (gpu/host_plane.rs); see `routed_experts`.
                 Ffn::Moe(MoeFfnWeights {
                     router_w: dt("ffn_gate_inp.weight")?,
-                    gate_exps,
-                    up_exps,
-                    down_exps,
+                    experts: routed_experts(&exec, map, i, qt8)?,
                     shexp_gate_inp: dt("ffn_gate_inp_shexp.weight")?,
                     shexp_gate: qt("ffn_gate_shexp.weight")?,
                     shexp_up: qt("ffn_up_shexp.weight")?,
@@ -1023,7 +1049,6 @@ impl GpuQwen35 {
                     up_exps_fp4: None,
                     down_exps_fp4: None,
                     moe_zero_bias: None,
-                    cache: None,
                 })
             } else if let Some(nv) = (|| -> Option<Ffn> {
                 // Checkpoint-exact NVFP4 dense FFN (the qwen3.8
@@ -1909,9 +1934,9 @@ impl GpuQwen35 {
                 // d_ssums scratch for the mu term) but never enter
                 // kq_max_elems - experts are never dequanted whole.
                 Ffn::Moe(m) => {
-                    kq_resident |= m.gate_exps.q8().is_none()
-                        || m.up_exps.q8().is_none()
-                        || m.down_exps.q8().is_none();
+                    kq_resident |= m.experts.gate().q8().is_none()
+                        || m.experts.up().q8().is_none()
+                        || m.experts.down().q8().is_none();
                 }
             }
         }
@@ -1958,26 +1983,9 @@ impl GpuQwen35 {
                     // backbone (k-quant files ship k-quant nextn experts too;
                     // the spec paths pin sorted_ok=false, so kq seats ride
                     // the token-batched pair there anyway).
-                    let kq_exp = |name: &str| kq_expert_seat(&exec, map, i, name);
-                    let (gate_exps, up_exps) = match (
-                        kq_exp("ffn_gate_exps.weight")?,
-                        kq_exp("ffn_up_exps.weight")?,
-                    ) {
-                        (Some(g), Some(u)) => (g, u),
-                        _ => (
-                            ExpW::Q8(qt8("ffn_gate_exps.weight")?),
-                            ExpW::Q8(qt8("ffn_up_exps.weight")?),
-                        ),
-                    };
-                    let down_exps = match kq_exp("ffn_down_exps.weight")? {
-                        Some(d) => d,
-                        None => ExpW::Q8(qt8("ffn_down_exps.weight")?),
-                    };
                     Ffn::Moe(MoeFfnWeights {
                         router_w: dt("ffn_gate_inp.weight")?,
-                        gate_exps,
-                        up_exps,
-                        down_exps,
+                        experts: routed_experts(&exec, map, i, qt8)?,
                         shexp_gate_inp: dt("ffn_gate_inp_shexp.weight")?,
                         shexp_gate: qt("ffn_gate_shexp.weight")?,
                         shexp_up: qt("ffn_up_shexp.weight")?,
@@ -1986,7 +1994,6 @@ impl GpuQwen35 {
                         up_exps_fp4: None,
                         down_exps_fp4: None,
                         moe_zero_bias: None,
-                        cache: None,
                     })
                 } else {
                     Ffn::Dense {
@@ -2465,9 +2472,11 @@ impl GpuQwen35 {
                     // from Q8 seats - k-quant seats skip (they'd double-
                     // requant; the kq opt-in targets decode, not the fp4
                     // prefill lever).
-                    let (Some(g8), Some(u8_), Some(d8)) =
-                        (m.gate_exps.q8(), m.up_exps.q8(), m.down_exps.q8())
-                    else {
+                    let (Some(g8), Some(u8_), Some(d8)) = (
+                        m.experts.gate().q8(),
+                        m.experts.up().q8(),
+                        m.experts.down().q8(),
+                    ) else {
                         continue;
                     };
                     let g = exec.q8_0_to_mxfp4(g8)?;

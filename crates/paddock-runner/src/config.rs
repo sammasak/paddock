@@ -26,8 +26,9 @@ pub struct KvOffload {
 /// `[moe_offload]` - MoE expert offload: the routed-expert planes of a MoE
 /// model live in page-locked host RAM the GPU reads over PCIe, with a VRAM
 /// slot cache of the hot experts sized from what the KV plan leaves. Lets a
-/// model whose experts do not fit the card serve at cache-hit speed; only
-/// k-quant expert seats offload today. `vram_gb` caps the slot cache (unset =
+/// model whose experts do not fit the card serve at cache-hit speed; a layer
+/// offloads when all three of its expert planes are k-quant. `vram_gb` caps
+/// the slot cache (unset =
 /// auto: everything the plan leaves). Lower `max_ctx` / `max_batch` to give
 /// the cache more room.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -35,6 +36,32 @@ pub struct KvOffload {
 pub struct MoeOffload {
     pub enabled: bool,
     pub vram_gb: Option<f64>,
+}
+
+/// `[moe_offload]` resolved ([`Config::expert_offload`]): where a MoE model's
+/// routed experts are served from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExpertBacking {
+    /// In VRAM with the rest of the model (`enabled = false`).
+    Resident,
+    /// In device-mapped host memory behind the VRAM slot cache, capped at
+    /// `vram_gb` when set.
+    HostMapped { vram_gb: Option<f64> },
+}
+
+impl ExpertBacking {
+    /// The engine's value for `gpu::set_moe_offload`.
+    pub fn engine_cfg(self) -> paddock_engine::gpu::MoeOffloadCfg {
+        use paddock_engine::gpu::OffloadBacking;
+        paddock_engine::gpu::MoeOffloadCfg {
+            backing: match self {
+                ExpertBacking::Resident => OffloadBacking::Off,
+                ExpertBacking::HostMapped { vram_gb } => OffloadBacking::HostMapped {
+                    vram_bytes: vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
+                },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -531,6 +558,32 @@ impl Config {
         }
     }
 
+    /// `[moe_offload]` resolved, or the startup error naming the key that is
+    /// ignored or contradicts another.
+    pub fn expert_offload(&self) -> Result<ExpertBacking, String> {
+        let mo = &self.moe_offload;
+        if let Some(g) = mo.vram_gb
+            && !(g.is_finite() && g > 0.0)
+        {
+            return Err(format!(
+                "[moe_offload] vram_gb = {g} is not a positive number of GiB: set it above 0, or \
+                 drop it to let the slot cache take what the KV plan leaves"
+            ));
+        }
+        match (mo.enabled, mo.vram_gb) {
+            (true, _) if self.device == "metal" => {
+                Err("[moe_offload] enabled: Metal MoE expert offload is not implemented".into())
+            }
+            (true, vram_gb) => Ok(ExpertBacking::HostMapped { vram_gb }),
+            (false, Some(_)) => Err(
+                "[moe_offload] vram_gb is set but enabled = false: experts stay VRAM-resident \
+                 and a model that does not fit will be refused. Set enabled = true, or drop vram_gb"
+                    .into(),
+            ),
+            (false, None) => Ok(ExpertBacking::Resident),
+        }
+    }
+
     /// The resolved web-search provider config, if a usable provider + key are
     /// declared. Unknown provider names are a loud None with a warning - a
     /// typo'd provider must not silently disable a declared capability.
@@ -860,6 +913,55 @@ fn bad_env(name: &'static str, value: &str) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn moe(toml: &str) -> Result<ExpertBacking, String> {
+        toml::from_str::<Config>(toml)
+            .expect("parse")
+            .expert_offload()
+    }
+
+    #[test]
+    fn expert_offload_parses_each_backing() {
+        assert_eq!(moe(""), Ok(ExpertBacking::Resident));
+        assert_eq!(
+            moe("[moe_offload]\nenabled = true\n"),
+            Ok(ExpertBacking::HostMapped { vram_gb: None })
+        );
+        assert_eq!(
+            moe("[moe_offload]\nenabled = true\nvram_gb = 4.0\n"),
+            Ok(ExpertBacking::HostMapped { vram_gb: Some(4.0) })
+        );
+        let cfg = ExpertBacking::HostMapped { vram_gb: Some(4.0) }.engine_cfg();
+        assert_eq!(cfg.vram_bytes(), Some(4 << 30));
+        assert!(!ExpertBacking::Resident.engine_cfg().host_mapped());
+    }
+
+    #[test]
+    fn a_cap_without_offload_is_refused_naming_the_keys() {
+        let e = moe("[moe_offload]\nvram_gb = 4.0\n").unwrap_err();
+        assert!(
+            e.contains("vram_gb") && e.contains("enabled = false"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_cap_that_is_not_a_positive_size_is_refused() {
+        for v in ["0.0", "-1.0", "nan", "inf"] {
+            let e = moe(&format!("[moe_offload]\nenabled = true\nvram_gb = {v}\n")).unwrap_err();
+            assert!(e.contains("vram_gb"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn expert_offload_on_metal_is_refused() {
+        let e = moe("device = \"metal\"\n[moe_offload]\nenabled = true\n").unwrap_err();
+        assert!(
+            e.contains("[moe_offload] enabled") && e.contains("Metal"),
+            "{e}"
+        );
+        assert_eq!(moe("device = \"metal\"\n"), Ok(ExpertBacking::Resident));
+    }
 
     #[test]
     fn a_vram_budget_written_in_gib_is_refused_with_the_mib_reading() {
