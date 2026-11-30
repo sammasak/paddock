@@ -47,6 +47,10 @@ mod fp8_tiled;
 mod fused_gemv;
 mod graph;
 mod hadamard;
+mod inkling2;
+mod inkling2_draft;
+mod inkling2_prefix;
+mod inkling2_vision;
 mod spec_ops;
 mod spec_tree;
 pub use attention::PfQ;
@@ -59,6 +63,10 @@ pub(crate) use moe_cache::{ExpertLayerLayout, ExpertPlaneLayout};
 pub use moe_disk::MoeDiskStats;
 pub(crate) use moe_disk::{
     MoeDiskBacking, MoeDiskRefusal, PD_MOE_BM, disk_slots, expert_identity, write_expert_artifact,
+};
+pub use inkling2::{
+    INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
+    Inkling2Sorted,
 };
 mod host_plane;
 pub use host_plane::{HostMappedKq, HostMappedQuantW, HostMirror};
