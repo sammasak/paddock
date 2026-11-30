@@ -238,6 +238,17 @@ impl ExpertArtifactWriter {
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
+        // a writer that finished between the open and the lock has renamed
+        // the file held here into place: never truncate a published artifact
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (held, named) = (file.metadata()?, std::fs::metadata(&tmp)?);
+            if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+                let raced = format!("{}: another writer just published it", tmp.display());
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, raced));
+            }
+        }
         // unlocked: left by a writer that died, so this one starts it over
         file.set_len(0)?;
         let mut header = Vec::with_capacity(frame.header_len as usize);
