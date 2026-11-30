@@ -1131,18 +1131,23 @@ mod tests {
             Ok(exec) => exec,
             Err(e) => return gate_unavailable(&format!("no executor: {e}")),
         };
-        // VRAM in use, sampled at points of the run (the writer's own peak
-        // falls between samples), and the process's peak RSS
-        let mut vram_max = 0u64;
+        // VRAM in use and anonymous RSS, sampled at points of the run (the
+        // writer's own peaks fall between samples), and the peak RSS. VmHWM
+        // counts the GGUF's mapped file pages; RssAnon is what backs the
+        // "one record in host memory" claim.
+        let status_kib = |key: &str| {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let v = status.lines().find_map(|l| l.strip_prefix(key))?;
+            v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()
+        };
+        let (mut vram_max, mut anon_max) = (None::<u64>, None::<u64>);
         let mut sample = || {
             if let Ok((free, total)) = cudarc::driver::result::mem_get_info() {
-                vram_max = vram_max.max((total - free) as u64);
+                vram_max = vram_max.max(Some((total - free) as u64));
             }
-        };
-        let peak_rss = || {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-            let kib = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
-            kib.and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            if let Some(k) = status_kib("RssAnon:") {
+                anon_max = anon_max.max(Some(k << 10));
+            }
         };
         sample();
         let map = MappedGguf::open(Path::new(&model)).expect("gguf");
@@ -1212,10 +1217,15 @@ mod tests {
         }
         eprintln!("read every record in {:.1} s", t0.elapsed().as_secs_f64());
         sample();
-        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let gib = |b: Option<u64>| {
+            b.map_or("not measured".into(), |b| {
+                format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64)
+            })
+        };
         eprintln!(
-            "peak RSS {:.2} GiB (VmHWM), VRAM in use at most {:.2} GiB where sampled",
-            peak_rss().map_or(f64::NAN, |k| gib(k << 10)),
+            "peak RSS {} (VmHWM), RssAnon at most {} and VRAM in use at most {} where sampled",
+            gib(status_kib("VmHWM:").map(|k| k << 10)),
+            gib(anon_max),
             gib(vram_max)
         );
         for (l, e, want) in &samples {
