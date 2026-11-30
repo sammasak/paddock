@@ -66,6 +66,11 @@ pub use inkling2::{
 )]
 mod expert_store;
 mod host_plane;
+#[expect(
+    dead_code,
+    reason = "first caller is qwen35's disk backing in the next change"
+)]
+mod moe_disk;
 pub use host_plane::{HostMappedKq, HostMirror};
 mod moe_backing;
 pub use moe_backing::{ExpertPair, ExpertPlane, ExpertSeat, RoutedExperts};
