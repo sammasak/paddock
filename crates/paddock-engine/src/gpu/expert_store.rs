@@ -32,13 +32,14 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
 
 use super::moe_cache::{ExpertLayerLayout, ExpertPlaneLayout};
 use super::{GpuError, GpuExecutor, from_driver};
-use crate::kv_tier::io::Backend;
+use crate::kv_tier::io::{AlignedBuf, Backend};
 
 const MAGIC: [u8; 4] = *b"PDXA";
 const VERSION: u32 = 1;
@@ -49,7 +50,7 @@ const PLANE_HEADER: u64 = 4 + 3 * 8 + 8 + 8;
 const DIGEST: u64 = 32;
 /// Record alignment in the file: the largest alignment `kv_tier::io`'s
 /// probe can elect, so a record read is aligned on every device.
-const RECORD_ALIGN: u64 = 64 << 10;
+const RECORD_ALIGN: u64 = crate::kv_tier::io::MAX_ALIGN;
 /// Sanity ceilings for a header read from disk, far above any real model;
 /// they keep a corrupt header from sizing a huge allocation.
 const MAX_LAYERS: u32 = 4096;
@@ -142,12 +143,9 @@ fn spans(
 }
 
 fn encode_plane(h: &mut Vec<u8>, p: &ExpertPlaneLayout) -> io::Result<()> {
-    h.extend_from_slice(&p.ty.raw().to_le_bytes());
-    for v in p
-        .dims
-        .iter()
-        .chain([&p.data_per_expert, &p.scales_per_expert])
-    {
+    let (ty, dims, data, scales) = p.parts();
+    h.extend_from_slice(&ty.raw().to_le_bytes());
+    for v in dims.iter().chain([&data, &scales]) {
         h.extend_from_slice(&to_u64(*v)?.to_le_bytes());
     }
     Ok(())
@@ -206,8 +204,9 @@ pub(super) struct ExpertArtifactWriter {
 
 impl ExpertArtifactWriter {
     /// Start `path` for `n_layers` layers of `n_expert` experts. The
-    /// temporary sibling `<path>.partial` is created exclusively: a second
-    /// writer for the same artifact fails instead of interleaving.
+    /// temporary sibling `<path>.partial` is held under an exclusive lock: a
+    /// second writer for the same artifact fails instead of interleaving,
+    /// and one left unlocked by a writer that died is started over.
     pub(super) fn create(
         path: &Path,
         identity: &Identity,
@@ -228,15 +227,19 @@ impl ExpertArtifactWriter {
         let tmp = PathBuf::from(tmp);
         let file = OpenOptions::new()
             .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists => io::Error::new(
-                    e.kind(),
-                    format!("{}: another writer runs, or one died", tmp.display()),
-                ),
-                _ => e,
-            })?;
+            .create(true)
+            .truncate(false)
+            .open(&tmp)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let busy = format!("{}: another writer holds it", tmp.display());
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, busy));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        // unlocked: left by a writer that died, so this one starts it over
+        file.set_len(0)?;
         let mut header = Vec::with_capacity(frame.header_len as usize);
         header.extend_from_slice(&MAGIC);
         header.extend_from_slice(&VERSION.to_le_bytes());
@@ -268,14 +271,15 @@ impl ExpertArtifactWriter {
         if self.layers_done == self.n_layers {
             return Err(invalid("more layers than the artifact was created for"));
         }
-        if to_u64(layout.n_expert)? != u64::from(self.n_expert) {
+        if to_u64(layout.n_expert())? != u64::from(self.n_expert) {
             return Err(invalid(format!(
                 "a layer of {} experts in an artifact of {}",
-                layout.n_expert, self.n_expert
+                layout.n_expert(),
+                self.n_expert
             )));
         }
         let (span, end) = spans(std::slice::from_ref(layout), self.n_expert, self.next_at)?;
-        for p in &layout.planes {
+        for p in layout.planes() {
             encode_plane(&mut self.header, p)?;
         }
         self.layer = Some((span[0], 0, end));
@@ -341,7 +345,7 @@ impl Drop for ExpertArtifactWriter {
 /// Where a disk backing's misses read expert records from. Split from the
 /// artifact the way `kv_tier::transport` splits `TierTransport` from its
 /// fake, so the miss path is tested without a file.
-pub(crate) trait ExpertRecordSource: Send + Sync {
+pub(super) trait ExpertRecordSource: Send + Sync {
     /// The layouts the records follow, one per MoE layer.
     fn layouts(&self) -> &[ExpertLayerLayout];
 
@@ -355,19 +359,10 @@ pub(crate) trait ExpertRecordSource: Send + Sync {
     fn read_record(&self, layer: usize, expert: usize, dst: &mut [u8]) -> io::Result<usize>;
 }
 
-fn check_digest(want: &[u8], record: &[u8], layer: usize, expert: usize) -> io::Result<()> {
-    if blake3::hash(record).as_bytes()[..] != *want {
-        return Err(invalid(format!(
-            "layer {layer} expert {expert} fails its digest"
-        )));
-    }
-    Ok(())
-}
-
 /// An opened, header-verified artifact. Records are read through
 /// `kv_tier::io`: positioned, unbuffered where the device probe allows,
 /// split across its queue depth.
-pub(crate) struct DiskExpertStore {
+pub(super) struct DiskExpertStore {
     io: Backend,
     path: PathBuf,
     layouts: Vec<ExpertLayerLayout>,
@@ -382,8 +377,10 @@ impl DiskExpertStore {
     /// header is intact and describes exactly `expected` (the model's
     /// layouts, layer by layer), and that the file is exactly as long as it
     /// says. Opening probes the artifact's device through `kv_tier::io`
-    /// (once per volume per process), which writes a probe file beside it.
-    pub(crate) fn open(
+    /// (once per volume per process), which writes a probe file beside it:
+    /// the artifact lives where paddock wrote it. Reads then use a handle
+    /// opened read-only now, so the file read is the file checked.
+    pub(super) fn open(
         path: &Path,
         identity: &Identity,
         expected: &[ExpertLayerLayout],
@@ -428,10 +425,10 @@ impl DiskExpertStore {
         for _ in 0..n_layers {
             let l = ExpertLayerLayout::new([f.plane()?, f.plane()?, f.plane()?])
                 .map_err(|e| invalid(e.to_string()))?;
-            if to_u64(l.n_expert)? != u64::from(n_expert) {
+            if to_u64(l.n_expert())? != u64::from(n_expert) {
                 return Err(invalid(format!(
                     "a layer holds {} experts, the header says {n_expert}",
-                    l.n_expert
+                    l.n_expert()
                 )));
             }
             layouts.push(l);
@@ -450,16 +447,22 @@ impl DiskExpertStore {
         let mut digests = vec![0u8; n_layers as usize * n_expert as usize * DIGEST as usize];
         file.read_exact(&mut digests)?;
         let staging_len = spans.iter().map(|s| s.stride).max().unwrap_or(0);
-        let dir = path.parent().unwrap_or(Path::new("."));
-        Ok(Self {
-            io: Backend::open(dir)?,
+        let io = Backend::open(path.parent().unwrap_or(Path::new(".")))?;
+        io.open_input(path)?;
+        let store = Self {
+            io,
             path: path.to_path_buf(),
             layouts,
             spans,
             n_expert: n_expert as usize,
             digests,
             staging_len: usize::try_from(staging_len).map_err(|_| overflow())?,
-        })
+        };
+        // a miss's read, run once now: a file the backend cannot serve is
+        // refused at startup rather than on every miss
+        let (len, align) = store.staging();
+        store.read_record(0, 0, AlignedBuf::new(len, align as u64).slice_mut())?;
+        Ok(store)
     }
 }
 
@@ -499,28 +502,39 @@ impl ExpertRecordSource for DiskExpertStore {
         let off = span.first + span.stride * to_u64(expert)?;
         self.io.read_at(&self.path, &mut dst[..stride], off)?;
         let at = (layer * self.n_expert + expert) * DIGEST as usize;
-        check_digest(
-            &self.digests[at..at + DIGEST as usize],
-            &dst[..len],
-            layer,
-            expert,
-        )?;
+        if blake3::hash(&dst[..len]).as_bytes()[..] != self.digests[at..at + DIGEST as usize] {
+            return Err(invalid(format!(
+                "layer {layer} expert {expert} fails its digest"
+            )));
+        }
         Ok(len)
     }
 }
 
-/// Proof of holding one staging buffer. Not `Clone`: a buffer is released
-/// exactly once, by giving the lease back to the pool that issued it.
+/// One pool's free buffer indices, shared with its leases.
+type FreeList = Arc<Mutex<Vec<usize>>>;
+
+/// Proof of holding one staging buffer of one pool. Not `Clone`, and
+/// dropping it gives the buffer back, so a buffer returns exactly once and
+/// never leaks: drop the lease only after the copy out of it has completed.
 #[derive(Debug)]
-#[must_use = "a dropped lease never returns its buffer to the pool"]
-pub(super) struct StagingLease(usize);
+pub(super) struct StagingLease {
+    idx: usize,
+    free: FreeList,
+}
+
+impl Drop for StagingLease {
+    fn drop(&mut self) {
+        self.free.lock().expect("staging free list").push(self.idx);
+    }
+}
 
 /// A fixed set of equally sized staging buffers, allocated up front. The pool
 /// never grows: when every buffer is leased, `acquire` returns `None` and the
-/// caller waits for an in-flight copy to complete and release one.
+/// caller waits for an in-flight copy to complete and drop its lease.
 pub(super) struct StagingPool<B> {
     bufs: Vec<B>,
-    free: Vec<usize>,
+    free: FreeList,
 }
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> StagingPool<B> {
@@ -546,41 +560,51 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> StagingPool<B> {
         }
         Ok(Self {
             bufs,
-            free: (0..count).rev().collect(),
+            free: Arc::new(Mutex::new((0..count).rev().collect())),
         })
     }
 
     pub(super) fn available(&self) -> usize {
-        self.free.len()
+        self.free.lock().expect("staging free list").len()
     }
 
-    pub(super) fn acquire(&mut self) -> Option<StagingLease> {
-        self.free.pop().map(StagingLease)
+    pub(super) fn acquire(&self) -> Option<StagingLease> {
+        let idx = self.free.lock().expect("staging free list").pop()?;
+        let free = Arc::clone(&self.free);
+        Some(StagingLease { idx, free })
+    }
+
+    /// The buffer `lease` holds; a lease of another pool is a bug.
+    fn index(&self, lease: &StagingLease) -> usize {
+        assert!(
+            Arc::ptr_eq(&lease.free, &self.free),
+            "a staging lease of another pool"
+        );
+        lease.idx
     }
 
     pub(super) fn buf(&self, lease: &StagingLease) -> &[u8] {
-        self.bufs[lease.0].as_ref()
+        self.bufs[self.index(lease)].as_ref()
     }
 
     pub(super) fn buf_mut(&mut self, lease: &StagingLease) -> &mut [u8] {
-        self.bufs[lease.0].as_mut()
-    }
-
-    pub(super) fn release(&mut self, lease: StagingLease) {
-        self.free.push(lease.0);
+        let i = self.index(lease);
+        self.bufs[i].as_mut()
     }
 }
 
 /// What an artifact must have been produced from: the kernel pack (it owns
-/// the repack format) and, per expert tensor, its name, type, shape, length
-/// and the head and tail 64 KiB of its bytes, so a different file of the same
-/// architecture is refused without hashing all of it.
+/// the repack format) and, per expert tensor, its name, type, shape, length,
+/// a 4 KiB stripe of every expert and the tensor's last 4 KiB. A mismatch
+/// check, not a proof: it refuses a different file of the same architecture
+/// without hashing all of it at every start, but weights edited in place
+/// past an expert's first 4 KiB need the artifact deleted by hand.
 pub(super) fn expert_identity(
     map: &MappedGguf,
     names: &[String],
     pack_version: [u32; 3],
 ) -> Result<Identity, GpuError> {
-    const SAMPLE: usize = 64 << 10;
+    const STRIPE: usize = 4 << 10;
     let mut h = blake3::Hasher::new();
     h.update(b"paddock moe expert artifact v1");
     for v in pack_version {
@@ -594,8 +618,11 @@ pub(super) fn expert_identity(
             h.update(&d.to_le_bytes());
         }
         h.update(&(bytes.len() as u64).to_le_bytes());
-        h.update(&bytes[..bytes.len().min(SAMPLE)]);
-        h.update(&bytes[bytes.len().saturating_sub(SAMPLE)..]);
+        let n = info.dims.get(2).map_or(1, |&n| n.max(1) as usize);
+        for e in bytes.chunks(bytes.len().div_ceil(n).max(1)) {
+            h.update(&e[..e.len().min(STRIPE)]);
+        }
+        h.update(&bytes[bytes.len().saturating_sub(STRIPE)..]);
     }
     Ok(*h.finalize().as_bytes())
 }
@@ -617,13 +644,13 @@ impl GpuExecutor {
                 "expert artifact: want gate, up and down names per MoE layer".into(),
             ));
         }
-        let n_expert = map
-            .tensor_bytes(&names[0])?
-            .0
-            .dims
-            .get(2)
-            .copied()
-            .unwrap_or(0);
+        let n_expert = match map.tensor_bytes(&names[0])?.0.dims[..] {
+            [_, _, n] => n,
+            ref d => {
+                let what = format!("{}: dims {d:?} are not [in, out, n_expert]", names[0]);
+                return Err(GpuError::Unsupported(what));
+            }
+        };
         let id = expert_identity(map, names, self.pack_version())?;
         let mut w = ExpertArtifactWriter::create(path, &id, names.len() / 3, n_expert as usize)
             .map_err(GpuError::ExpertIo)?;
@@ -645,7 +672,7 @@ impl GpuExecutor {
             w.begin_layer(&layout).map_err(GpuError::ExpertIo)?;
             let per = layout.strides().map(|b| b as usize);
             record.resize(per.iter().sum(), 0);
-            for e in 0..layout.n_expert {
+            for e in 0..layout.n_expert() {
                 let mut at = 0;
                 for (k, s) in planes.iter().flat_map(|p| [&p.data, &p.scales]).enumerate() {
                     let n = per[k];
@@ -662,51 +689,32 @@ impl GpuExecutor {
     }
 }
 
-/// A test double for [`ExpertRecordSource`]: records in memory, with a
-/// one-shot fault per `(layer, expert)` a test can arm.
+/// A test double for [`ExpertRecordSource`]: records in memory, served
+/// as the artifact serves them.
 #[cfg(test)]
-pub(crate) struct FakeRecordSource {
+pub(super) struct FakeRecordSource {
     layouts: Vec<ExpertLayerLayout>,
     n_expert: usize,
     records: Vec<Vec<u8>>,
-    digests: Vec<[u8; 32]>,
-    faults: std::sync::Mutex<std::collections::HashMap<(usize, usize), Fault>>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Fault {
-    /// The device returns half the record, then end of file.
-    Short,
-    /// One byte of the record arrives flipped.
-    Corrupt,
 }
 
 #[cfg(test)]
 impl FakeRecordSource {
     /// `records(layer, expert)` for every expert, each as long as its
     /// layer's layout says.
-    pub(crate) fn new(
+    pub(super) fn new(
         layouts: Vec<ExpertLayerLayout>,
         records: impl Fn(usize, usize) -> Vec<u8>,
     ) -> Self {
-        let n_expert = layouts.first().map_or(0, |l| l.n_expert);
-        let records: Vec<Vec<u8>> = (0..layouts.len() * n_expert)
+        let n_expert = layouts.first().map_or(0, |l| l.n_expert());
+        let records = (0..layouts.len() * n_expert)
             .map(|i| records(i / n_expert, i % n_expert))
             .collect();
-        let digests = records.iter().map(|r| *blake3::hash(r).as_bytes());
         Self {
-            digests: digests.collect(),
             layouts,
             n_expert,
             records,
-            faults: Default::default(),
         }
-    }
-
-    pub(crate) fn fail_next(&self, layer: usize, expert: usize, fault: Fault) {
-        let mut faults = self.faults.lock().expect("fault table");
-        faults.insert((layer, expert), fault);
     }
 }
 
@@ -724,25 +732,11 @@ impl ExpertRecordSource for FakeRecordSource {
         if layer >= self.layouts.len() || expert >= self.n_expert {
             return Err(invalid(format!("no layer {layer} expert {expert}")));
         }
-        let i = layer * self.n_expert + expert;
-        let src = &self.records[i];
+        let src = &self.records[layer * self.n_expert + expert];
         let too_small = || io::Error::new(io::ErrorKind::InvalidInput, "staging too small");
-        let dst = dst.get_mut(..src.len()).ok_or_else(too_small)?;
-        let fault = self
-            .faults
-            .lock()
-            .expect("fault table")
-            .remove(&(layer, expert));
-        dst.copy_from_slice(src);
-        match fault {
-            Some(Fault::Short) => {
-                let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "injected short read");
-                return Err(eof);
-            }
-            Some(Fault::Corrupt) => dst[0] ^= 1,
-            None => {}
-        }
-        check_digest(&self.digests[i], dst, layer, expert)?;
+        dst.get_mut(..src.len())
+            .ok_or_else(too_small)?
+            .copy_from_slice(src);
         Ok(src.len())
     }
 }
@@ -750,17 +744,24 @@ impl ExpertRecordSource for FakeRecordSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kv_tier::io::AlignedBuf;
-    use io::ErrorKind::{InvalidData as BAD, InvalidInput, UnexpectedEof};
 
     const ID: Identity = [7u8; 32];
     const N: usize = 4;
 
-    fn dir(name: &str) -> PathBuf {
+    /// A fresh temp directory, removed on drop.
+    struct Tmp(PathBuf);
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dir(name: &str) -> Tmp {
         let d = std::env::temp_dir().join(format!("pdk-xa-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("temp dir");
-        d
+        Tmp(d)
     }
 
     fn plane(rows: usize, data: usize, scales: usize, n: usize) -> ExpertPlaneLayout {
@@ -806,13 +807,16 @@ mod tests {
         AlignedBuf::new(len, align as u64)
     }
 
-    fn kind<T>(r: io::Result<T>) -> io::ErrorKind {
-        r.err().expect("expected an error").kind()
+    /// The error's kind and message, so a test names the check that fired.
+    fn err<T>(r: io::Result<T>) -> String {
+        let e = r.err().expect("expected an error");
+        format!("{:?}: {e}", e.kind())
     }
 
     #[test]
     fn artifact_and_fake_serve_the_same_records() {
-        let path = dir("round").join("experts.pdxa");
+        let d = dir("round");
+        let path = d.0.join("experts.pdxa");
         write(&path);
         let disk = DiskExpertStore::open(&path, &ID, &layouts()).expect("open");
         let fake = FakeRecordSource::new(layouts(), record);
@@ -824,76 +828,83 @@ mod tests {
                 let n = src.read_record(l, e, buf.slice_mut()).expect("read");
                 assert_eq!(buf.slice()[..n], record(l, e)[..], "layer {l} expert {e}");
             }
-            assert_eq!(kind(src.read_record(0, N, buf.slice_mut())), BAD);
-            assert_eq!(kind(src.read_record(2, 0, buf.slice_mut())), BAD);
-            assert_eq!(kind(src.read_record(1, 0, &mut [0u8; 3])), InvalidInput);
+            assert!(err(src.read_record(0, N, buf.slice_mut())).starts_with("InvalidData"));
+            assert!(err(src.read_record(2, 0, buf.slice_mut())).contains("no layer 2"));
+            assert!(err(src.read_record(1, 0, &mut [0u8; 3])).starts_with("InvalidInput"));
         }
     }
 
     #[test]
     fn a_foreign_identity_or_a_flipped_header_is_refused() {
         let d = dir("header");
-        let path = d.join("experts.pdxa");
+        let path = d.0.join("experts.pdxa");
         write(&path);
         let ls = layouts();
-        assert_eq!(kind(DiskExpertStore::open(&path, &[8u8; 32], &ls)), BAD);
-        assert_eq!(
-            kind(DiskExpertStore::open(
-                &path,
-                &ID,
-                &[ls[1].clone(), ls[0].clone()]
-            )),
-            BAD
-        );
-        assert_eq!(kind(DiskExpertStore::open(&path, &ID, &ls[..1])), BAD);
+        let open = |p: &Path, id: &Identity, ls: &[ExpertLayerLayout]| {
+            err(DiskExpertStore::open(p, id, ls))
+        };
+        assert!(open(&path, &[8u8; 32], &ls).contains("different model"));
+        let swapped = [ls[1].clone(), ls[0].clone()];
+        assert!(open(&path, &ID, &swapped).contains("differs from the model"));
+        assert!(open(&path, &ID, &ls[..1]).contains("differs from the model"));
 
         let good = std::fs::read(&path).expect("read back");
-        let open = |bytes: &[u8]| {
-            let p = d.join("probe.pdxa");
+        let probe = |bytes: &[u8]| {
+            let p = d.0.join("probe.pdxa");
             std::fs::write(&p, bytes).expect("write probe");
-            kind(DiskExpertStore::open(&p, &ID, &ls))
+            open(&p, &ID, &ls)
         };
         let hl = Frame::new(2, N as u32).expect("frame").header_len as usize;
         // `seal` recomputes the header digest, to reach the check behind it
-        let edit = |at: usize, bytes: &[u8], seal: bool| {
+        let edit = |edits: &[(usize, &[u8])], seal: bool| {
             let mut b = good.clone();
-            b[at..at + bytes.len()].copy_from_slice(bytes);
+            for &(at, bytes) in edits {
+                b[at..at + bytes.len()].copy_from_slice(bytes);
+            }
             if seal {
                 let digest = *blake3::hash(&b[..hl]).as_bytes();
                 b[hl..hl + DIGEST as usize].copy_from_slice(&digest);
             }
-            open(&b)
+            probe(&b)
         };
-        let dims = FIXED_HEADER as usize + 4;
-        for (at, bytes, seal, what) in [
-            (0, &b"X"[..], false, "magic"),
-            (4, &[2], false, "version"),
-            (dims, &[1], false, "a flipped geometry field"),
+        // layer 0's plane `k` dims, and its expert count (dims[2]) in all three
+        let dims = |k: usize| FIXED_HEADER as usize + 4 + k * PLANE_HEADER as usize;
+        let five: &[u8] = &[5];
+        let all_five = [
+            (dims(0) + 16, five),
+            (dims(1) + 16, five),
+            (dims(2) + 16, five),
+        ];
+        for (edits, seal, want) in [
+            (&[(0, &b"X"[..])][..], false, "not an expert artifact"),
+            (&[(4, &[2][..])], false, "format version 2"),
+            (&[(dims(0), &[1][..])], false, "header fails its digest"),
+            (&[(dims(0), &[1][..])], true, "differs from the model"),
             (
-                dims,
-                &[1],
+                &all_five,
                 true,
-                "a resealed geometry the model does not have",
+                "a layer holds 5 experts, the header says 4",
             ),
-            (
-                dims + 16,
-                &[5],
-                true,
-                "a plane's expert count against the header",
-            ),
-            (40, &[0; 4], true, "no layers"),
-            (44, &[0xff; 4], true, "implausible experts"),
+            (&[(dims(0) + 16, five)], true, "disagree"),
+            (&[(40, &[0; 4][..])], true, "implausible header (0 layers"),
+            (&[(44, &[0xff; 4][..])], true, "implausible header"),
+            (&[(dims(0) + 24, &[0xff; 8][..])], true, "overflows"),
         ] {
-            assert_eq!(edit(at, bytes, seal), BAD, "{what}");
+            let got = edit(edits, seal);
+            assert!(
+                got.starts_with("InvalidData") && got.contains(want),
+                "{want}: {got}"
+            );
         }
-        assert_eq!(open(&good[..good.len() - 1]), BAD, "one byte short");
-        assert_eq!(open(&[&good[..], &[0]].concat()), BAD, "trailing bytes");
-        assert_eq!(open(&good[..10]), UnexpectedEof, "truncated header");
+        assert!(probe(&good[..good.len() - 1]).contains("bytes on disk"));
+        assert!(probe(&[&good[..], &[0]].concat()).contains("bytes on disk"));
+        assert!(probe(&good[..10]).starts_with("UnexpectedEof"));
     }
 
     #[test]
     fn a_short_read_or_a_bad_digest_is_an_error() {
-        let path = dir("read").join("experts.pdxa");
+        let d = dir("read");
+        let path = d.0.join("experts.pdxa");
         write(&path);
         let at = Frame::new(2, N as u32).expect("frame").records_at;
         let span = spans(&layouts(), N as u32, at).expect("spans").0[0];
@@ -902,61 +913,80 @@ mod tests {
         std::fs::write(&path, &bytes).expect("rewrite");
         let s = DiskExpertStore::open(&path, &ID, &layouts()).expect("length unchanged");
         let mut buf = staging(&s);
-        assert_eq!(kind(s.read_record(0, 2, buf.slice_mut())), BAD);
+        assert!(err(s.read_record(0, 2, buf.slice_mut())).contains("fails its digest"));
         let n = s
             .read_record(0, 1, buf.slice_mut())
             .expect("a neighbour reads");
         assert_eq!(buf.slice()[..n], record(0, 1)[..]);
-        // the file loses its last byte after open: a short read, not zeros
+        // the file loses its last byte after open: an error, never zeros
+        // (end of file, or a refused unaligned retry under O_DIRECT)
         let f = OpenOptions::new().write(true).open(&path).expect("reopen");
         f.set_len(bytes.len() as u64 - 1).expect("truncate");
-        assert_eq!(
-            kind(s.read_record(1, N - 1, buf.slice_mut())),
-            UnexpectedEof
-        );
+        assert!(s.read_record(1, N - 1, buf.slice_mut()).is_err());
 
-        let fake = FakeRecordSource::new(layouts(), record);
-        for (fault, want) in [(Fault::Short, UnexpectedEof), (Fault::Corrupt, BAD)] {
-            fake.fail_next(1, 3, fault);
-            assert_eq!(kind(fake.read_record(1, 3, buf.slice_mut())), want);
-            fake.read_record(1, 3, buf.slice_mut())
-                .expect("a fault fires once");
+        let (len, align) = s.staging();
+        if align > 1 {
+            let mut wide = AlignedBuf::new(len + align, align as u64);
+            let off_by_one = &mut wide.slice_mut()[1..len + 1];
+            assert!(err(s.read_record(0, 1, off_by_one)).contains("at alignment"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_or_removed_artifact_is_read_never_recreated() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("ro");
+        let path = d.0.join("experts.pdxa");
+        write(&path);
+        // runs as an ordinary user: root would ignore the mode, not change the result
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        let s = DiskExpertStore::open(&path, &ID, &layouts()).expect("a read-only artifact opens");
+        let mut buf = staging(&s);
+        std::fs::remove_file(&path).expect("remove");
+        for (l, e) in [(1, N - 1), (0, 2)] {
+            let n = s
+                .read_record(l, e, buf.slice_mut())
+                .expect("served by the open handle");
+            assert_eq!(buf.slice()[..n], record(l, e)[..]);
+        }
+        assert!(!path.exists(), "a read never recreates the path");
+        assert!(err(DiskExpertStore::open(&path, &ID, &layouts())).starts_with("NotFound"));
     }
 
     #[test]
     fn the_writer_is_exclusive_ordered_and_leaves_nothing_behind() {
         let d = dir("writer");
-        let (path, partial) = (d.join("x.pdxa"), d.join("x.pdxa.partial"));
+        let (path, partial) = (d.0.join("x.pdxa"), d.0.join("x.pdxa.partial"));
         let ls = layouts();
         let mut w = ExpertArtifactWriter::create(&path, &ID, 2, N).expect("create");
-        let again = ExpertArtifactWriter::create(&path, &ID, 2, N);
-        assert_eq!(kind(again), io::ErrorKind::AlreadyExists);
-        assert_eq!(kind(w.push_expert(&record(0, 0))), BAD, "no layer begun");
+        let again = err(ExpertArtifactWriter::create(&path, &ID, 2, N));
+        assert!(again.contains("another writer holds it"), "{again}");
+        assert!(err(w.push_expert(&record(0, 0))).contains("outside a layer"));
         w.begin_layer(&ls[0]).expect("layer 0");
-        assert_eq!(kind(w.begin_layer(&ls[1])), BAD, "layer 0 not full");
-        assert_eq!(kind(w.push_expert(&[0u8; 3])), BAD, "wrong length");
+        assert!(err(w.begin_layer(&ls[1])).contains("before the last one was full"));
+        assert!(err(w.push_expert(&[0u8; 3])).contains("a 3 byte record"));
         w.push_expert(&record(0, 0)).expect("push");
-        assert_eq!(kind(w.finish()), BAD, "unfinished");
+        assert!(err(w.finish()).contains("after 0 of 2 layers"));
         assert!(!partial.exists() && !path.exists());
 
-        let mut w = ExpertArtifactWriter::create(&path, &ID, 1, N).expect("create again");
-        assert_eq!(kind(w.begin_layer(&layer(8, 2))), BAD, "expert count");
+        // a writer that died left its partial file, unlocked
+        std::fs::write(&partial, b"stale").expect("stale partial");
+        let mut w = ExpertArtifactWriter::create(&path, &ID, 1, N).expect("starts it over");
+        assert!(err(w.begin_layer(&layer(8, 2))).contains("a layer of 2 experts"));
         w.begin_layer(&ls[0]).expect("layer 0");
         for e in 0..N {
             w.push_expert(&record(0, e)).expect("push");
         }
-        assert_eq!(
-            kind(w.begin_layer(&ls[1])),
-            BAD,
-            "more layers than created for"
-        );
+        assert!(err(w.begin_layer(&ls[1])).contains("more layers than"));
         w.finish().expect("finish");
         assert!(path.exists() && !partial.exists());
-        assert_eq!(
-            kind(ExpertArtifactWriter::create(&d.join("e"), &ID, 0, N)),
-            BAD
-        );
+        let s = DiskExpertStore::open(&path, &ID, &ls[..1]).expect("the restarted file opens");
+        let mut buf = staging(&s);
+        let n = s.read_record(0, N - 1, buf.slice_mut()).expect("read");
+        assert_eq!(buf.slice()[..n], record(0, N - 1)[..]);
+        let empty = err(ExpertArtifactWriter::create(&d.0.join("e"), &ID, 0, N));
+        assert!(empty.contains("outside what a reader accepts"));
     }
 
     #[test]
@@ -970,10 +1000,17 @@ mod tests {
         assert!(pool.acquire().is_none());
         pool.buf_mut(&a).fill(1);
         pool.buf_mut(&b).fill(2);
-        pool.release(a);
-        assert_eq!(pool.available(), 1);
-        let c = pool.acquire().expect("a released buffer is reused");
+        drop(a);
+        assert_eq!(pool.available(), 1, "a dropped lease gives its buffer back");
+        let c = pool.acquire().expect("a given-back buffer is reused");
         assert!(pool.buf(&c).iter().all(|&v| v == 1));
+        drop((b, c));
+        assert_eq!(pool.available(), 2);
+        let other = StagingPool::new(1, 16, vecs).expect("other pool");
+        let foreign = other.acquire().expect("lease");
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.buf(&foreign).len()));
+        assert!(caught.is_err(), "a lease of another pool is refused");
 
         assert!(StagingPool::new(0, 16, vecs).is_err());
         assert!(StagingPool::new(2, 0, vecs).is_err());

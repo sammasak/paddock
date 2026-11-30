@@ -102,10 +102,10 @@ pub fn moe_cache_slots_pin() -> Option<usize> {
 /// sized from it whatever backs the experts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExpertPlaneLayout {
-    pub(super) dims: Vec<usize>,
-    pub(super) ty: GgmlType,
-    pub(super) data_per_expert: usize,
-    pub(super) scales_per_expert: usize,
+    dims: Vec<usize>,
+    ty: GgmlType,
+    data_per_expert: usize,
+    scales_per_expert: usize,
 }
 
 impl ExpertPlaneLayout {
@@ -139,6 +139,16 @@ impl ExpertPlaneLayout {
     fn from_host(p: &HostMappedKq) -> Result<Self, GpuError> {
         Self::new(&p.dims, p.ty, p.data.len(), p.scales.len())
     }
+
+    /// Type, dims, and one expert's data and scale bytes.
+    pub(super) fn parts(&self) -> (GgmlType, &[usize], usize, usize) {
+        (
+            self.ty,
+            &self.dims,
+            self.data_per_expert,
+            self.scales_per_expert,
+        )
+    }
 }
 
 /// One layer's gate/up/down expert planes. An expert record is six
@@ -148,8 +158,8 @@ impl ExpertPlaneLayout {
 /// slot planes alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExpertLayerLayout {
-    pub(super) n_expert: usize,
-    pub(super) planes: [ExpertPlaneLayout; 3],
+    n_expert: usize,
+    planes: [ExpertPlaneLayout; 3],
 }
 
 impl ExpertLayerLayout {
@@ -179,6 +189,14 @@ impl ExpertLayerLayout {
     }
 
     /// Bytes one expert takes in each of the six sections.
+    pub(super) fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    pub(super) fn planes(&self) -> &[ExpertPlaneLayout; 3] {
+        &self.planes
+    }
+
     pub(super) fn strides(&self) -> [u64; 6] {
         let mut s = [0u64; 6];
         for (i, p) in self.planes.iter().enumerate() {
