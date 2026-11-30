@@ -642,7 +642,9 @@ impl Engine {
                     }
                 };
                 // Try to turn on batched decode. `enable_batch` returns the real
-                // capacity (1 = unsupported); a failure also means serial.
+                // capacity: `Ok(c)` is a built lane at width c, served through
+                // the batched loop at any width (1 included); the serial loop is
+                // for an `enable_batch` that failed at every width.
                 // Always attempt it, even at max_batch<=1 (it used to be
                 // gated behind `spec_capable() || device_sampling&&decode_pipe`,
                 // which silently skipped the call entirely for any family/config
