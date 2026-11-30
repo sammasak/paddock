@@ -352,6 +352,21 @@ open .build/Paddock.app
 `apps/macos/README.md` has the toolchain it needs, the supported chips and what
 each check covers.
 
+### Nix
+
+On x86_64-linux the flake builds the manager with the Studio, the runner and the
+CUDA kernel pack as separate packages; none needs a GPU to build. aarch64-linux
+is not declared (untested).
+
+```sh
+nix build .#paddock            # the manager (`paddock`) with the Studio built in; the default
+nix build .#paddock-runner     # the runner; no CUDA toolkit; runs its tests too
+nix build .#paddock-cuda-pack  # the kernel pack, sm_86, sm_100 and sm_120 (the release set)
+```
+
+The version comes from `Cargo.toml`. For other GPUs, override `cudaArches` in
+`nix/cuda-pack.nix`, for example `.override { cudaArches = [ "120" ]; }`.
+
 ## Benchmarking
 
 Use [aiperf](https://github.com/ai-dynamo/aiperf), NVIDIA's load generator, for
