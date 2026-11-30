@@ -1308,7 +1308,7 @@ impl GpuQwen35 {
                 RoutedExperts::HostMapped { gate, up, down, .. } => {
                     ExpertCache::slot_bytes(gate, up, down)
                 }
-                RoutedExperts::Resident { .. } => 0,
+                _ => 0,
             })
             .sum();
         if price == 0 || !self.exec.has_moe_cache() {

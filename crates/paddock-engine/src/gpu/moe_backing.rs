@@ -1,10 +1,10 @@
 //! Where one MoE layer's routed experts live, as one value per layer.
 //!
 //! A layer's gate, up and down expert planes and its slot cache must agree:
-//! a slot cache only fronts host-mapped planes, and the fused gate/up launch
-//! reads both planes in one residency. [`RoutedExperts`] makes the
-//! disagreeing combinations unrepresentable instead of checking them at each
-//! launch.
+//! a slot cache only fronts a layer whose three planes are all host-mapped,
+//! and the fused gate/up launch reads both planes in one residency.
+//! [`RoutedExperts`] makes the disagreeing combinations unrepresentable
+//! instead of checking them at each launch.
 
 use super::{ExpertCache, HostMappedKq, RepackedKQ, RepackedQ8};
 
@@ -39,6 +39,19 @@ pub enum RoutedExperts {
         up: HostMappedKq,
         down: HostMappedKq,
         cache: Option<ExpertCache>,
+    },
+    /// `[moe_offload]` on a layer whose down plane is not k-quant: gate and up
+    /// host-mapped, down in VRAM, read zero-copy with no slot cache.
+    HostMappedPair {
+        gate: HostMappedKq,
+        up: HostMappedKq,
+        down: ExpertPlane,
+    },
+    /// `[moe_offload]` on a layer whose gate and up planes are not both
+    /// k-quant: down host-mapped, gate and up in VRAM, no slot cache.
+    HostMappedDown {
+        gate_up: ExpertPair,
+        down: HostMappedKq,
     },
 }
 
@@ -77,39 +90,59 @@ impl ExpertPlane {
     }
 }
 
+impl ExpertPair {
+    fn gate(&self) -> ExpertSeat<'_> {
+        match self {
+            ExpertPair::Q8 { gate, .. } => ExpertSeat::Q8(gate),
+            ExpertPair::Kq { gate, .. } => ExpertSeat::Kq(gate),
+        }
+    }
+
+    fn up(&self) -> ExpertSeat<'_> {
+        match self {
+            ExpertPair::Q8 { up, .. } => ExpertSeat::Q8(up),
+            ExpertPair::Kq { up, .. } => ExpertSeat::Kq(up),
+        }
+    }
+}
+
 impl RoutedExperts {
     pub fn gate(&self) -> ExpertSeat<'_> {
         match self {
-            RoutedExperts::Resident { gate_up, .. } => match gate_up {
-                ExpertPair::Q8 { gate, .. } => ExpertSeat::Q8(gate),
-                ExpertPair::Kq { gate, .. } => ExpertSeat::Kq(gate),
-            },
-            RoutedExperts::HostMapped { gate, .. } => ExpertSeat::HostMapped(gate),
+            RoutedExperts::Resident { gate_up, .. }
+            | RoutedExperts::HostMappedDown { gate_up, .. } => gate_up.gate(),
+            RoutedExperts::HostMapped { gate, .. } | RoutedExperts::HostMappedPair { gate, .. } => {
+                ExpertSeat::HostMapped(gate)
+            }
         }
     }
 
     pub fn up(&self) -> ExpertSeat<'_> {
         match self {
-            RoutedExperts::Resident { gate_up, .. } => match gate_up {
-                ExpertPair::Q8 { up, .. } => ExpertSeat::Q8(up),
-                ExpertPair::Kq { up, .. } => ExpertSeat::Kq(up),
-            },
-            RoutedExperts::HostMapped { up, .. } => ExpertSeat::HostMapped(up),
+            RoutedExperts::Resident { gate_up, .. }
+            | RoutedExperts::HostMappedDown { gate_up, .. } => gate_up.up(),
+            RoutedExperts::HostMapped { up, .. } | RoutedExperts::HostMappedPair { up, .. } => {
+                ExpertSeat::HostMapped(up)
+            }
         }
     }
 
     pub fn down(&self) -> ExpertSeat<'_> {
         match self {
-            RoutedExperts::Resident { down, .. } => down.seat(),
-            RoutedExperts::HostMapped { down, .. } => ExpertSeat::HostMapped(down),
+            RoutedExperts::Resident { down, .. } | RoutedExperts::HostMappedPair { down, .. } => {
+                down.seat()
+            }
+            RoutedExperts::HostMapped { down, .. } | RoutedExperts::HostMappedDown { down, .. } => {
+                ExpertSeat::HostMapped(down)
+            }
         }
     }
 
     /// The seated slot cache, if any.
     pub fn cache(&self) -> Option<&ExpertCache> {
         match self {
-            RoutedExperts::Resident { .. } => None,
             RoutedExperts::HostMapped { cache, .. } => cache.as_ref(),
+            _ => None,
         }
     }
 
