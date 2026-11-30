@@ -120,6 +120,67 @@ impl Drop for HostMirror {
     }
 }
 
+/// Page-locked host bytes for the disk backing's staging pool
+/// (`moe_disk.rs`): a miss is read into one, then copied to its slot by an
+/// async copy, which overlaps the host only from pinned memory. Not
+/// device-mapped: nothing on the device addresses it directly.
+pub struct PinnedBuf {
+    ptr: *mut u8,
+    len: usize,
+    /// The stream copies out of this buffer run on, drained before the
+    /// pages go away.
+    stream: Arc<CudaStream>,
+}
+
+// SAFETY: the pointer is a driver allocation this value alone owns; the
+// engine thread owns every use, as for HostMirror.
+unsafe impl Send for PinnedBuf {}
+
+impl PinnedBuf {
+    pub(super) fn new(stream: Arc<CudaStream>, len: usize) -> std::io::Result<Self> {
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: plain driver call with an out-pointer; on success the
+        // allocation is owned here until Drop.
+        let r = unsafe { cu::cuMemHostAlloc(&mut ptr, len, cu::CU_MEMHOSTALLOC_PORTABLE) };
+        if r != cu::CUresult::CUDA_SUCCESS || ptr.is_null() {
+            return Err(std::io::Error::other(format!(
+                "cuMemHostAlloc({} MiB) for expert staging: {r:?}",
+                len >> 20
+            )));
+        }
+        Ok(Self {
+            ptr: ptr.cast(),
+            len,
+            stream,
+        })
+    }
+}
+
+impl AsRef<[u8]> for PinnedBuf {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `ptr` spans `len` bytes for as long as `self` lives.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl AsMut<[u8]> for PinnedBuf {
+    fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above; `&mut self` makes the host view exclusive, and
+        // the staging pool hands a buffer out again only after the copies
+        // reading it have completed.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        // A copy may still be reading the pages.
+        let _ = self.stream.synchronize();
+        // SAFETY: `ptr` came from cuMemHostAlloc and is freed exactly once.
+        let _ = unsafe { cu::cuMemFreeHost(self.ptr.cast()) };
+    }
+}
+
 /// A repacked k-quant plane whose bytes live in host-mapped memory. Derefs
 /// to the same `RepackedKQ` the kernels take, so every launch wrapper is
 /// unchanged; the two `CudaSlice`s inside are non-owning views (see

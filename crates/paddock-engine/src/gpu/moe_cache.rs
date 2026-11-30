@@ -270,7 +270,9 @@ pub struct ExpertCache {
     n_rows_w: CudaSlice<u32>,
     /// Fill descriptors: mirror sources, slot destinations, bytes per expert -
     /// gate data, gate scales, up data, up scales, down data, down scales.
-    src: [u64; 6],
+    /// No sources on a disk-backed cache: its misses arrive through
+    /// [`CacheCopier`], never the fill kernel.
+    src: Option<[u64; 6]>,
     dst: [u64; 6],
     bytes: [u64; 6],
 }
@@ -351,7 +353,18 @@ impl GpuExecutor {
     ) -> Result<ExpertCache, GpuError> {
         let layout = ExpertLayerLayout::from_host(gate, up, down)?;
         let src = ExpertFillSource::host_mapped(self, gate, up, down);
-        self.new_expert_cache_from_layout(&layout, src, slots, max_rows)
+        self.new_expert_cache_from_layout(&layout, Some(src), slots, max_rows)
+    }
+
+    /// A `slots`-expert cache whose misses the disk backing copies in from
+    /// the host (`moe_disk.rs`): the same slot planes, no fill sources.
+    pub(super) fn new_expert_cache_for_disk(
+        &self,
+        layout: &ExpertLayerLayout,
+        slots: usize,
+        max_rows: usize,
+    ) -> Result<ExpertCache, GpuError> {
+        self.new_expert_cache_from_layout(layout, None, slots, max_rows)
     }
 
     /// The cache itself needs only the layer's layout and where misses
@@ -359,7 +372,7 @@ impl GpuExecutor {
     fn new_expert_cache_from_layout(
         &self,
         layout: &ExpertLayerLayout,
-        src: ExpertFillSource,
+        src: Option<ExpertFillSource>,
         slots: usize,
         max_rows: usize,
     ) -> Result<ExpertCache, GpuError> {
@@ -419,7 +432,7 @@ impl GpuExecutor {
             n_pairs_w: self.to_device_u32(&[0u32])?,
             rows_w: self.to_device_u32(&vec![0u32; max_rows])?,
             n_rows_w: self.to_device_u32(&[0u32])?,
-            src: src.0,
+            src: src.map(|s| s.0),
             dst,
             bytes,
         })
@@ -595,6 +608,9 @@ impl GpuExecutor {
             .kernels
             .moe_cache_fill
             .ok_or(GpuError::MissingOp("moe_cache_fill"))?;
+        let src = c.src.as_ref().ok_or_else(|| {
+            GpuError::Driver("expert cache: a disk-backed cache has no device fill sources".into())
+        })?;
         let (jb, _g1) = c.jobs.device_ptr(&self.stream);
         let (nj, _g2) = c.n_jobs.device_ptr(&self.stream);
         // SAFETY: pack ABI v1 contract; src/dst/bytes are host arrays the
@@ -604,12 +620,49 @@ impl GpuExecutor {
                 jb as *const _,
                 nj as *const _,
                 rows as u32,
-                c.src.as_ptr() as *const _,
+                src.as_ptr() as *const _,
                 c.dst.as_ptr() as *const _,
                 c.bytes.as_ptr() as *const _,
                 self.stream_ptr(),
             )
         })
+    }
+}
+
+/// The disk backing's device half (`moe_disk::SlotCopier`) for one layer's
+/// cache: host-to-device copies into the slot planes on the engine stream,
+/// so the expert kernels launched after them see the bytes.
+pub(super) struct CacheCopier<'a> {
+    pub(super) exec: &'a GpuExecutor,
+    pub(super) cache: &'a ExpertCache,
+}
+
+impl super::moe_disk::SlotCopier for CacheCopier<'_> {
+    type Mark = cudarc::driver::CudaEvent;
+
+    unsafe fn enqueue(&mut self, stream: usize, slot: u32, src: &[u8]) -> Result<(), GpuError> {
+        let c = self.cache;
+        if stream >= 6 || slot as usize >= c.slots || src.len() as u64 != c.bytes[stream] {
+            return Err(GpuError::Driver(format!(
+                "expert cache: copy of {} bytes into stream {stream} slot {slot} of {}",
+                src.len(),
+                c.slots
+            )));
+        }
+        let dst = c.dst[stream] + u64::from(slot) * c.bytes[stream];
+        // SAFETY: `dst..dst + len` lies inside the slot plane (checked
+        // above); the caller keeps `src` alive and unmodified until a wait
+        // on a later mark returns Ok (the trait's contract).
+        unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.exec.stream.cu_stream()) }
+            .map_err(super::error::from_driver)
+    }
+
+    fn mark(&mut self) -> Result<Self::Mark, GpuError> {
+        self.exec.record_event()
+    }
+
+    fn wait(&mut self, mark: &Self::Mark) -> Result<(), GpuError> {
+        mark.synchronize().map_err(super::error::from_driver)
     }
 }
 
