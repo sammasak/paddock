@@ -694,10 +694,15 @@ impl Engine {
                     // themselves (qwen35's clamp), but if an allocation still
                     // OOMs, halve and retry instead of cliff-dropping straight
                     // to the serial engine - a narrower batch beats no batch.
+                    // Ok(c) is a built batch lane, even when the model narrowed
+                    // it to c = 1: it serves through the batched loop, as a
+                    // max_batch = 1 serve does. The serial loop would decode
+                    // with the token spine while `forward_prefill_stream` put
+                    // the prompt into the lane's slot 0.
                     let mut w = max_batch;
-                    let c = loop {
+                    let built = loop {
                         match generator.enable_batch(w) {
-                            Ok(c) => break c,
+                            Ok(c) => break Some(c.max(1)),
                             Err(GenError::Config(msg)) => {
                                 // provably infeasible config: fail startup with the
                                 // actionable message - halving the width (or serial
@@ -709,7 +714,7 @@ impl Engine {
                             Err(e) => {
                                 tracing::warn!("paddock: enable_batch({w}) failed: {e}");
                                 if w <= 2 {
-                                    break 1;
+                                    break None;
                                 }
                                 w /= 2;
                                 tracing::info!(
@@ -719,14 +724,20 @@ impl Engine {
                             }
                         }
                     };
-                    if c <= 1 {
-                        tracing::warn!(
+                    match built {
+                        Some(1) => tracing::warn!(
+                            "paddock: continuous batching narrowed to width 1 at this config - \
+                             concurrent requests queue. Lower --max-ctx or PADDOCK_MAX_BATCH so the \
+                             batched KV fits."
+                        ),
+                        Some(_) => {}
+                        None => tracing::warn!(
                             "paddock: continuous batching unavailable at this config - running the \
                              SERIAL engine (concurrent requests won't batch, though long prompts still \
                              bulk-prefill). Lower --max-ctx or PADDOCK_MAX_BATCH so the batched KV fits."
-                        );
+                        ),
                     }
-                    (c, c > 1)
+                    (built.unwrap_or(1), built.is_some())
                 } else {
                     // Single-user width (max_batch<=1): try the batched loop
                     // unconditionally rather than only when a drafter or
@@ -7415,6 +7426,80 @@ mod usage_tests {
             serial_prefilled_rows(0, vec![1, 2, 3, 4, 5], false),
             Some(5)
         );
+    }
+
+    /// A generator that builds its batch lane at width 1 whatever width is
+    /// asked (qwen35's width-by-VRAM clamp does this when the asked width does
+    /// not fit), and logs which entry points serve.
+    struct NarrowsToOne(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl Generator for NarrowsToOne {
+        fn reset(&mut self) {}
+        fn vocab(&self) -> usize {
+            2
+        }
+        fn enable_batch(&mut self, _max_batch: usize) -> Result<usize, GenError> {
+            Ok(1)
+        }
+        fn forward(&mut self, _token: u32) -> Result<Vec<f32>, GenError> {
+            self.0.lock().unwrap().push("serial step");
+            Ok(vec![0.0, 1.0])
+        }
+        fn forward_prefill_stream(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, GenError> {
+            self.0.lock().unwrap().push("stream prefill");
+            Ok(vec![0.0, 1.0])
+        }
+        fn forward_prefill_batch(
+            &mut self,
+            items: &[(usize, Vec<u32>)],
+        ) -> Result<Vec<Vec<f32>>, GenError> {
+            self.0.lock().unwrap().push("batched prefill");
+            Ok(items.iter().map(|_| vec![0.0, 1.0]).collect())
+        }
+        fn forward_batch(&mut self, tokens: &[u32], _: &[u32]) -> Result<Vec<f32>, GenError> {
+            self.0.lock().unwrap().push("batched decode");
+            Ok(tokens.iter().flat_map(|_| [0.0, 1.0]).collect())
+        }
+    }
+
+    /// A lane built narrower than `max_batch` asked is still a built lane: it
+    /// serves through the batched loop, as a `max_batch = 1` serve does. The
+    /// serial loop would decode with the token spine while the prompt went
+    /// into the batch lane's slot 0, and so continue from a state that never
+    /// saw the prompt.
+    #[test]
+    fn a_lane_narrowed_to_one_serves_through_the_batched_loop() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = NarrowsToOne(log.clone());
+        let engine =
+            Engine::spawn(4, move || Ok(Box::new(g) as Box<dyn Generator>)).expect("engine starts");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        engine
+            .submit(GenRequest {
+                prompt: vec![1, 1, 1],
+                max_tokens: 3,
+                sampler: SamplingParams::default(),
+                stop_tokens: Vec::new(),
+                events: tx,
+                mm_chunks: None,
+                constraint: None,
+                logprobs: None,
+                submitted: None,
+                canvas_read: None,
+                user_turn: false,
+                background: false,
+            })
+            .expect("submit");
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                TokenEvent::Done(..) => break,
+                TokenEvent::Error(e) => panic!("request failed: {e:?}"),
+                _ => {}
+            }
+        }
+        let log = log.lock().unwrap().clone();
+        assert!(log.contains(&"batched decode"), "{log:?}");
+        assert!(!log.contains(&"serial step"), "{log:?}");
     }
 }
 
