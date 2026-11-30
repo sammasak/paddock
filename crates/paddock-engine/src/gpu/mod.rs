@@ -60,6 +60,10 @@ pub use inkling2::{
     INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
     Inkling2Sorted,
 };
+// The disk backing's storage; the miss path that reads it comes next in the
+// stack, so only the artifact writer has a caller outside tests yet.
+#[allow(dead_code)]
+mod expert_store;
 mod host_plane;
 pub use host_plane::{HostMappedKq, HostMirror};
 mod moe_backing;

@@ -101,15 +101,15 @@ pub fn moe_cache_slots_pin() -> Option<usize> {
 /// scale streams. It holds no bytes and no address, so a slot plane can be
 /// sized from it whatever backs the experts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExpertPlaneLayout {
-    dims: Vec<usize>,
-    ty: GgmlType,
-    data_per_expert: usize,
-    scales_per_expert: usize,
+pub(super) struct ExpertPlaneLayout {
+    pub(super) dims: Vec<usize>,
+    pub(super) ty: GgmlType,
+    pub(super) data_per_expert: usize,
+    pub(super) scales_per_expert: usize,
 }
 
 impl ExpertPlaneLayout {
-    fn new(
+    pub(super) fn new(
         dims: &[usize],
         ty: GgmlType,
         data_bytes: usize,
@@ -147,13 +147,13 @@ impl ExpertPlaneLayout {
 /// `e * strides()[k]` into that section's stream, in the source and in the
 /// slot planes alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExpertLayerLayout {
-    n_expert: usize,
-    planes: [ExpertPlaneLayout; 3],
+pub(super) struct ExpertLayerLayout {
+    pub(super) n_expert: usize,
+    pub(super) planes: [ExpertPlaneLayout; 3],
 }
 
 impl ExpertLayerLayout {
-    fn new(planes: [ExpertPlaneLayout; 3]) -> Result<Self, GpuError> {
+    pub(super) fn new(planes: [ExpertPlaneLayout; 3]) -> Result<Self, GpuError> {
         let [g, u, d] = planes.each_ref().map(|p| p.dims[2]);
         if u != g || d != g {
             return Err(GpuError::Driver(format!(
@@ -179,7 +179,7 @@ impl ExpertLayerLayout {
     }
 
     /// Bytes one expert takes in each of the six sections.
-    fn strides(&self) -> [u64; 6] {
+    pub(super) fn strides(&self) -> [u64; 6] {
         let mut s = [0u64; 6];
         for (i, p) in self.planes.iter().enumerate() {
             s[2 * i] = p.data_per_expert as u64;
