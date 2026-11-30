@@ -956,7 +956,7 @@ mod tests {
 
     use std::sync::Arc;
 
-    use super::super::expert_store::{FakeRecordSource, Fault};
+    use super::super::expert_store::{FakeRecordSource, Fault, gate_unavailable};
     use super::super::moe_cache::ExpertPlaneLayout;
     use super::*;
 
@@ -1364,27 +1364,35 @@ mod tests {
         }
     }
 
-    /// A GPU gate's executor, or `None` with a notice when it cannot run;
-    /// under `PADDOCK_STRICT_GATES` (as `tests/common` reads it) a skip fails.
+    /// A GPU gate's executor, or `None` after a `SKIP:` notice (a failure
+    /// under strict gates).
     fn gate_executor() -> Option<GpuExecutor> {
-        let skip = |why: String| {
-            let strict = std::env::var("PADDOCK_STRICT_GATES")
-                .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
-            assert!(!strict, "gate cannot run: {why}");
-            eprintln!("SKIP: {why}");
-            None
-        };
         let Some(pack) = std::env::var_os("PADDOCK_PACK") else {
-            return skip("PADDOCK_PACK is not set".into());
+            gate_unavailable("PADDOCK_PACK is not set");
+            return None;
         };
         match GpuExecutor::new(0, Path::new(&pack)) {
             Ok(exec) => Some(exec),
-            Err(e) => skip(format!("no executor: {e}")),
+            Err(e) => {
+                gate_unavailable(&format!("no executor: {e}"));
+                None
+            }
         }
     }
 
     /// Set by the test to let [`hold_stream`] return.
     static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Sets `RELEASE` when dropped: made before the hold is installed, so a
+    /// panic anywhere after it releases the stream and the test fails rather
+    /// than hangs in `PinnedBuf`'s drop (which syncs the stream).
+    struct ReleaseOnDrop;
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            RELEASE.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 
     /// A host function on the stream: everything after it waits until
     /// `RELEASE` is set. It calls no CUDA API.
@@ -1413,6 +1421,8 @@ mod tests {
         let mut staging = PinnedBuf::new(exec.stream.clone(), rec.len()).expect("pinned");
         staging.as_mut().copy_from_slice(&rec);
         RELEASE.store(false, std::sync::atomic::Ordering::Release);
+        // declared after `staging`, `cache` and `exec`, so it drops first
+        let _release = ReleaseOnDrop;
         // SAFETY: `hold_stream` touches no CUDA API and returns once RELEASE
         // is set below; it takes no user data.
         let r = unsafe {
