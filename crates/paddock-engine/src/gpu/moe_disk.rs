@@ -39,7 +39,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use cudarc::driver::{CudaSlice, DevicePtr};
+use cudarc::driver::CudaSlice;
 use paddock_models::ggml_type::GgmlType;
 
 use super::expert_store::{
@@ -374,7 +374,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
             // as many misses as there are free buffers; with none free, wait
             // for the oldest batch's copies only, so the reads overlap
             // whatever the stream still runs
-            if self.pool.available() == 0 {
+            if self.pool.available() == 0 && !self.in_flight.is_empty() {
                 self.stats.staging_waits += 1;
                 self.drain_oldest(dev)?;
             }
@@ -589,7 +589,7 @@ pub(crate) struct MoeDiskBacking {
     state: Mutex<Option<Seat>>,
     scratch: Mutex<Scratch>,
     /// Set by the first `seat`.
-    routing: OnceLock<DiskRouting>,
+    routing: OnceLock<Mutex<DiskRouting>>,
 }
 
 /// One launch's slot routing on the device, shared by every layer (they run
@@ -602,127 +602,47 @@ pub(crate) struct DiskRouting {
     pub(crate) n_pairs: CudaSlice<u32>,
     pub(crate) tokens: CudaSlice<u32>,
     pub(crate) n_tokens: CudaSlice<u32>,
-    /// Pinned sources for the uploads, so they never sync the stream.
-    host: Mutex<HostRouting>,
-}
-
-/// Two pinned upload buffers, used in turn: one is written while the
-/// other's copies may still be pending. Each holds every routing word of
-/// one upload.
-struct HostRouting {
-    bufs: [PinnedBuf; 2],
-    /// Recorded after the copies out of each buffer.
-    done: [Option<cudarc::driver::CudaEvent>; 2],
-    next: usize,
-    /// A wait on an earlier upload failed: a buffer may still be read by a
-    /// copy with nothing left to wait on, so nothing is written again.
-    broken: bool,
 }
 
 impl DiskRouting {
     fn new(exec: &GpuExecutor, max_rows: usize, max_tokens: usize) -> Result<Self, GpuError> {
-        let words = 2 * max_rows + max_tokens + 2;
-        let pinned = || {
-            PinnedBuf::new(exec.stream.clone(), 4 * words)
-                .map_err(|e| GpuError::Driver(format!("expert routing: {e}")))
-        };
         Ok(Self {
             slots: exec.to_device_u32(&vec![MOE_CACHE_NONE; max_rows])?,
             pairs: exec.to_device_u32(&vec![0; max_rows])?,
             n_pairs: exec.to_device_u32(&[0])?,
             tokens: exec.to_device_u32(&vec![0; max_tokens])?,
             n_tokens: exec.to_device_u32(&[0])?,
-            host: Mutex::new(HostRouting {
-                bufs: [pinned()?, pinned()?],
-                done: [None, None],
-                next: 0,
-                broken: false,
-            }),
         })
     }
 
-    /// Upload `slots`, and a wave's `pairs` and `tokens` with their counts,
-    /// in stream order.
-    fn upload(
-        &self,
-        exec: &GpuExecutor,
-        slots: &[u32],
-        wave: Option<(&[u32], &[u32])>,
-    ) -> Result<(), GpuError> {
-        let mut h = lock(&self.host);
-        if h.broken {
-            return Err(broken());
+    /// Upload one wave's routing from `sc` in stream order, through the
+    /// executor's pinned small-upload ring.
+    fn upload(&mut self, exec: &GpuExecutor, sc: &Scratch, single: bool) -> Result<(), GpuError> {
+        if single {
+            return exec.htod(&sc.slots, &mut self.slots);
         }
-        let i = h.next;
-        // the copies out of this buffer, two uploads back
-        if let Some(ev) = &h.done[i]
-            && let Err(e) = ev.synchronize()
-        {
-            h.broken = true;
-            return Err(super::error::from_driver(e));
-        }
-        h.done[i] = None;
-        h.next ^= 1;
-        let (pairs, tokens) = wave.unwrap_or((&[], &[]));
-        let counts = [pairs.len() as u32, tokens.len() as u32];
-        let mut parts: Vec<(&CudaSlice<u32>, &[u32])> = vec![(&self.slots, slots)];
-        if wave.is_some() {
-            parts.extend([
-                (&self.pairs, pairs),
-                (&self.tokens, tokens),
-                (&self.n_pairs, &counts[..1]),
-                (&self.n_tokens, &counts[1..]),
-            ]);
-        }
-        let HostRouting {
-            bufs, done, broken, ..
-        } = &mut *h;
-        let buf = bufs[i].as_mut();
-        let mut at = 0;
-        let mut r = Ok(());
-        for (dst, src) in parts {
-            let n = 4 * src.len();
-            if src.len() > dst.len() || at + n > buf.len() {
-                r = Err(GpuError::Driver(format!(
-                    "expert disk backing: {} routing words over a {}-word buffer",
-                    src.len(),
-                    dst.len()
-                )));
-                break;
-            }
-            for (b, w) in buf[at..at + n].as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                b.copy_from_slice(&w.to_ne_bytes());
-            }
-            let (p, _g) = dst.device_ptr(&exec.stream);
-            // SAFETY: `dst` holds at least `src.len()` u32s (checked above),
-            // and the copy is ordered on the stream after every kernel
-            // already reading it. Its pinned source is not written again
-            // until the event recorded below has completed.
-            r = unsafe {
-                cudarc::driver::result::memcpy_htod_async(
-                    p,
-                    &buf[at..at + n],
-                    exec.stream.cu_stream(),
-                )
-            }
-            .map_err(super::error::from_driver);
-            if r.is_err() {
-                break;
-            }
-            at += n;
-        }
-        match exec.record_event() {
-            Ok(ev) => done[i] = Some(ev),
-            // no event to wait on before the next write: wait now
-            Err(e) => {
-                if let Err(s) = exec.stream.synchronize() {
-                    *broken = true;
-                    return Err(super::error::from_driver(s));
-                }
-                r = r.and(Err(e));
-            }
-        }
-        r
+        exec.htod(&sc.routing, &mut self.slots)?;
+        exec.htod(&sc.pairs, &mut self.pairs)?;
+        exec.htod(&sc.tokens, &mut self.tokens)?;
+        exec.htod(&[sc.pairs.len() as u32], &mut self.n_pairs)?;
+        exec.htod(&[sc.tokens.len() as u32], &mut self.n_tokens)
+    }
+}
+
+/// One planned launch, bound to the cache and layer it was planned for and
+/// to the plan it came from: [`MoeDiskBacking::fill_wave`] takes it, so a
+/// wave is filled into the cache and layer its routing was planned on.
+pub(crate) struct LaunchPlan<'c> {
+    cache: &'c ExpertCache,
+    layer: usize,
+    n_active: usize,
+    n_waves: usize,
+    generation: u64,
+}
+
+impl LaunchPlan<'_> {
+    pub(crate) fn n_waves(&self) -> usize {
+        self.n_waves
     }
 }
 
@@ -753,7 +673,8 @@ impl MoeDiskBacking {
 
     /// Seat `slots` per layer: the caches' LRUs, the pinned staging pool,
     /// and routing for launches of up to `max_tokens` tokens at
-    /// top-`n_active`. Returns one slot cache per layer, in layer order.
+    /// top-`n_active`. Returns one slot cache per layer, in layer order; a
+    /// re-seat starts from empty slots, and a broken backing stays broken.
     pub(crate) fn seat(
         &self,
         exec: &GpuExecutor,
@@ -769,7 +690,7 @@ impl MoeDiskBacking {
             return Err(GpuError::MissingOp("kquant_moe_down_list"));
         }
         let max_rows = max_tokens * n_active;
-        match self.routing.get() {
+        match self.routing.get().map(lock) {
             Some(r) if r.slots.len() < max_rows || r.tokens.len() < max_tokens => {
                 return Err(GpuError::Driver(format!(
                     "expert disk backing: seated for {} routed rows, asked for {max_rows}",
@@ -778,18 +699,14 @@ impl MoeDiskBacking {
             }
             Some(_) => {}
             None => {
-                let _ = self
-                    .routing
-                    .set(DiskRouting::new(exec, max_rows, max_tokens)?);
+                let r = DiskRouting::new(exec, max_rows, max_tokens)?;
+                let _ = self.routing.set(Mutex::new(r));
             }
         }
-        let caches = self
-            .layouts
-            .iter()
-            .map(|l| exec.new_expert_cache_for_disk(l, slots, max_rows))
+        let caches = (self.layouts.iter().enumerate())
+            .map(|(i, l)| exec.new_expert_cache_for_disk(l, i, slots, max_rows))
             .collect::<Result<Vec<_>, _>>()?;
         let mut state = lock(&self.state);
-        // a re-seat starts from empty slots
         let source = match state.take() {
             Some(Seat::Open(s)) => s,
             Some(Seat::Seated(x)) => x.into_source(&mut EventWaiter)?,
@@ -800,9 +717,8 @@ impl MoeDiskBacking {
         let records = slots.min(MAX_STAGING_RECORDS);
         let pool = StagingPool::new(records, len, |n| PinnedBuf::new(stream.clone(), n))
             .map_err(|e| GpuError::Driver(format!("expert staging: {e}")))?;
-        *state = Some(Seat::Seated(Box::new(DiskExperts::new(
-            source, pool, slots,
-        )?)));
+        let x = DiskExperts::new(source, pool, slots)?;
+        *state = Some(Seat::Seated(Box::new(x)));
         Ok(caches)
     }
 
@@ -814,97 +730,62 @@ impl MoeDiskBacking {
         }
     }
 
-    /// Plan one launch of `layer`: download its `rows` routed ids from `idx`
-    /// (a host sync) and assign its experts to waves that fit the cache.
-    /// Returns the wave count; each wave is then served by [`fill_wave`] and
-    /// the caller's expert kernels over the routing it returns.
+    /// Plan one launch of `layer` on its `cache`: download its `rows` routed
+    /// ids from `idx` (a host sync) and assign its experts to waves that fit
+    /// the cache. Each wave is then served by [`fill_wave`] and the caller's
+    /// expert kernels over the routing it returns.
     ///
     /// [`fill_wave`]: MoeDiskBacking::fill_wave
-    pub(crate) fn plan(
+    pub(crate) fn plan<'c>(
         &self,
         exec: &GpuExecutor,
-        cache: &ExpertCache,
+        cache: &'c ExpertCache,
+        layer: usize,
         idx: &CudaSlice<u32>,
         rows: usize,
         n_active: usize,
-    ) -> Result<usize, GpuError> {
+    ) -> Result<LaunchPlan<'c>, GpuError> {
+        if cache.disk_layer() != Some(layer) || layer >= self.layouts.len() {
+            return Err(GpuError::Driver(format!(
+                "expert disk backing: layer {layer} planned on the cache of {:?}",
+                cache.disk_layer()
+            )));
+        }
         if let Some(Seat::Seated(x)) = &mut *lock(&self.state) {
             x.settle(&mut CacheCopier { exec, cache })?;
         }
+        let ids = exec.to_host_u32_len(idx, rows)?;
         let mut sc = lock(&self.scratch);
-        sc.n_waves = 0;
-        sc.ids = exec.to_host_u32_len(idx, rows)?;
-        let Scratch { ids, wave_of, .. } = &mut *sc;
-        let n = plan_waves(ids, n_active, cache.n_expert, cache.slots, wave_of)?;
-        sc.n_waves = n;
-        Ok(n)
+        let n_waves = sc.plan(ids, n_active, cache.n_expert, cache.slots)?;
+        Ok(LaunchPlan {
+            cache,
+            layer,
+            n_active,
+            n_waves,
+            generation: sc.generation,
+        })
     }
 
-    /// Fill wave `wave` (from the last `plan`) of `layer` into `cache` and
-    /// upload its routing: every row's slot when the launch has one wave,
-    /// else the wave's (its pairs to their slots, the rest absent) with its
-    /// pair and token lists.
+    /// Fill wave `wave` of `plan` into its cache and upload its routing.
     pub(crate) fn fill_wave(
         &self,
         exec: &GpuExecutor,
-        cache: &ExpertCache,
-        layer: usize,
-        n_active: usize,
+        plan: &LaunchPlan<'_>,
         wave: usize,
-    ) -> Result<&DiskRouting, GpuError> {
+    ) -> Result<std::sync::MutexGuard<'_, DiskRouting>, GpuError> {
         let dr = self.routing.get().ok_or(MoeDiskRefusal::NoCache)?;
         let mut state = lock(&self.state);
         let Some(Seat::Seated(x)) = &mut *state else {
             return Err(MoeDiskRefusal::NoCache.into());
         };
         let mut sc = lock(&self.scratch);
-        if wave >= sc.n_waves {
-            return Err(GpuError::Driver(format!(
-                "expert disk backing: wave {wave} of {} planned",
-                sc.n_waves
-            )));
-        }
-        let mut dev = CacheCopier { exec, cache };
-        let Scratch {
-            ids,
-            wave_of,
-            n_waves,
-            rows,
-            slots,
-            routing,
-            pairs,
-            tokens,
-        } = &mut *sc;
-        if *n_waves == 1 {
-            slots.clear();
-            slots.resize(ids.len(), MOE_CACHE_NONE);
-            x.fill(layer, ids, slots, &mut dev)?;
-            dr.upload(exec, slots, None)?;
-            return Ok(dr);
-        }
-        let w = wave as u32;
-        pairs.clear();
-        rows.clear();
-        tokens.clear();
-        for (p, &e) in ids.iter().enumerate() {
-            if wave_of[e as usize] == w {
-                pairs.push(p as u32);
-                rows.push(e);
-                let t = (p / n_active) as u32;
-                if tokens.last() != Some(&t) {
-                    tokens.push(t);
-                }
-            }
-        }
-        slots.clear();
-        slots.resize(rows.len(), MOE_CACHE_NONE);
-        x.fill(layer, rows, slots, &mut dev)?;
-        routing.clear();
-        routing.resize(ids.len(), MOE_CACHE_NONE);
-        for (&p, &s) in pairs.iter().zip(slots.iter()) {
-            routing[p as usize] = s;
-        }
-        dr.upload(exec, routing, Some((pairs, tokens)))?;
+        let mut dev = CacheCopier {
+            exec,
+            cache: plan.cache,
+        };
+        let single = sc.fill_wave(x, &mut dev, plan, wave)?;
+        let mut dr = lock(dr);
+        dr.upload(exec, &sc, single)?;
         Ok(dr)
     }
 }
@@ -912,6 +793,8 @@ impl MoeDiskBacking {
 /// Per-launch host scratch of a disk backing.
 #[derive(Default)]
 struct Scratch {
+    /// Counts plans, so a fill refuses a plan that is not the last one.
+    generation: u64,
     /// The launch's routed ids, one per `(token, expert)` pair.
     ids: Vec<u32>,
     /// Each expert's wave, and the wave count, from `plan_waves`.
@@ -924,6 +807,84 @@ struct Scratch {
     routing: Vec<u32>,
     pairs: Vec<u32>,
     tokens: Vec<u32>,
+}
+
+impl Scratch {
+    /// Take a launch's routed `ids` and plan its waves; returns the count.
+    fn plan(
+        &mut self,
+        ids: Vec<u32>,
+        n_active: usize,
+        n_expert: usize,
+        slots: usize,
+    ) -> Result<usize, GpuError> {
+        self.generation += 1;
+        self.n_waves = 0;
+        self.ids = ids;
+        self.n_waves = plan_waves(&self.ids, n_active, n_expert, slots, &mut self.wave_of)?;
+        Ok(self.n_waves)
+    }
+
+    /// Fill wave `wave` of `plan` through `dev` and lay out its routing:
+    /// every row's slot in `slots` when the launch has one wave (returns
+    /// true), else the wave's pairs to their slots and every other pair
+    /// absent in `routing`, with the wave's pairs and tokens.
+    fn fill_wave<B: AsRef<[u8]> + AsMut<[u8]>, M>(
+        &mut self,
+        x: &mut DiskExperts<B, M>,
+        dev: &mut impl SlotCopier<Mark = M>,
+        plan: &LaunchPlan<'_>,
+        wave: usize,
+    ) -> Result<bool, GpuError> {
+        self.fill_wave_at(x, dev, plan.layer, plan.n_active, plan.generation, wave)
+    }
+
+    fn fill_wave_at<B: AsRef<[u8]> + AsMut<[u8]>, M>(
+        &mut self,
+        x: &mut DiskExperts<B, M>,
+        dev: &mut impl SlotCopier<Mark = M>,
+        layer: usize,
+        n_active: usize,
+        generation: u64,
+        wave: usize,
+    ) -> Result<bool, GpuError> {
+        if generation != self.generation || wave >= self.n_waves {
+            return Err(GpuError::Driver(format!(
+                "expert disk backing: wave {wave} of plan {generation} (the last of {} waves is \
+                 plan {})",
+                self.n_waves, self.generation
+            )));
+        }
+        if self.n_waves == 1 {
+            self.slots.clear();
+            self.slots.resize(self.ids.len(), MOE_CACHE_NONE);
+            x.fill(layer, &self.ids, &mut self.slots, dev)?;
+            return Ok(true);
+        }
+        let w = wave as u32;
+        self.pairs.clear();
+        self.rows.clear();
+        self.tokens.clear();
+        for (p, &e) in self.ids.iter().enumerate() {
+            if self.wave_of[e as usize] == w {
+                self.pairs.push(p as u32);
+                self.rows.push(e);
+                let t = (p / n_active) as u32;
+                if self.tokens.last() != Some(&t) {
+                    self.tokens.push(t);
+                }
+            }
+        }
+        self.slots.clear();
+        self.slots.resize(self.rows.len(), MOE_CACHE_NONE);
+        x.fill(layer, &self.rows, &mut self.slots, dev)?;
+        self.routing.clear();
+        self.routing.resize(self.ids.len(), MOE_CACHE_NONE);
+        for (&p, &s) in self.pairs.iter().zip(&self.slots) {
+            self.routing[p as usize] = s;
+        }
+        Ok(false)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1403,24 +1364,69 @@ mod tests {
         }
     }
 
-    /// The `SlotCopier` contract on a real device: the bytes a slot holds
-    /// after a wait on a later mark are the source's at enqueue, and a source
-    /// rewritten after that wait no longer reaches the slot. Needs the GPU
-    /// and a pack (`PADDOCK_PACK`); skipped without them unless
-    /// `PADDOCK_STRICT_GATES=1`, which makes the skip a failure.
+    /// A GPU gate's executor, or `None` with a notice when it cannot run;
+    /// under `PADDOCK_STRICT_GATES` (as `tests/common` reads it) a skip fails.
+    fn gate_executor() -> Option<GpuExecutor> {
+        let skip = |why: String| {
+            let strict = std::env::var("PADDOCK_STRICT_GATES")
+                .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+            assert!(!strict, "gate cannot run: {why}");
+            eprintln!("SKIP: {why}");
+            None
+        };
+        let Some(pack) = std::env::var_os("PADDOCK_PACK") else {
+            return skip("PADDOCK_PACK is not set".into());
+        };
+        match GpuExecutor::new(0, Path::new(&pack)) {
+            Ok(exec) => Some(exec),
+            Err(e) => skip(format!("no executor: {e}")),
+        }
+    }
+
+    /// Set by the test to let [`hold_stream`] return.
+    static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A host function on the stream: everything after it waits until
+    /// `RELEASE` is set. It calls no CUDA API.
+    unsafe extern "C" fn hold_stream(_: *mut std::ffi::c_void) {
+        while !RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The `SlotCopier` contract on a real device. The stream is held so the
+    /// copies are still pending at the mark; a real wait blocks until they
+    /// ran (the hold is released meanwhile), and the source is rewritten only
+    /// after it returns. A copier whose wait returned early would let the
+    /// copies read the rewritten bytes, and the slot would not hold the
+    /// record. Skips without `PADDOCK_PACK` and fails under strict.
     #[test]
     fn gpu_enqueue_reads_its_source_until_the_wait() {
-        let strict = std::env::var("PADDOCK_STRICT_GATES").as_deref() == Ok("1");
-        let Some(pack) = std::env::var_os("PADDOCK_PACK") else {
-            assert!(!strict, "gate cannot run: PADDOCK_PACK is not set");
+        let Some(exec) = gate_executor() else {
             return;
         };
-        let exec = GpuExecutor::new(0, Path::new(&pack)).expect("executor");
         let layout = &layouts()[1];
-        let cache = exec.new_expert_cache_for_disk(layout, 2, 8).expect("cache");
+        let cache = exec
+            .new_expert_cache_for_disk(layout, 1, 2, 8)
+            .expect("cache");
         let rec = record(1, 5);
         let mut staging = PinnedBuf::new(exec.stream.clone(), rec.len()).expect("pinned");
         staging.as_mut().copy_from_slice(&rec);
+        RELEASE.store(false, std::sync::atomic::Ordering::Release);
+        // SAFETY: `hold_stream` touches no CUDA API and returns once RELEASE
+        // is set below; it takes no user data.
+        let r = unsafe {
+            cudarc::driver::sys::cuLaunchHostFunc(
+                exec.stream.cu_stream(),
+                Some(hold_stream),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            r,
+            cudarc::driver::sys::CUresult::CUDA_SUCCESS,
+            "hold the stream"
+        );
         let mut dev = CacheCopier {
             exec: &exec,
             cache: &cache,
@@ -1433,8 +1439,17 @@ mod tests {
             off += n;
         }
         let mark = dev.mark().expect("mark");
+        assert!(
+            !mark.is_complete(),
+            "the copies are still pending behind the hold"
+        );
+        let release = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            RELEASE.store(true, std::sync::atomic::Ordering::Release);
+        });
         dev.wait(&mark).expect("wait");
         staging.as_mut().fill(0xa5);
+        release.join().expect("release thread");
         exec.stream.synchronize().expect("sync");
         let mut got = Vec::new();
         for (k, p) in [&cache.gate, &cache.up, &cache.down]
@@ -1450,9 +1465,60 @@ mod tests {
                 );
             }
         }
-        assert_eq!(got, rec, "slot 1 holds the record as enqueued");
+        assert_eq!(got, rec, "slot 1 holds the record as it was at enqueue");
+        // SAFETY: refused before any copy is enqueued (no seventh stream).
         let bad = unsafe { dev.enqueue(6, 1, &staging.as_ref()[..1]) };
         assert!(bad.is_err(), "a seventh stream is refused");
+    }
+
+    /// A plan for `layer` as `MoeDiskBacking::plan` makes one, without a
+    /// device: only `fill_wave`'s host half reads it.
+    fn plan_of(sc: &Scratch, layer: usize, n_active: usize) -> (usize, u64, usize) {
+        (layer, sc.generation, n_active)
+    }
+
+    #[test]
+    fn waves_gather_their_pairs_and_scatter_their_slots() {
+        let mut x = experts(2, 2);
+        let mut dev = FakeDevice::new(2);
+        let mut sc = Scratch::default();
+        // three tokens at top-2 over four experts and two slots: two waves
+        let ids = vec![0, 1, 2, 3, 1, 2];
+        assert_eq!(sc.plan(ids.clone(), 2, N_EXPERT, 2).expect("plan"), 2);
+        let (layer, generation, n_active) = plan_of(&sc, 0, 2);
+        for (wave, pairs, tokens) in [
+            (0, vec![0, 1, 4], vec![0, 2]),
+            (1, vec![2, 3, 5], vec![1, 2]),
+        ] {
+            let single = sc
+                .fill_wave_at(&mut x, &mut dev, layer, n_active, generation, wave)
+                .expect("fill");
+            assert!(!single);
+            assert_eq!((&sc.pairs, &sc.tokens), (&pairs, &tokens), "wave {wave}");
+            dev.flush();
+            for (p, &s) in sc.routing.iter().enumerate() {
+                if pairs.contains(&(p as u32)) {
+                    assert_eq!(dev.slot(s), record(0, ids[p] as usize), "pair {p}");
+                } else {
+                    assert_eq!(s, MOE_CACHE_NONE, "pair {p} is outside wave {wave}");
+                }
+            }
+        }
+        let stale = sc.fill_wave_at(&mut x, &mut dev, layer, n_active, generation - 1, 0);
+        assert!(stale.is_err(), "a plan that is not the last one");
+        let past = sc.fill_wave_at(&mut x, &mut dev, layer, n_active, generation, 2);
+        assert!(past.is_err(), "a wave past the plan");
+        // a wave holding more experts than the cache is refused, not filled
+        sc.wave_of[3] = 0;
+        let wide = sc.fill_wave_at(&mut x, &mut dev, layer, n_active, generation, 0);
+        assert!(wide.is_err());
+        // one wave: every row's slot, no lists
+        sc.plan(vec![1, 2], 2, N_EXPERT, 2).expect("plan");
+        let (layer, generation, n_active) = plan_of(&sc, 0, 2);
+        let single = sc.fill_wave_at(&mut x, &mut dev, layer, n_active, generation, 0);
+        assert!(single.expect("fill"));
+        dev.flush();
+        assert_eq!(dev.slot(sc.slots[1]), record(0, 2));
     }
 
     #[test]

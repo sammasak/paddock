@@ -273,6 +273,9 @@ pub struct ExpertCache {
     /// No sources on a disk-backed cache: its misses arrive through
     /// [`CacheCopier`], never the fill kernel.
     src: Option<[u64; 6]>,
+    /// The disk backing's layer this cache was seated for; `None` on the
+    /// host-mapped path.
+    disk_layer: Option<usize>,
     dst: [u64; 6],
     bytes: [u64; 6],
 }
@@ -319,6 +322,10 @@ impl ExpertCache {
             + self.down.scales.len()) as u64
     }
 
+    pub(super) fn disk_layer(&self) -> Option<usize> {
+        self.disk_layer
+    }
+
     /// Bytes one slot (one expert across the three planes) costs, from the
     /// mirrors' per-expert strides.
     pub fn slot_bytes(gate: &HostMappedKq, up: &HostMappedKq, down: &HostMappedKq) -> u64 {
@@ -356,15 +363,19 @@ impl GpuExecutor {
         self.new_expert_cache_from_layout(&layout, Some(src), slots, max_rows)
     }
 
-    /// A `slots`-expert cache whose misses the disk backing copies in from
-    /// the host (`moe_disk.rs`): the same slot planes, no fill sources.
+    /// A `slots`-expert cache for MoE layer `layer` whose misses the disk
+    /// backing copies in from the host (`moe_disk.rs`): the same slot
+    /// planes, no fill sources.
     pub(super) fn new_expert_cache_for_disk(
         &self,
         layout: &ExpertLayerLayout,
+        layer: usize,
         slots: usize,
         max_rows: usize,
     ) -> Result<ExpertCache, GpuError> {
-        self.new_expert_cache_from_layout(layout, None, slots, max_rows)
+        let mut c = self.new_expert_cache_from_layout(layout, None, slots, max_rows)?;
+        c.disk_layer = Some(layer);
+        Ok(c)
     }
 
     /// The cache itself needs only the layer's layout and where misses
@@ -433,6 +444,7 @@ impl GpuExecutor {
             rows_w: self.to_device_u32(&vec![0u32; max_rows])?,
             n_rows_w: self.to_device_u32(&[0u32])?,
             src: src.map(|s| s.0),
+            disk_layer: None,
             dst,
             bytes,
         })

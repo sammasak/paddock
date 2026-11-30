@@ -132,8 +132,9 @@ pub struct PinnedBuf {
     stream: Arc<CudaStream>,
 }
 
-// SAFETY: the pointer is a driver allocation this value alone owns; the
-// engine thread owns every use, as for HostMirror.
+// SAFETY: the pointer is a PORTABLE driver allocation (usable from any
+// thread and context) that this value alone owns, so moving it to another
+// thread moves its only owner.
 unsafe impl Send for PinnedBuf {}
 
 impl PinnedBuf {
@@ -165,9 +166,9 @@ impl AsRef<[u8]> for PinnedBuf {
 
 impl AsMut<[u8]> for PinnedBuf {
     fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as above; `&mut self` makes the host view exclusive, and
-        // the staging pool hands a buffer out again only after the copies
-        // reading it have completed.
+        // SAFETY: as above; `&mut self` makes the host view exclusive. That a
+        // device copy is not still reading the bytes is the contract of
+        // whoever enqueued it (`moe_disk::SlotCopier::enqueue`).
         unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
