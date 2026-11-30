@@ -34,6 +34,7 @@
 //! overlap the kernels of the waves before it.
 
 use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -98,12 +99,20 @@ pub struct MoeDiskStats {
 }
 
 /// Host-side LRU over one layer's slots: the state the resolve kernel keeps
-/// in device memory on the host-mapped path, with the same walk.
+/// in device memory on the host-mapped path, with its walk. The tick is a
+/// `u32` that wraps as the kernel's does (`*tick + 1u`), and a victim is the
+/// lowest `last_use` in plain unsigned order, first index on ties, as the
+/// kernel compares them: after a wrap, slots used before it look newest.
+/// The kernel tells a slot pinned by this tick by `last_use == tick`, which
+/// at the wrap also skips unpinned slots (a `last_use` of `u32::MAX`, or of
+/// 0 at tick 0) and can find no victim; the host keeps the tick's pinned
+/// slots in `pinned`, so it always finds one while the experts fit.
 struct SlotLru {
     slot_of: Vec<u32>,
     expert_in: Vec<u32>,
     last_use: Vec<u32>,
     tick: u32,
+    pinned: Vec<bool>,
 }
 
 /// One miss: read `expert` into `slot`.
@@ -120,6 +129,7 @@ impl SlotLru {
             expert_in: vec![MOE_CACHE_NONE; slots],
             last_use: vec![0; slots],
             tick: 0,
+            pinned: vec![false; slots],
         }
     }
 
@@ -128,22 +138,22 @@ impl SlotLru {
     /// experts fit the slots, so a tick never evicts an expert it reads; the
     /// slots in `jobs` hold nothing valid until their fill completes.
     fn resolve(&mut self, rows: &[u32], slot_rows: &mut [u32], jobs: &mut Vec<MissJob>) {
-        self.tick += 1;
+        self.tick = self.tick.wrapping_add(1);
         let t = self.tick;
+        self.pinned.fill(false);
         for (r, &e) in rows.iter().enumerate() {
             let s = self.slot_of[e as usize];
             if s != MOE_CACHE_NONE {
                 slot_rows[r] = s;
                 self.last_use[s as usize] = t;
+                self.pinned[s as usize] = true;
                 continue;
             }
-            let (victim, _) = self
-                .last_use
-                .iter()
-                .enumerate()
-                .filter(|&(_, &lu)| lu != t)
-                .min_by_key(|&(c, &lu)| (lu, c))
+            let victim = (0..self.last_use.len())
+                .filter(|&c| !self.pinned[c])
+                .min_by_key(|&c| (self.last_use[c], c))
                 .expect("fill keeps a tick's distinct experts within the slots");
+            self.pinned[victim] = true;
             let old = self.expert_in[victim];
             if old != MOE_CACHE_NONE {
                 self.slot_of[old as usize] = MOE_CACHE_NONE;
@@ -214,15 +224,26 @@ pub(super) fn plan_waves(
 /// The disk backing of one model: its record source, the staging pool every
 /// layer shares (layers run one at a time), and each MoE layer's slot LRU.
 /// `M` is the device's copy mark.
+///
+/// Teardown: a staging buffer may be freed only once no copy can still read
+/// it. Dropping the backing frees the pool only when no lease is in flight
+/// or stranded; otherwise nothing here can wait for those copies, so the
+/// buffers are leaked on purpose. An owner that wants them back calls
+/// [`DiskExperts::settle`] before the drop; stranded buffers (copies with no
+/// mark) are always leaked.
 pub(super) struct DiskExperts<B, M> {
-    source: Box<dyn ExpertRecordSource>,
-    pool: StagingPool<B>,
+    /// Taken only by [`DiskExperts::into_source`].
+    source: Option<Box<dyn ExpertRecordSource>>,
+    /// Owns every staging buffer; dropped only by `Drop` below. Leases hold
+    /// an index and the free list, no memory, so their drop order does not
+    /// matter.
+    pool: ManuallyDrop<StagingPool<B>>,
     lru: Vec<SlotLru>,
     /// Leases whose copies were enqueued and not yet waited for, oldest
     /// first, each batch behind the mark taken after its copies.
     in_flight: VecDeque<(M, Vec<StagingLease>)>,
-    /// Leases of copies with no mark to wait on: held until the backing is
-    /// dropped (its pinned buffers drain the stream first), never reused.
+    /// Leases of copies with no mark to wait on: never reused, and their
+    /// buffers leaked when the backing is dropped.
     stranded: Vec<StagingLease>,
     jobs: Vec<MissJob>,
     broken: bool,
@@ -254,17 +275,19 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
         drop(leases);
         let mut lru = Vec::new();
         for (l, layout) in source.layouts().iter().enumerate() {
-            if slots == 0 || slots > layout.n_expert() {
+            let record = layout.strides().iter().sum::<u64>();
+            if slots == 0 || slots > layout.n_expert() || record > len as u64 {
                 return Err(GpuError::Driver(format!(
-                    "expert disk backing: layer {l}: {slots} slots over {} experts",
+                    "expert disk backing: layer {l}: {slots} slots over {} experts, \
+                     {record} byte records in {len} byte staging",
                     layout.n_expert()
                 )));
             }
             lru.push(SlotLru::new(layout.n_expert(), slots));
         }
         Ok(Self {
-            source,
-            pool,
+            source: Some(source),
+            pool: ManuallyDrop::new(pool),
             lru,
             in_flight: VecDeque::new(),
             stranded: Vec::new(),
@@ -327,10 +350,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
         let mut jobs = std::mem::take(&mut self.jobs);
         jobs.clear();
         self.lru[layer].resolve(rows, slot_rows, &mut jobs);
-        self.stats.rows += rows.len() as u64;
         let r = self.fill_jobs(layer, &jobs, dev);
-        if r.is_err() {
-            self.lru[layer].invalidate(&jobs);
+        match r {
+            Ok(()) => self.stats.rows += rows.len() as u64,
+            Err(_) => self.lru[layer].invalidate(&jobs),
         }
         self.jobs = jobs;
         r
@@ -342,7 +365,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
         jobs: &[MissJob],
         dev: &mut impl SlotCopier<Mark = M>,
     ) -> Result<(), GpuError> {
-        let streams = self.source.layouts()[layer].strides().map(|b| b as usize);
+        let streams = held(&self.source).layouts()[layer]
+            .strides()
+            .map(|b| b as usize);
+        let record = streams.iter().sum::<usize>();
         let mut todo = jobs;
         while !todo.is_empty() {
             // as many misses as there are free buffers; with none free, wait
@@ -365,11 +391,18 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
             for j in batch {
                 let lease = self.pool.acquire().expect("counted free");
                 let buf = self.pool.buf_mut(&lease);
-                let read = self.source.read_record(layer, j.expert as usize, buf);
+                let read = held(&self.source).read_record(layer, j.expert as usize, buf);
                 // a failed read returns the batch's leases: nothing was
                 // enqueued from them
                 leases.push(lease);
                 let len = read.map_err(GpuError::ExpertIo)?;
+                if len != record {
+                    return Err(GpuError::Driver(format!(
+                        "expert disk backing: layer {layer} expert {}: a {len} byte read for a \
+                         {record} byte record",
+                        j.expert
+                    )));
+                }
                 self.stats.bytes_read += len as u64;
             }
             self.stats.read_time += t0.elapsed();
@@ -385,7 +418,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
                     // SAFETY: the lease joins `in_flight` behind a mark taken
                     // below, or `stranded` with the backing broken; it goes
                     // back to the pool only after a wait on its mark returned
-                    // Ok, and the pool never hands out a leased buffer.
+                    // Ok, and the pool never hands out a leased buffer. The
+                    // buffer is freed only by the pool's drop, which `Drop`
+                    // skips while any lease is in flight or stranded.
                     let r = unsafe { dev.enqueue(k, j.slot, &buf[off..off + len]) };
                     if let Err(e) = r {
                         sent.push(lease);
@@ -437,6 +472,16 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
         Ok(())
     }
 
+    /// The source back, for a re-seat: every outstanding copy is waited for
+    /// first, so the staging pool is freed. A broken backing stays broken.
+    pub(super) fn into_source(
+        mut self,
+        dev: &mut impl SlotCopier<Mark = M>,
+    ) -> Result<Box<dyn ExpertRecordSource>, GpuError> {
+        self.settle(dev)?;
+        Ok(self.source.take().expect("held until into_source"))
+    }
+
     /// Wait for the oldest batch's copies and give its buffers back.
     fn drain_oldest(&mut self, dev: &mut impl SlotCopier<Mark = M>) -> Result<(), GpuError> {
         let Some((mark, _)) = self.in_flight.front() else {
@@ -451,6 +496,22 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
         }
         self.in_flight.pop_front();
         Ok(())
+    }
+}
+
+/// The source of a backing that has not given it back.
+fn held(s: &Option<Box<dyn ExpertRecordSource>>) -> &dyn ExpertRecordSource {
+    s.as_deref().expect("held until into_source")
+}
+
+impl<B, M> Drop for DiskExperts<B, M> {
+    fn drop(&mut self) {
+        if self.in_flight.is_empty() && self.stranded.is_empty() {
+            // SAFETY: the pool is dropped once, here, and never used after.
+            unsafe { ManuallyDrop::drop(&mut self.pool) };
+        }
+        // else a copy may still read the buffers and nothing here can wait
+        // for it: they are leaked (see the type's doc)
     }
 }
 
@@ -731,7 +792,7 @@ impl MoeDiskBacking {
         // a re-seat starts from empty slots
         let source = match state.take() {
             Some(Seat::Open(s)) => s,
-            Some(Seat::Seated(x)) => x.source,
+            Some(Seat::Seated(x)) => x.into_source(&mut EventWaiter)?,
             None => return Err(broken()),
         };
         let (len, _) = source.staging();
@@ -871,7 +932,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Drop for MoeDiskBacking {
     /// The counters at unload, so every run reports them without a probe.
+    /// Settles the staging copies first, so the pinned buffers are freed
+    /// rather than leaked (see [`DiskExperts`]'s teardown).
     fn drop(&mut self) {
+        if let Some(Seat::Seated(x)) = &mut *lock(&self.state) {
+            let _ = x.settle(&mut EventWaiter);
+        }
         let s = self.stats();
         if s.rows > 0 {
             tracing::info!(
@@ -885,6 +951,30 @@ impl Drop for MoeDiskBacking {
                 "disk-backed MoE experts: totals at unload"
             );
         }
+    }
+}
+
+/// A copier that only waits: settles a backing's copies by their events
+/// alone, where no slot cache is at hand (a re-seat, the drop).
+struct EventWaiter;
+
+impl SlotCopier for EventWaiter {
+    type Mark = cudarc::driver::CudaEvent;
+
+    unsafe fn enqueue(&mut self, _: usize, _: u32, _: &[u8]) -> Result<(), GpuError> {
+        Err(GpuError::Driver(
+            "expert disk backing: a wait-only copier".into(),
+        ))
+    }
+
+    fn mark(&mut self) -> Result<Self::Mark, GpuError> {
+        Err(GpuError::Driver(
+            "expert disk backing: a wait-only copier".into(),
+        ))
+    }
+
+    fn wait(&mut self, mark: &Self::Mark) -> Result<(), GpuError> {
+        mark.synchronize().map_err(super::error::from_driver)
     }
 }
 
@@ -1236,6 +1326,10 @@ mod tests {
         dev.fail_wait = true;
         // the next fill must wait for the last one's copies first
         assert!(x.fill(0, &[3], &mut slot_rows[..1], &mut dev).is_err());
+        assert_eq!(
+            x.lru[0].slot_of[3], MOE_CACHE_NONE,
+            "the failed fill's slot"
+        );
         dev.fail_wait = false;
         assert!(x.fill(0, &[1], &mut slot_rows[..1], &mut dev).is_err());
         assert!(x.settle(&mut dev).is_err());
@@ -1359,5 +1453,85 @@ mod tests {
         assert_eq!(got, rec, "slot 1 holds the record as enqueued");
         let bad = unsafe { dev.enqueue(6, 1, &staging.as_ref()[..1]) };
         assert!(bad.is_err(), "a seventh stream is refused");
+    }
+
+    #[test]
+    fn the_tick_wraps_and_victims_keep_the_kernels_order() {
+        let mut lru = SlotLru::new(N_EXPERT, 3);
+        lru.tick = u32::MAX - 1;
+        let (mut slots, mut jobs) = ([0u32; 3], Vec::new());
+        lru.resolve(&[1, 2], &mut slots[..2], &mut jobs);
+        assert_eq!((lru.tick, &slots[..2]), (u32::MAX, &[0, 1][..]));
+        // tick 0: the empty slot (last_use 0) is still taken, where the
+        // kernel's `last_use != tick` would find no victim
+        lru.resolve(&[3], &mut slots[..1], &mut jobs);
+        assert_eq!((lru.tick, slots[0]), (0, 2));
+        // plain unsigned order, as the kernel compares: 3 (used at tick 0)
+        // looks older than 1 and 2 (used at u32::MAX)
+        lru.resolve(&[4], &mut slots[..1], &mut jobs);
+        assert_eq!((slots[0], lru.slot_of[3]), (2, MOE_CACHE_NONE));
+        // a tick's own experts are never its victims, across the wrap
+        lru.resolve(&[1, 2, 5], &mut slots, &mut jobs);
+        assert_eq!(slots, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_failed_read_in_a_later_batch_invalidates_the_whole_launch() {
+        let source = Arc::new(FakeRecordSource::new(layouts(), record));
+        let mut x = experts_over(Arc::clone(&source), 4, 2);
+        let mut dev = FakeDevice::new(4);
+        // 1 and 2 go out as a batch; 3 fails after a wait for their copies
+        source.fail_next(0, 3, Fault::Short);
+        let mut slot_rows = [MOE_CACHE_NONE; 3];
+        assert!(x.fill(0, &[1, 2, 3], &mut slot_rows, &mut dev).is_err());
+        assert!(all_empty(&x), "the first batch's slots too");
+        assert_eq!(x.pool.available() + held(&x), 2, "no lease lost");
+        fill_and_check(&mut x, &mut dev, 0, &[1, 2, 3]);
+    }
+
+    /// A staging buffer that counts its drops.
+    struct Counted(Vec<u8>, std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl AsRef<[u8]> for Counted {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl AsMut<[u8]> for Counted {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    #[test]
+    fn teardown_frees_staging_only_when_no_copy_can_read_it() {
+        let run = |settle: bool, fail_mark: bool| {
+            let freed = std::rc::Rc::new(std::cell::Cell::new(0));
+            let source = FakeRecordSource::new(layouts(), record);
+            let len = source.staging().0;
+            let alloc = |n| Ok(Counted(vec![0u8; n], std::rc::Rc::clone(&freed)));
+            let pool = StagingPool::new(2, len, alloc).expect("pool");
+            let mut x = DiskExperts::new(Box::new(source), pool, 4).expect("experts");
+            let mut dev = FakeDevice::new(4);
+            dev.fail_mark = fail_mark;
+            let mut slot_rows = [MOE_CACHE_NONE; 2];
+            let filled = x.fill(0, &[1, 2], &mut slot_rows, &mut dev);
+            assert_eq!(filled.is_ok(), !fail_mark);
+            if settle {
+                assert_eq!(x.settle(&mut dev).is_ok(), !fail_mark);
+            }
+            drop(x);
+            freed.get()
+        };
+        assert_eq!(run(true, false), 2, "settled: every buffer freed");
+        assert_eq!(run(false, false), 0, "a copy in flight: leaked, not freed");
+        assert_eq!(run(true, true), 0, "stranded copies: leaked");
     }
 }
