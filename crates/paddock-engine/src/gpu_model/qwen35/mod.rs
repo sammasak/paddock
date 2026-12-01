@@ -1436,7 +1436,7 @@ impl GpuQwen35 {
             .moe
             .ok_or_else(|| GpuModelError::Unsupported("disk backing on a dense model".into()))?;
         self.ensure_decode()?;
-        self.ensure_scratch(self.max_ctx)?;
+        self.ensure_scratch(self.max_ctx.min(self.prefill_chunk_rows))?;
         let headroom = self.exec.vram_headroom().ok_or_else(|| {
             GpuModelError::Unsupported(
                 "disk-backed MoE experts: free VRAM could not be read to size the slot cache"
