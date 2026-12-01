@@ -1,12 +1,18 @@
 //! `[moe_offload]` on disk against host-mapped on the 35B-A3B UD file. The
 //! engine arms one offload value per process, so each arm runs in a child of
-//! this test binary and prints its results; the parent compares them. For
-//! each prompt: the prefill logits (as a digest) and 16 greedy tokens must be
-//! the same bit for bit. The prompts sit where both arms run the same kernel
-//! class: 2 tokens (16 routed rows, within the 16 slots: the token-batched
-//! pair over the slot planes on both) and 37 and 600 tokens (the sorted pair
-//! on both; on disk wave by wave, folded by the same slot combine). Decode
-//! steps route 8 rows, the token-batched class on both.
+//! this test binary and writes its results; the parent compares them.
+//!
+//! Bit for bit (prefill logits and 16 greedy tokens) where both arms run the
+//! same kernel class: 1 and 2 tokens (8 and 16 routed rows, within the 16
+//! slots: the token-batched pair over the slot planes on both) and 37 and
+//! 600 tokens (the sorted pair on both; on disk wave by wave, folded by the
+//! same slot combine). Decode steps route 8 rows, the token-batched class on
+//! both. At 9 tokens (72 rows: more experts than slots, under the sorted
+//! boundary) host-mapped reads the host planes in place while disk runs the
+//! LIST pair in waves, summing a token's experts in another order: there the
+//! greedy tokens and the argmax must match and every logit stay within
+//! `LIST_TOL` of host-mapped. Every prompt must also give the same bits on
+//! two disk runs.
 //!
 //! The artifact is written to the temp dir on the first run (about 19 GB:
 //! point TMPDIR at NVMe) and reused after; delete
@@ -20,15 +26,29 @@ use paddock_engine::gpu_model::qwen35::GpuQwen35;
 use paddock_models::mapped::MappedGguf;
 
 const ARM: &str = "PADDOCK_MOE_DISK_GATE_ARM";
-const SLOTS: &str = "16";
+const SLOTS: usize = 16;
+/// Largest logit difference allowed where the arms sum experts in another
+/// order (the 9-token prompt).
+const LIST_TOL: f32 = 0.1;
 
 fn artifact() -> std::path::PathBuf {
     std::env::temp_dir().join("pdk-qwen36-moe-disk-gate.experts")
 }
 
-fn prompts() -> Vec<Vec<u32>> {
+fn logits_file(arm: &str, prompt: usize) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("pdk-moe-disk-gate-{arm}-{prompt}.f32"))
+}
+
+/// `(tokens, bit-exact against host-mapped)`.
+fn prompts() -> Vec<(Vec<u32>, bool)> {
     let ids = |n: u32| (0..n).map(|i| (i * 7919 + 13) % 150_000 + 100).collect();
-    vec![vec![760, 6511], ids(37), ids(600)]
+    vec![
+        (vec![760], true),
+        (vec![760, 6511], true),
+        (ids(9), false),
+        (ids(37), true),
+        (ids(600), true),
+    ]
 }
 
 /// One arm: run as a child of `disk_serves_like_host_mapped`, never alone.
@@ -40,22 +60,35 @@ fn moe_disk_gate_arm() {
     };
     let path = common::model("QWEN36_MOE_UD_GGUF", common::QWEN36_35B_A3B_UD_Q4).expect("model");
     let exec = common::gpu_arc().expect("gpu");
-    let backing = match arm.as_str() {
-        "disk" => OffloadBacking::Disk {
+    let backing = match arm.starts_with("disk") {
+        true => OffloadBacking::Disk {
             vram_bytes: None,
             artifact: artifact(),
         },
-        _ => OffloadBacking::HostMapped { vram_bytes: None },
+        false => OffloadBacking::HostMapped { vram_bytes: None },
     };
     set_moe_offload(MoeOffloadCfg { backing });
     let map = MappedGguf::open(&path).expect("open gguf");
     let mut m = GpuQwen35::load(exec, &map, 1024).expect("load");
     let slots = m.enable_moe_cache(u64::MAX).expect("seat expert cache");
-    eprintln!("{arm}: {slots} slots/layer");
-    for (i, p) in prompts().iter().enumerate() {
+    assert_eq!(slots, SLOTS, "{arm}: slots per layer");
+    for (i, (p, _)) in prompts().iter().enumerate() {
+        let before = m.moe_disk_stats();
         m.reset();
         let logits = m.prefill(p).expect("prefill");
+        if let (Some(b), Some(a)) = (before, m.moe_disk_stats()) {
+            eprintln!("{arm} prompt {i}: {a:?}");
+            assert!(
+                a.misses > b.misses || i > 0,
+                "the first prefill reads the artifact"
+            );
+            if p.len() >= 37 {
+                let (launches, waves) = (a.launches - b.launches, a.waves - b.waves);
+                assert!(waves > launches, "{} tokens planned in waves", p.len());
+            }
+        }
         let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(logits_file(&arm, i), &bytes).expect("write logits");
         let argmax = (0..logits.len())
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap_or(0);
@@ -66,9 +99,6 @@ fn moe_disk_gate_arm() {
             blake3::hash(&bytes).to_hex()
         );
     }
-    if let Some(s) = m.moe_disk_stats() {
-        eprintln!("{arm}: {s:?}");
-    }
 }
 
 /// Run `arm` in a child of this binary; its `RESULT` lines, in order.
@@ -78,16 +108,24 @@ fn run_arm(arm: &str) -> Vec<String> {
         .args(["--exact", "moe_disk_gate_arm", "--ignored", "--nocapture"])
         .args(["--test-threads", "1"])
         .env(ARM, arm)
-        .env("PADDOCK_MOE_CACHE_SLOTS", SLOTS)
+        .env("PADDOCK_MOE_CACHE_SLOTS", SLOTS.to_string())
         .output()
         .expect("run arm");
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{arm} arm failed");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    stdout
+    let results: Vec<String> = stdout
         .lines()
         .filter_map(|l| l.strip_prefix("RESULT ").map(str::to_owned))
-        .collect()
+        .collect();
+    assert_eq!(results.len(), prompts().len(), "{arm} arm results");
+    results
+}
+
+fn logits(arm: &str, prompt: usize) -> Vec<f32> {
+    let bytes = std::fs::read(logits_file(arm, prompt)).expect("read logits");
+    let words = bytes.as_chunks::<4>().0.iter();
+    words.map(|w| f32::from_le_bytes(*w)).collect()
 }
 
 #[test]
@@ -104,13 +142,33 @@ fn disk_serves_like_host_mapped() {
     };
     let host = run_arm("host");
     let disk = run_arm("disk");
-    assert_eq!(host.len(), prompts().len(), "host arm results: {host:?}");
-    for (h, d) in host.iter().zip(&disk) {
+    let again = run_arm("disk-again");
+    for (i, (_, exact)) in prompts().into_iter().enumerate() {
+        let (h, d) = (&host[i], &disk[i]);
         eprintln!("host {h}\ndisk {d}");
-        assert_eq!(
-            h, d,
-            "prefill logits and greedy tokens must match bit for bit"
-        );
+        assert_eq!(d, &again[i], "prompt {i}: two disk runs, the same bits");
+        if exact {
+            assert_eq!(
+                h, d,
+                "prompt {i}: prefill logits and greedy tokens bit for bit"
+            );
+            continue;
+        }
+        // the same argmax and tokens; the digest (field 1) may differ
+        let fields = |r: &str| r.split(' ').skip(2).collect::<Vec<_>>().join(" ");
+        assert_eq!(fields(h), fields(d), "prompt {i}: argmax and greedy tokens");
+        let (hl, dl) = (logits("host", i), logits("disk", i));
+        let worst = hl
+            .iter()
+            .zip(&dl)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        eprintln!("prompt {i}: max |logit difference| {worst}");
+        assert!(worst <= LIST_TOL, "prompt {i}: {worst} over {LIST_TOL}");
     }
-    assert_eq!(disk.len(), host.len());
+    for i in 0..prompts().len() {
+        for arm in ["host", "disk", "disk-again"] {
+            let _ = std::fs::remove_file(logits_file(arm, i));
+        }
+    }
 }

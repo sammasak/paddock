@@ -99,6 +99,9 @@ pub struct MoeDiskStats {
     pub staging_waits: u64,
     /// Wall time the host spent waiting for slot copies to complete.
     pub wait_time: Duration,
+    /// Launches planned, and the waves they were planned in.
+    pub launches: u64,
+    pub waves: u64,
 }
 
 /// Host-side LRU over one layer's slots: the state the resolve kernel keeps
@@ -796,12 +799,16 @@ impl MoeDiskBacking {
                 cache.disk_layer()
             )));
         }
-        if let Some(Seat::Seated(x)) = &mut *lock(&self.state) {
-            x.settle(&mut CacheCopier { exec, cache })?;
-        }
+        let mut state = lock(&self.state);
+        let Some(Seat::Seated(x)) = &mut *state else {
+            return Err(MoeDiskRefusal::NoCache.into());
+        };
+        x.settle(&mut CacheCopier { exec, cache })?;
         let ids = exec.to_host_u32_len(idx, rows)?;
         let mut sc = lock(&self.scratch);
         let n_waves = sc.plan(ids, n_active, cache.n_expert, cache.slots)?;
+        x.stats.launches += 1;
+        x.stats.waves += n_waves as u64;
         Ok(LaunchPlan {
             cache,
             layer,
