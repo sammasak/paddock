@@ -113,6 +113,8 @@
         clippy = gate "clippy" "cargo clippy --workspace --all-targets --offline -- -D warnings";
         test = gate "test" ''
           export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          # a writable home: the admin socket's runtime dir falls back to $HOME/paddock
+          export HOME=$TMPDIR
           cargo test --workspace --offline -- \
             --skip engine_elected_env_names_have_live_readers \
             --skip embeddinggemma2_refuses_mismatched_media \
