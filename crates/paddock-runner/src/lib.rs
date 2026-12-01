@@ -182,6 +182,7 @@ pub async fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     cfg.check_vram_budget()?;
     resolve_local_model(&mut cfg)?;
+    let moe = cfg.expert_offload()?;
 
     if cfg.device == "metal" {
         let bonsai = cfg
@@ -200,9 +201,6 @@ pub async fn run(
         }
         if !matches!(cfg.kv_cache_dtype.as_str(), "auto" | "f16") && !native_f32 {
             return Err("Metal currently requires F16 KV (kv_cache_dtype = auto or f16)".into());
-        }
-        if cfg.moe_offload.enabled {
-            return Err("Metal MoE expert offload is not implemented".into());
         }
         if cfg.kv_offload.enabled
             && (!cfg.kv_offload.ram_gb.is_finite()
@@ -320,22 +318,10 @@ pub async fn run(
     }
     // [moe_offload]: armed the same way, read by the MoE families at load
     // (host-map the expert planes) and at enable_batch (seat the slot cache).
-    let mo = &cfg.moe_offload;
-    if !mo.enabled && mo.vram_gb.is_some() {
-        tracing::warn!(
-            "[moe_offload] vram_gb is set but enabled = false - experts stay VRAM-resident \
-             and a model that does not fit will be refused. Set enabled = true."
-        );
-    }
-    paddock_engine::gpu::set_moe_offload(paddock_engine::gpu::MoeOffloadCfg {
-        enabled: mo.enabled,
-        vram_bytes: mo
-            .vram_gb
-            .map(|g| (g.max(0.0) * (1u64 << 30) as f64) as u64),
-    });
-    if mo.enabled {
+    paddock_engine::gpu::set_moe_offload(moe.engine_cfg());
+    if let config::ExpertBacking::HostMapped { vram_gb } = moe {
         tracing::info!(
-            vram_gb = mo.vram_gb,
+            vram_gb,
             "[moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)"
         );
     }
