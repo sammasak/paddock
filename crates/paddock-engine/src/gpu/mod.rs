@@ -62,7 +62,10 @@ pub use inkling2::{
 };
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "first caller is the miss path in the next change")
+    expect(
+        dead_code,
+        reason = "its runtime callers arrive with the disk backing in qwen35"
+    )
 )]
 mod expert_store;
 mod host_plane;
