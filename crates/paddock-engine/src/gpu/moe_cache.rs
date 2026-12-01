@@ -101,7 +101,7 @@ pub fn moe_cache_slots_pin() -> Option<usize> {
 /// scale streams. It holds no bytes and no address, so a slot plane can be
 /// sized from it whatever backs the experts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExpertPlaneLayout {
+pub(super) struct ExpertPlaneLayout {
     dims: Vec<usize>,
     ty: GgmlType,
     data_per_expert: usize,
@@ -109,7 +109,7 @@ struct ExpertPlaneLayout {
 }
 
 impl ExpertPlaneLayout {
-    fn new(
+    pub(super) fn new(
         dims: &[usize],
         ty: GgmlType,
         data_bytes: usize,
@@ -139,6 +139,16 @@ impl ExpertPlaneLayout {
     fn from_host(p: &HostMappedKq) -> Result<Self, GpuError> {
         Self::new(&p.dims, p.ty, p.data.len(), p.scales.len())
     }
+
+    /// Type, dims, and one expert's data and scale bytes.
+    pub(super) fn parts(&self) -> (GgmlType, &[usize], usize, usize) {
+        (
+            self.ty,
+            &self.dims,
+            self.data_per_expert,
+            self.scales_per_expert,
+        )
+    }
 }
 
 /// One layer's gate/up/down expert planes. An expert record is six
@@ -147,13 +157,13 @@ impl ExpertPlaneLayout {
 /// `e * strides()[k]` into that section's stream, in the source and in the
 /// slot planes alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExpertLayerLayout {
+pub(super) struct ExpertLayerLayout {
     n_expert: usize,
     planes: [ExpertPlaneLayout; 3],
 }
 
 impl ExpertLayerLayout {
-    fn new(planes: [ExpertPlaneLayout; 3]) -> Result<Self, GpuError> {
+    pub(super) fn new(planes: [ExpertPlaneLayout; 3]) -> Result<Self, GpuError> {
         let [g, u, d] = planes.each_ref().map(|p| p.dims[2]);
         if u != g || d != g {
             return Err(GpuError::Driver(format!(
@@ -179,7 +189,15 @@ impl ExpertLayerLayout {
     }
 
     /// Bytes one expert takes in each of the six sections.
-    fn strides(&self) -> [u64; 6] {
+    pub(super) fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    pub(super) fn planes(&self) -> &[ExpertPlaneLayout; 3] {
+        &self.planes
+    }
+
+    pub(super) fn strides(&self) -> [u64; 6] {
         let mut s = [0u64; 6];
         for (i, p) in self.planes.iter().enumerate() {
             s[2 * i] = p.data_per_expert as u64;
