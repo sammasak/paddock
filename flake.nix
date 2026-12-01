@@ -99,9 +99,10 @@
         paddock-runner = runner;
         paddock-cuda-pack = cudaPack;
       };
-      # The CONTRIBUTING gates. GPU tests skip without a device. The two skipped
-      # tests fail on upstream main as well: a development variable read with no
-      # elected reader, and a reference picture kept outside the repository.
+      # The CONTRIBUTING gates. GPU tests skip without a device. Two skipped tests
+      # fail on upstream main as well: a development variable read with no
+      # elected reader, and a reference picture kept outside the repository; the
+      # third needs the commit stamp, which the sandbox's source (no git) lacks.
       checks.${system} = {
         fmt = gate "fmt" "cargo fmt --all --check";
         nixfmt = pkgs.runCommand "paddock-nixfmt" { } ''
@@ -114,7 +115,8 @@
           export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
           cargo test --workspace --offline -- \
             --skip engine_elected_env_names_have_live_readers \
-            --skip embeddinggemma2_refuses_mismatched_media
+            --skip embeddinggemma2_refuses_mismatched_media \
+            --skip a_build_from_the_repo_names_its_commit
         '';
       };
       devShells.${system}.default = pkgs.mkShell {
