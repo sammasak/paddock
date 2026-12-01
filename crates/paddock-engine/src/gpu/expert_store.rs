@@ -368,6 +368,11 @@ pub(super) trait ExpertRecordSource: Send + Sync {
     /// its digest; the record's length on success. On an error the contents
     /// of `dst` are unspecified and must not be used.
     fn read_record(&self, layer: usize, expert: usize, dst: &mut [u8]) -> io::Result<usize>;
+
+    /// `(hits, admits)` of a host tier in front of the records, if any.
+    fn tier_counts(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// An opened, header-verified artifact. Records are read through
@@ -700,6 +705,78 @@ impl GpuExecutor {
     }
 }
 
+/// Hot records in host memory in front of a source: a record read through
+/// it is kept, up to `budget` bytes, and served from memory while held; the
+/// least recently used goes first. A failed read is never kept, and a held
+/// record passed its digest when it was read.
+pub(super) struct HostTier {
+    inner: Box<dyn ExpertRecordSource>,
+    budget: usize,
+    state: Mutex<TierState>,
+}
+
+#[derive(Default)]
+struct TierState {
+    /// `(layer, expert)` -> (the tick it was last read at, the record)
+    held: std::collections::HashMap<(usize, usize), (u64, Vec<u8>)>,
+    bytes: usize,
+    tick: u64,
+    hits: u64,
+    admits: u64,
+}
+
+impl HostTier {
+    pub(super) fn new(inner: Box<dyn ExpertRecordSource>, budget: usize) -> Self {
+        Self {
+            inner,
+            budget,
+            state: Mutex::default(),
+        }
+    }
+}
+
+impl ExpertRecordSource for HostTier {
+    fn layouts(&self) -> &[ExpertLayerLayout] {
+        self.inner.layouts()
+    }
+
+    fn staging(&self) -> (usize, usize) {
+        self.inner.staging()
+    }
+
+    fn read_record(&self, layer: usize, expert: usize, dst: &mut [u8]) -> io::Result<usize> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tick += 1;
+        let tick = st.tick;
+        if let Some((used, rec)) = st.held.get_mut(&(layer, expert)) {
+            *used = tick;
+            let too_small = || io::Error::new(io::ErrorKind::InvalidInput, "staging too small");
+            let n = rec.len();
+            dst.get_mut(..n).ok_or_else(too_small)?.copy_from_slice(rec);
+            st.hits += 1;
+            return Ok(n);
+        }
+        let n = self.inner.read_record(layer, expert, dst)?;
+        if n <= self.budget {
+            while st.bytes + n > self.budget {
+                let oldest = st.held.iter().min_by_key(|(_, (used, _))| *used);
+                let key = *oldest.expect("held bytes over budget").0;
+                let (_, rec) = st.held.remove(&key).expect("just found");
+                st.bytes -= rec.len();
+            }
+            st.held.insert((layer, expert), (tick, dst[..n].to_vec()));
+            st.bytes += n;
+            st.admits += 1;
+        }
+        Ok(n)
+    }
+
+    fn tier_counts(&self) -> Option<(u64, u64)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some((st.hits, st.admits))
+    }
+}
+
 /// A test double for [`ExpertRecordSource`]: records in memory, served
 /// as the artifact serves them, with a one-shot fault per `(layer, expert)`
 /// a test can arm.
@@ -894,6 +971,48 @@ mod tests {
     fn err<T>(r: io::Result<T>) -> String {
         let e = r.err().expect("expected an error");
         format!("{:?}: {e}", e.kind())
+    }
+
+    /// Read `expert` of `layer` through `src` and check it is the record.
+    fn read_back(src: &dyn ExpertRecordSource, layer: usize, expert: usize) {
+        let mut buf = vec![0u8; src.staging().0];
+        let n = src.read_record(layer, expert, &mut buf).expect("read");
+        assert_eq!(
+            buf[..n],
+            record(layer, expert)[..],
+            "layer {layer} expert {expert}"
+        );
+    }
+
+    #[test]
+    fn the_host_tier_keeps_recent_records_within_its_budget() {
+        let rec = record(0, 0).len();
+        let fake = Arc::new(FakeRecordSource::new(layouts(), record));
+        let tier = HostTier::new(Box::new(Arc::clone(&fake)), 2 * rec);
+        read_back(&tier, 0, 0);
+        read_back(&tier, 0, 1);
+        // a held record is served without reading the source: its armed
+        // fault stays pending
+        fake.fail_next(0, 0, Fault::Corrupt);
+        read_back(&tier, 0, 0);
+        // a third record evicts the least recently read, (0, 1)
+        read_back(&tier, 0, 2);
+        fake.fail_next(0, 2, Fault::Corrupt);
+        read_back(&tier, 0, 2);
+        read_back(&tier, 0, 0);
+        assert_eq!(tier.tier_counts(), Some((3, 3)), "(hits, admits)");
+        // a failed read is an error and is not kept
+        fake.fail_next(0, 1, Fault::Corrupt);
+        let mut buf = vec![0u8; tier.staging().0];
+        assert!(tier.read_record(0, 1, &mut buf).is_err());
+        assert_eq!(tier.tier_counts(), Some((3, 3)));
+        read_back(&tier, 0, 1);
+        assert_eq!(tier.tier_counts(), Some((3, 4)));
+        // a budget under one record keeps nothing
+        let none = HostTier::new(Box::new(FakeRecordSource::new(layouts(), record)), rec - 1);
+        read_back(&none, 0, 0);
+        read_back(&none, 0, 0);
+        assert_eq!(none.tier_counts(), Some((0, 0)));
     }
 
     #[test]
