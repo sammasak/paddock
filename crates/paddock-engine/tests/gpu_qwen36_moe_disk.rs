@@ -188,6 +188,17 @@ fn disk_serves_like_host_mapped() {
         let argmax = |r: &str| r.split(' ').nth(2).map(str::to_owned);
         assert_eq!(argmax(h), argmax(d), "prompt {i}: prefill argmax");
         let (hl, dl) = (logits("host", i), logits("disk", i));
+        // zip would stop at the shorter vector and the max would skip a NaN
+        assert!(
+            !hl.is_empty() && hl.len() == dl.len(),
+            "prompt {i}: logit lengths {} and {}",
+            hl.len(),
+            dl.len()
+        );
+        assert!(
+            hl.iter().chain(&dl).all(|v| v.is_finite()),
+            "prompt {i}: a logit is not finite"
+        );
         let worst = hl
             .iter()
             .zip(&dl)
