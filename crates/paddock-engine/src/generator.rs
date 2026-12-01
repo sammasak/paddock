@@ -37,6 +37,13 @@ pub trait Generator: Send {
         false
     }
 
+    /// Why this backend serves only the serial loop, by design rather than
+    /// for lack of room (the service then skips the batched lane and says
+    /// so). Default None.
+    fn serial_only(&self) -> Option<String> {
+        None
+    }
+
     /// Measured device bytes this generator holds (weights + KV/state pools),
     /// for telemetry. None on CPU backends or when the driver can't say.
     /// Device bytes held by model weights (all serving classes), where the
@@ -1591,6 +1598,13 @@ impl Generator for crate::gpu_model::qwen35::GpuQwen35 {
 
     fn release_idle_memory(&mut self) {
         crate::gpu_model::qwen35::GpuQwen35::trim_idle(self);
+    }
+    fn serial_only(&self) -> Option<String> {
+        self.moe_disk_stats().map(|_| {
+            "its MoE experts are served from a disk artifact ([moe_offload] artifact), which \
+             runs one sequence on the eager serial loop"
+                .to_string()
+        })
     }
     fn enable_batch(&mut self, max_batch: usize) -> Result<usize, GenError> {
         // to_gen_err so a Config reject stays typed (fatal at startup, never

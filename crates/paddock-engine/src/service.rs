@@ -664,7 +664,10 @@ impl Engine {
                 // the same `enable_batch`; a width of 1 (or a pool that does
                 // not fit) keeps the serial loop.
                 let diffusion = generator.canvas_width() > 0;
-                let (cap, batched) = if diffusion {
+                let (cap, batched) = if let Some(why) = generator.serial_only() {
+                    tracing::info!("paddock: serving the SERIAL loop by design - {why}");
+                    (1, false)
+                } else if diffusion {
                     let cap = if max_batch > 1 {
                         match generator.enable_batch(max_batch) {
                             Ok(c) => c,
