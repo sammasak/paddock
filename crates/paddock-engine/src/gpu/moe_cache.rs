@@ -45,9 +45,11 @@ pub enum OffloadBacking {
     /// In an expert artifact on disk (`expert_store.rs`), written from the
     /// GGUF at load when missing, behind the VRAM slot cache, which a launch
     /// fills from the host (`moe_disk.rs`); `vram_bytes` as above.
+    /// `host_bytes` of hot records are kept in host memory in front of it.
     Disk {
         vram_bytes: Option<u64>,
         artifact: std::path::PathBuf,
+        host_bytes: Option<u64>,
     },
 }
 
@@ -64,6 +66,14 @@ impl MoeOffloadCfg {
             OffloadBacking::HostMapped { vram_bytes } | OffloadBacking::Disk { vram_bytes, .. } => {
                 vram_bytes
             }
+        }
+    }
+
+    /// Bytes of hot expert records the disk backing keeps in host memory.
+    pub fn disk_host_bytes(&self) -> u64 {
+        match self.backing {
+            OffloadBacking::Disk { host_bytes, .. } => host_bytes.unwrap_or(0),
+            _ => 0,
         }
     }
 

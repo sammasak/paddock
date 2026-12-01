@@ -43,7 +43,8 @@ use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
 
 use super::expert_store::{
-    DiskExpertStore, ExpertRecordSource, Identity, StagingLease, StagingPool, expert_identity,
+    DiskExpertStore, ExpertRecordSource, HostTier, Identity, StagingLease, StagingPool,
+    expert_identity,
 };
 use super::host_plane::PinnedBuf;
 use super::moe_cache::{
@@ -97,6 +98,10 @@ pub struct MoeDiskStats {
     /// Launches planned, and the waves they were planned in.
     pub launches: u64,
     pub waves: u64,
+    /// Of `misses`, records the host tier served from memory, and records it
+    /// took in (`[moe_offload] host_ram_gb`).
+    pub tier_hits: u64,
+    pub tier_admits: u64,
 }
 
 /// Host-side LRU over one layer's slots: the state the resolve kernel keeps
@@ -299,7 +304,13 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
     }
 
     pub(super) fn stats(&self) -> MoeDiskStats {
-        self.stats
+        let tier = self.source.as_ref().and_then(|s| s.tier_counts());
+        let (tier_hits, tier_admits) = tier.unwrap_or_default();
+        MoeDiskStats {
+            tier_hits,
+            tier_admits,
+            ..self.stats
+        }
     }
 
     /// Resolve one launch's (or wave's) `rows` of layer `layer`, fill its
@@ -524,6 +535,10 @@ pub(crate) enum MoeDiskRefusal {
     Mode(&'static str),
     /// A forward ran before the slot caches were seated.
     NoCache,
+    /// The host tier holds less than one expert record.
+    TierSmall { bytes: u64, record: u64 },
+    /// The host tier leaves less than [`TIER_MARGIN`] of the memory limit.
+    TierLarge { bytes: u64, limit: u64 },
 }
 
 impl std::fmt::Display for MoeDiskRefusal {
@@ -549,6 +564,17 @@ impl std::fmt::Display for MoeDiskRefusal {
                 f,
                 "disk-backed MoE experts need their slot caches seated before the first forward"
             ),
+            Self::TierSmall { bytes, record } => write!(
+                f,
+                "disk-backed MoE experts: [moe_offload] host_ram_gb holds {bytes} bytes, less \
+                 than one {record}-byte expert record - raise it, or drop it"
+            ),
+            Self::TierLarge { bytes, limit } => write!(
+                f,
+                "disk-backed MoE experts: [moe_offload] host_ram_gb asks for {bytes} bytes, and \
+                 the memory limit here (the cgroup's memory.max, else MemTotal) is {limit} with \
+                 {TIER_MARGIN} kept for the runner - lower it"
+            ),
         }
     }
 }
@@ -572,6 +598,57 @@ pub(crate) fn disk_slots(
         return Err(MoeDiskRefusal::Slots { slots, n_active });
     }
     Ok(slots)
+}
+
+/// Host memory a tier leaves for the runner beside it: the disk lane's runner
+/// peaked at 5.3 GiB VmHWM on the 35B, most of it reclaimable GGUF pages.
+pub(crate) const TIER_MARGIN: u64 = 4 << 30;
+
+/// The host tier's bytes for `[moe_offload] host_ram_gb`: none for none, a
+/// refusal under one `record` or within [`TIER_MARGIN`] of the memory `limit`
+/// (when known).
+pub(crate) fn tier_bytes(
+    bytes: u64,
+    record: u64,
+    limit: Option<u64>,
+) -> Result<u64, MoeDiskRefusal> {
+    match limit {
+        _ if bytes == 0 => Ok(0),
+        _ if bytes < record => Err(MoeDiskRefusal::TierSmall { bytes, record }),
+        Some(limit) if bytes > limit.saturating_sub(TIER_MARGIN) => {
+            Err(MoeDiskRefusal::TierLarge { bytes, limit })
+        }
+        _ => Ok(bytes),
+    }
+}
+
+/// The memory this process may use: its cgroup's `memory.max` when that is a
+/// number (`"max"` is no limit), capped by the machine's `total`.
+fn memory_limit(memory_max: Option<&str>, total: Option<u64>) -> Option<u64> {
+    let cgroup = memory_max.and_then(|m| m.trim().parse::<u64>().ok());
+    cgroup.into_iter().chain(total).min()
+}
+
+/// [`memory_limit`] for this process (cgroup v2: `/proc/self/cgroup`'s
+/// `0::<path>` under /sys/fs/cgroup).
+fn host_memory_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let path = cgroups.lines().find_map(|l| l.strip_prefix("0::"));
+    let max =
+        path.and_then(|p| std::fs::read_to_string(format!("/sys/fs/cgroup{p}/memory.max")).ok());
+    memory_limit(max.as_deref(), mem_total())
+}
+
+/// The machine's memory (`MemTotal`), where `/proc/meminfo` says it.
+fn mem_total() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    kib.trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|k| k << 10)
 }
 
 /// One model's disk backing, shared by its MoE layers. Opened at load
@@ -650,9 +727,19 @@ impl MoeDiskBacking {
         let store = DiskExpertStore::open(path, identity, &layouts).map_err(|e| {
             GpuError::Unsupported(format!("disk-backed MoE experts: {}: {e}", path.display()))
         })?;
+        let record = store.staging().0 as u64;
+        let host = tier_bytes(
+            super::moe_offload().disk_host_bytes(),
+            record,
+            host_memory_limit(),
+        )?;
+        let source: Box<dyn ExpertRecordSource> = match host > 0 {
+            true => Box::new(HostTier::new(Box::new(store), host as usize)),
+            false => Box::new(store),
+        };
         Ok(Self {
             layouts,
-            state: Mutex::new(Some(Seat::Open(Box::new(store)))),
+            state: Mutex::new(Some(Seat::Open(source))),
             scratch: Mutex::new(Scratch::default()),
             routing: OnceLock::new(),
         })
@@ -1457,6 +1544,27 @@ mod tests {
             })
         );
         assert!(disk_slots(1 << 30, 0, 8, 256).is_err(), "no price");
+        assert_eq!(tier_bytes(0, 2 << 20, Some(32 << 30)), Ok(0), "no tier");
+        assert_eq!(tier_bytes(16 << 30, 2 << 20, Some(32 << 30)), Ok(16 << 30));
+        assert_eq!(tier_bytes(16 << 30, 2 << 20, None), Ok(16 << 30));
+        let small = MoeDiskRefusal::TierSmall {
+            bytes: 1 << 20,
+            record: 2 << 20,
+        };
+        assert_eq!(tier_bytes(1 << 20, 2 << 20, Some(32 << 30)), Err(small));
+        let large = MoeDiskRefusal::TierLarge {
+            bytes: 29 << 30,
+            limit: 32 << 30,
+        };
+        assert_eq!(tier_bytes(29 << 30, 2 << 20, Some(32 << 30)), Err(large));
+        assert_eq!(tier_bytes(28 << 30, 2 << 20, Some(32 << 30)), Ok(28 << 30));
+        // a cgroup cap under the machine's memory bounds the tier
+        let unit = memory_limit(Some("27917287424\n"), Some(32 << 30));
+        assert_eq!(unit, Some(26 << 30));
+        assert!(tier_bytes(23 << 30, 2 << 20, unit).is_err());
+        assert_eq!(memory_limit(Some("max\n"), Some(32 << 30)), Some(32 << 30));
+        assert_eq!(memory_limit(None, Some(32 << 30)), Some(32 << 30));
+        assert_eq!(memory_limit(Some("max"), None), None);
         for r in [
             MoeDiskRefusal::Quant(GgmlType::Q8_0),
             MoeDiskRefusal::Slots {
@@ -1465,6 +1573,11 @@ mod tests {
             },
             MoeDiskRefusal::Mode("CUDA graph capture"),
             MoeDiskRefusal::NoCache,
+            MoeDiskRefusal::TierSmall {
+                bytes: 1,
+                record: 2,
+            },
+            MoeDiskRefusal::TierLarge { bytes: 2, limit: 1 },
         ] {
             let msg = GpuError::from(r).to_string();
             assert!(msg.starts_with("disk-backed MoE experts"), "{msg}");

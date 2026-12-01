@@ -14,7 +14,9 @@
 //! every logit stay within `LIST_TOL` of host-mapped; its greedy output is
 //! not compared (measured on the 35B UD-Q4_K_XL, 1 Dec: max |logit
 //! difference| 0.354, the same argmax, the greedy text diverging from step
-//! 1). Every prompt must give the same bits on two disk runs.
+//! 1). Every prompt must give the same bits on two disk runs, and on a
+//! disk run with the host tier, which must serve records from the second
+//! prompt on.
 //!
 //! The artifact is written to the temp dir on the first run (about 19 GB:
 //! point TMPDIR at NVMe) and reused after; delete
@@ -66,6 +68,9 @@ fn moe_disk_gate_arm() {
         true => OffloadBacking::Disk {
             vram_bytes: None,
             artifact: artifact(),
+            // "disk-tier": a 2 GiB host tier, a tenth of the 20 GB artifact,
+            // so the gate's prompts evict as well as hit
+            host_bytes: (arm == "disk-tier").then_some(2 << 30),
         },
         false => OffloadBacking::HostMapped { vram_bytes: None },
     };
@@ -88,6 +93,12 @@ fn moe_disk_gate_arm() {
             if p.len() >= 37 {
                 let (launches, waves) = (a.launches - b.launches, a.waves - b.waves);
                 assert!(waves > launches, "{} tokens planned in waves", p.len());
+            }
+            if arm == "disk-tier" && i > 0 {
+                assert!(
+                    a.tier_hits > b.tier_hits,
+                    "prompt {i}: the host tier serves"
+                );
             }
         }
         let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -153,9 +164,11 @@ fn disk_serves_like_host_mapped() {
     let host = run_arm("moe_disk_gate_arm", "host", prompts().len(), None);
     let disk = run_arm("moe_disk_gate_arm", "disk", prompts().len(), None);
     let again = run_arm("moe_disk_gate_arm", "disk-again", prompts().len(), None);
+    let tier = run_arm("moe_disk_gate_arm", "disk-tier", prompts().len(), None);
     for (i, (_, exact)) in prompts().into_iter().enumerate() {
         let (h, d) = (&host[i], &disk[i]);
         assert_eq!(d, &again[i], "prompt {i}: two disk runs, the same bits");
+        assert_eq!(d, &tier[i], "prompt {i}: the host tier, the same bits");
         if exact {
             assert_eq!(
                 h, d,
@@ -187,7 +200,7 @@ fn disk_serves_like_host_mapped() {
         assert!(worst <= LIST_TOL, "prompt {i}: {worst} over {LIST_TOL}");
     }
     for i in 0..prompts().len() {
-        for arm in ["host", "disk", "disk-again"] {
+        for arm in ["host", "disk", "disk-again", "disk-tier"] {
             let _ = std::fs::remove_file(logits_file(arm, i));
         }
     }
@@ -216,6 +229,7 @@ fn moe_disk_long_arm() {
             OffloadBacking::Disk {
                 vram_bytes: None,
                 artifact: artifact(),
+                host_bytes: None,
             },
             32768,
         ),
