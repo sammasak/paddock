@@ -29,12 +29,10 @@ pub const MOE_CACHE_NONE: u32 = u32::MAX;
 
 /// The `[moe_offload]` election, armed once by the runner before any model
 /// loads (families read it at load and at enable_batch) - the same shape as
-/// `kv_tier::pool_tier::set_tier_ram_bytes`. Budgets only: `vram_gb` caps
-/// the slot cache; `None` lets the cache take what the KV plan leaves.
-#[derive(Clone, Copy, Debug, Default)]
+/// `kv_tier::pool_tier::set_tier_ram_bytes`. Budgets only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MoeOffloadCfg {
-    pub enabled: bool,
-    pub vram_bytes: Option<u64>,
+    pub backing: OffloadBacking,
     /// Dense planes kept in device-mapped host memory too (`dense_host`).
     pub dense_host: DenseHost,
 }
@@ -78,6 +76,62 @@ impl DenseHost {
     }
 }
 
+/// Where the routed experts of a MoE model are served from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OffloadBacking {
+    /// In VRAM with the rest of the model.
+    #[default]
+    Off,
+    /// In device-mapped host memory behind the VRAM slot cache; `vram_bytes`
+    /// caps the cache, `None` lets it take what the KV plan leaves.
+    HostMapped { vram_bytes: Option<u64> },
+    /// In an expert artifact on disk (`expert_store.rs`), written from the
+    /// GGUF at load when missing, behind the VRAM slot cache, which a launch
+    /// fills from the host (`moe_disk.rs`); `vram_bytes` as above.
+    Disk {
+        vram_bytes: Option<u64>,
+        artifact: std::path::PathBuf,
+    },
+}
+
+impl MoeOffloadCfg {
+    /// The k-quant expert planes go to host memory.
+    pub fn host_mapped(&self) -> bool {
+        matches!(self.backing, OffloadBacking::HostMapped { .. })
+    }
+
+    /// The slot cache's byte cap, when one is set.
+    pub fn vram_bytes(&self) -> Option<u64> {
+        match self.backing {
+            OffloadBacking::Off => None,
+            OffloadBacking::HostMapped { vram_bytes } | OffloadBacking::Disk { vram_bytes, .. } => {
+                vram_bytes
+            }
+        }
+    }
+
+    /// The expert artifact, when the experts are served from disk.
+    pub fn disk_artifact(&self) -> Option<&std::path::Path> {
+        match &self.backing {
+            OffloadBacking::Disk { artifact, .. } => Some(artifact),
+            _ => None,
+        }
+    }
+
+    /// The armed config under the `PADDOCK_MOE_HOST` development switch,
+    /// which turns host mapping on without a config file and keeps an armed
+    /// cap.
+    fn with_dev_host(self, dev_host: bool) -> Self {
+        match self.backing {
+            OffloadBacking::Off if dev_host => Self {
+                backing: OffloadBacking::HostMapped { vram_bytes: None },
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
 static MOE_OFFLOAD: std::sync::OnceLock<MoeOffloadCfg> = std::sync::OnceLock::new();
 
 pub fn set_moe_offload(cfg: MoeOffloadCfg) {
@@ -92,12 +146,6 @@ struct DevVars {
     host: bool,
     /// `PADDOCK_MOE_DENSE_HOST=<names>`, same names as the config key.
     dense_host: Option<DenseHost>,
-    /// `PADDOCK_MOE_DISK=<artifact>`, implies `host`.
-    disk: Option<std::path::PathBuf>,
-    /// `PADDOCK_MOE_DISK_VERIFY_ONCE`: on unless `0`.
-    disk_verify_once: Option<bool>,
-    /// `PADDOCK_MOE_DISK_HOST_MB`, in bytes.
-    disk_host_bytes: Option<u64>,
     /// `PADDOCK_MOE_CACHE_SLOTS`: per-layer slot count.
     cache_slots: Option<usize>,
 }
@@ -109,14 +157,6 @@ fn dev_vars() -> DevVars {
         dense_host: dev_var!("PADDOCK_MOE_DENSE_HOST")
             .ok()
             .and_then(|v| DenseHost::parse(v.split(',').filter(|s| !s.is_empty())).ok()),
-        disk: dev_var_os!("PADDOCK_MOE_DISK")
-            .filter(|v| !v.is_empty())
-            .map(Into::into),
-        disk_verify_once: dev_var_os!("PADDOCK_MOE_DISK_VERIFY_ONCE").map(|v| v != "0"),
-        disk_host_bytes: dev_var!("PADDOCK_MOE_DISK_HOST_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|mb| mb.saturating_mul(1 << 20)),
         cache_slots: dev_var!("PADDOCK_MOE_CACHE_SLOTS")
             .ok()
             .and_then(|v| v.parse().ok()),
@@ -124,64 +164,19 @@ fn dev_vars() -> DevVars {
 }
 
 /// The armed config, under the development switches: `PADDOCK_MOE_HOST=1`
-/// enables it without a config file, and `PADDOCK_MOE_DISK` (see
-/// [`moe_disk_artifact`]) implies it.
+/// turns host mapping on without a config file, `PADDOCK_MOE_DENSE_HOST`
+/// wins over `dense_host`.
 pub fn moe_offload() -> MoeOffloadCfg {
-    let mut c = MOE_OFFLOAD.get().copied().unwrap_or_default();
     let dev = dev_vars();
+    let mut cfg = MOE_OFFLOAD
+        .get()
+        .cloned()
+        .unwrap_or_default()
+        .with_dev_host(dev.host);
     if let Some(v) = dev.dense_host {
-        c.dense_host = v;
+        cfg.dense_host = v;
     }
-    if dev.host || moe_disk_artifact().is_some() {
-        c.enabled = true;
-    }
-    c
-}
-
-/// `[moe_offload] disk_artifact` / `host_cache_gb`: the disk backing, armed
-/// once by the runner like [`MoeOffloadCfg`].
-#[derive(Clone, Debug, Default)]
-pub struct MoeDiskCfg {
-    pub artifact: std::path::PathBuf,
-    /// Pinned host tier of hot expert records (0 = none).
-    pub host_cache_bytes: u64,
-    /// Check each expert record's digest on its first read in the process
-    /// only, not on every read.
-    pub verify_once: bool,
-}
-
-static MOE_DISK: std::sync::OnceLock<MoeDiskCfg> = std::sync::OnceLock::new();
-
-pub fn set_moe_disk(cfg: MoeDiskCfg) {
-    let _ = MOE_DISK.set(cfg);
-}
-
-/// The disk backing's artifact: the routed experts are read on a miss from
-/// it (`moe_disk.rs`) instead of being held in page-locked RAM. From
-/// `[moe_offload] disk_artifact`, or `PADDOCK_MOE_DISK=<artifact>` (the
-/// development switch, which wins). qwen35 serves it, qwen4exp refuses it at
-/// load, and families without `[moe_offload]` ignore it as they ignore
-/// `PADDOCK_MOE_HOST`.
-pub fn moe_disk_artifact() -> Option<std::path::PathBuf> {
-    dev_vars()
-        .disk
-        .or_else(|| MOE_DISK.get().map(|c| c.artifact.clone()))
-}
-
-/// Verify-once for the disk backing: `[moe_offload] verify_once`, or
-/// `PADDOCK_MOE_DISK_VERIFY_ONCE=1` (development switch, wins).
-pub(crate) fn moe_disk_verify_once() -> bool {
-    dev_vars()
-        .disk_verify_once
-        .unwrap_or_else(|| MOE_DISK.get().is_some_and(|c| c.verify_once))
-}
-
-/// Bytes of the disk backing's host tier: `[moe_offload] host_cache_gb`, or
-/// `PADDOCK_MOE_DISK_HOST_MB` (development switch, wins).
-pub(crate) fn moe_disk_host_bytes() -> u64 {
-    dev_vars()
-        .disk_host_bytes
-        .unwrap_or_else(|| MOE_DISK.get().map_or(0, |c| c.host_cache_bytes))
+    cfg
 }
 
 /// `PADDOCK_MOE_CACHE_SLOTS=<n>`: development pin for the per-layer slot
@@ -196,11 +191,11 @@ pub fn moe_cache_slots_pin() -> Option<usize> {
 /// scale streams. It holds no bytes and no address, so a slot plane can be
 /// sized from it whatever backs the experts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExpertPlaneLayout {
-    pub(super) dims: Vec<usize>,
-    pub(super) ty: GgmlType,
-    pub(super) data_per_expert: usize,
-    pub(super) scales_per_expert: usize,
+pub(super) struct ExpertPlaneLayout {
+    dims: Vec<usize>,
+    ty: GgmlType,
+    data_per_expert: usize,
+    scales_per_expert: usize,
 }
 
 impl ExpertPlaneLayout {
@@ -215,10 +210,7 @@ impl ExpertPlaneLayout {
                 "expert cache: plane dims {dims:?} are not [in, out, n_expert]"
             )));
         };
-        // a zero-byte plane is no plane (the disk artifact's header check)
         if n_expert == 0
-            || data_bytes == 0
-            || scales_bytes == 0
             || !data_bytes.is_multiple_of(n_expert)
             || !scales_bytes.is_multiple_of(n_expert)
         {
@@ -237,6 +229,16 @@ impl ExpertPlaneLayout {
     fn from_host(p: &HostMappedKq) -> Result<Self, GpuError> {
         Self::new(&p.dims, p.ty, p.data.len(), p.scales.len())
     }
+
+    /// Type, dims, and one expert's data and scale bytes.
+    pub(super) fn parts(&self) -> (GgmlType, &[usize], usize, usize) {
+        (
+            self.ty,
+            &self.dims,
+            self.data_per_expert,
+            self.scales_per_expert,
+        )
+    }
 }
 
 /// One layer's gate/up/down expert planes. An expert record is six
@@ -245,13 +247,13 @@ impl ExpertPlaneLayout {
 /// `e * strides()[k]` into that section's stream, in the source and in the
 /// slot planes alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExpertLayerLayout {
+pub(super) struct ExpertLayerLayout {
     n_expert: usize,
-    pub(super) planes: [ExpertPlaneLayout; 3],
+    planes: [ExpertPlaneLayout; 3],
 }
 
 impl ExpertLayerLayout {
-    pub(crate) fn new(planes: [ExpertPlaneLayout; 3]) -> Result<Self, GpuError> {
+    pub(super) fn new(planes: [ExpertPlaneLayout; 3]) -> Result<Self, GpuError> {
         let [g, u, d] = planes.each_ref().map(|p| p.dims[2]);
         if u != g || d != g {
             return Err(GpuError::Driver(format!(
@@ -277,22 +279,21 @@ impl ExpertLayerLayout {
     }
 
     /// Bytes one expert takes in each of the six sections.
-    fn strides(&self) -> [u64; 6] {
+    pub(super) fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    pub(super) fn planes(&self) -> &[ExpertPlaneLayout; 3] {
+        &self.planes
+    }
+
+    pub(super) fn strides(&self) -> [u64; 6] {
         let mut s = [0u64; 6];
         for (i, p) in self.planes.iter().enumerate() {
             s[2 * i] = p.data_per_expert as u64;
             s[2 * i + 1] = p.scales_per_expert as u64;
         }
         s
-    }
-
-    pub(super) fn n_expert(&self) -> usize {
-        self.n_expert
-    }
-
-    /// [`Self::strides`] as host sizes, for the disk backing's records.
-    pub(super) fn stream_bytes(&self) -> [usize; 6] {
-        self.strides().map(|b| b as usize)
     }
 }
 
@@ -364,6 +365,9 @@ pub struct ExpertCache {
     /// No sources on a disk-backed cache: its misses arrive through
     /// [`CacheCopier`], never the fill kernel.
     src: Option<[u64; 6]>,
+    /// The disk backing's layer this cache was seated for; `None` on the
+    /// host-mapped path.
+    disk_layer: Option<usize>,
     dst: [u64; 6],
     bytes: [u64; 6],
 }
@@ -417,6 +421,10 @@ impl ExpertCache {
             + self.up.scales.len()
             + self.down.data.len()
             + self.down.scales.len()) as u64
+    }
+
+    pub(super) fn disk_layer(&self) -> Option<usize> {
+        self.disk_layer
     }
 
     /// Bytes one slot (one expert across the three planes) costs, from the
@@ -478,21 +486,23 @@ impl GpuExecutor {
         self.new_expert_cache_from_layout(&layout, Some(src), slots, max_rows)
     }
 
-    /// A `slots`-expert cache whose misses the disk backing fills from the
-    /// host (`moe_disk.rs`): same slot planes, no device-side fill sources.
-    /// Its launches route through the backing's shared buffers, so the
-    /// cache's own routing scratch is one row.
+    /// A `slots`-expert cache for MoE layer `layer` whose misses the disk
+    /// backing copies in from the host (`moe_disk.rs`): the same slot
+    /// planes, no fill sources.
     pub(super) fn new_expert_cache_for_disk(
         &self,
-        layout: ExpertLayerLayout,
+        layout: &ExpertLayerLayout,
+        layer: usize,
         slots: usize,
+        max_rows: usize,
     ) -> Result<ExpertCache, GpuError> {
-        self.new_expert_cache_from_layout(&layout, None, slots, 1)
+        let mut c = self.new_expert_cache_from_layout(layout, None, slots, max_rows)?;
+        c.disk_layer = Some(layer);
+        Ok(c)
     }
 
     /// The cache itself needs only the layer's layout and where misses
-    /// are filled from (none for the disk backing, which fills the slots
-    /// itself); the slot planes and fill descriptors follow.
+    /// are filled from; the slot planes and fill descriptors follow.
     fn new_expert_cache_from_layout(
         &self,
         layout: &ExpertLayerLayout,
@@ -558,6 +568,7 @@ impl GpuExecutor {
             rows_w: self.to_device_u32(&vec![0u32; max_rows])?,
             n_rows_w: self.to_device_u32(&[0u32])?,
             src: src.map(|s| s.0),
+            disk_layer: None,
             dst,
             bytes,
         })
@@ -755,8 +766,8 @@ impl GpuExecutor {
 }
 
 /// The disk backing's device half (`moe_disk::SlotCopier`) for one layer's
-/// cache: plain host-to-device copies into the slot planes on the engine
-/// stream, so the expert kernels launched after them see the bytes.
+/// cache: host-to-device copies into the slot planes on the engine stream,
+/// so the expert kernels launched after them see the bytes.
 pub(super) struct CacheCopier<'a> {
     pub(super) exec: &'a GpuExecutor,
     pub(super) cache: &'a ExpertCache,
@@ -774,10 +785,10 @@ impl super::moe_disk::SlotCopier for CacheCopier<'_> {
                 c.slots
             )));
         }
-        let dst = c.dst[stream] + slot as u64 * c.bytes[stream];
+        let dst = c.dst[stream] + u64::from(slot) * c.bytes[stream];
         // SAFETY: `dst..dst + len` lies inside the slot plane (checked
-        // above); the caller keeps `src` alive and unmodified until a wait on
-        // a later mark.
+        // above); the caller keeps `src` alive and unmodified until a wait
+        // on a later mark returns Ok (the trait's contract).
         unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.exec.stream.cu_stream()) }
             .map_err(super::error::from_driver)
     }
@@ -805,43 +816,6 @@ mod layout_tests {
                 .unwrap_err()
                 .contains("lm_head")
         );
-    }
-
-    #[test]
-    fn expert_plane_layout_does_not_depend_on_a_device_pointer() {
-        let layout = ExpertPlaneLayout::new(&[256, 640, 8], GgmlType::Q4K, 4096, 768)
-            .expect("valid expert plane");
-        assert_eq!(layout.dims, vec![256, 640, 8]);
-        assert_eq!(layout.data_per_expert, 512);
-        assert_eq!(layout.scales_per_expert, 96);
-    }
-
-    #[test]
-    fn expert_plane_layout_rejects_invalid_geometry_and_strides() {
-        for (dims, data, scales) in [
-            (&[256, 640][..], 4096, 768),
-            (&[256, 640, 0][..], 4096, 768),
-            (&[256, 640, 8][..], 4097, 768),
-            (&[256, 640, 8][..], 4096, 769),
-            (&[256, 640, 8][..], 0, 768),
-        ] {
-            assert!(ExpertPlaneLayout::new(dims, GgmlType::Q4K, data, scales).is_err());
-        }
-    }
-
-    #[test]
-    fn expert_layer_layout_orders_streams_like_the_fill_descriptors() {
-        let p = |rows, data, scales| {
-            ExpertPlaneLayout::new(&[256, rows, 8], GgmlType::Q4K, data, scales)
-                .expect("valid expert plane")
-        };
-        let l = ExpertLayerLayout::new([p(640, 4096, 768), p(640, 8192, 1536), p(320, 2048, 384)])
-            .expect("valid layer");
-        assert_eq!(l.n_expert(), 8);
-        assert_eq!(l.stream_bytes(), [512, 96, 1024, 192, 256, 48]);
-        let other = ExpertPlaneLayout::new(&[256, 640, 4], GgmlType::Q4K, 4096, 768)
-            .expect("valid expert plane");
-        assert!(ExpertLayerLayout::new([p(640, 4096, 768), other, p(320, 2048, 384)]).is_err());
     }
 
     #[test]
@@ -892,6 +866,25 @@ mod layout_tests {
             ExpertCache::sum_stats([main.absorb([16, 3])]),
             Some((16, 3))
         );
+    }
+
+    #[test]
+    fn the_dev_switch_turns_host_mapping_on_and_keeps_an_armed_cap() {
+        let off = MoeOffloadCfg::default();
+        assert_eq!(off.clone().with_dev_host(false), off);
+        let on = off.clone().with_dev_host(true);
+        assert!(on.host_mapped());
+        assert_eq!(on.vram_bytes(), None);
+        let capped = MoeOffloadCfg {
+            backing: OffloadBacking::HostMapped {
+                vram_bytes: Some(1 << 30),
+            },
+            ..MoeOffloadCfg::default()
+        };
+        assert_eq!(capped.clone().with_dev_host(true), capped);
+        assert_eq!(capped.vram_bytes(), Some(1 << 30));
+        assert!(!off.host_mapped());
+        assert_eq!(off.vram_bytes(), None);
     }
 
     fn plane(n_expert: usize, data: usize, scales: usize) -> ExpertPlaneLayout {

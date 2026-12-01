@@ -1604,14 +1604,12 @@ impl Generator for crate::gpu_model::qwen35::GpuQwen35 {
     fn moe_slot_stats(&self) -> Option<(u64, u64)> {
         // the pinned cache's counters live on the device (a sync to read);
         // only the disk backing's host counters are cheap enough per pass
-        self.moe_disk_stats().map(|s| {
-            let misses = s.misses + s.tier_hits;
-            (s.rows.saturating_sub(misses), misses)
-        })
+        self.moe_disk_stats()
+            .map(|s| (s.rows.saturating_sub(s.misses), s.misses))
     }
     fn moe_slot_stats_synced(&self) -> Option<(u64, u64)> {
-        // a slot miss is a disk read or a host tier hit on the disk backing,
-        // a fill from the pinned mirror otherwise
+        // a slot miss is a disk read on the disk backing, a fill from the
+        // pinned mirror otherwise
         match self.moe_cache_stats() {
             Ok(s) => s.map(|(rows, misses)| (rows.saturating_sub(misses), misses)),
             Err(e) => {
@@ -1649,7 +1647,11 @@ impl Generator for crate::gpu_model::qwen35::GpuQwen35 {
         crate::gpu_model::qwen35::GpuQwen35::trim_idle(self);
     }
     fn serial_only(&self) -> Option<String> {
-        crate::gpu_model::qwen35::GpuQwen35::serial_only(self)
+        self.moe_disk_stats().map(|_| {
+            "its MoE experts are served from a disk artifact ([moe_offload] artifact), which \
+             runs one sequence on the eager serial loop"
+                .to_string()
+        })
     }
     fn enable_batch(&mut self, max_batch: usize) -> Result<usize, GenError> {
         // to_gen_err so a Config reject stays typed (fatal at startup, never

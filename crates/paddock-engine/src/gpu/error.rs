@@ -42,9 +42,9 @@ pub enum GpuError {
     /// no-silent-failures principle applied to bring-up.
     #[error("{0}")]
     Unsupported(String),
-    /// The disk expert backing could not read its artifact (missing, short,
-    /// corrupt or produced from different weights).
-    #[error(transparent)]
+    /// An expert artifact could not be written or read (missing, short,
+    /// corrupt, or produced from different weights).
+    #[error("expert artifact: {0}")]
     ExpertIo(std::io::Error),
 }
 

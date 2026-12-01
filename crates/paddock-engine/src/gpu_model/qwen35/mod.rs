@@ -19,9 +19,8 @@
 //! Split into gemma4-shaped submodules.
 
 use crate::gpu::{
-    DeviceTensor, ExpertCache, ExpertPlaneLayout, GpuExecutor, HostMappedKq, KvDtype,
-    MoeDiskBacking, MoeDiskRefusal, MoeDiskStats, QuantTensor, QuantW, RepackedKQ, RepackedMxfp4,
-    RepackedQ8,
+    DeviceTensor, ExpertCache, ExpertSeat, GpuExecutor, HostMappedKq, KvDtype, MoeDiskBacking,
+    MoeDiskStats, QuantTensor, QuantW, RepackedKQ, RepackedMxfp4, RepackedQ8, RoutedExperts,
 };
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
@@ -1323,10 +1322,16 @@ fn build_nv4_planes(
 /// serve zero-copy instead.
 pub(super) const MOE_CACHE_MIN_SLOTS: usize = 8;
 
-/// The host-mapped expert planes of a MoE layer, if all three are.
+/// The host-mapped expert planes of a MoE layer not yet cached, if all
+/// three are host-mapped.
 fn host_seats(m: &MoeFfnWeights) -> Option<(&HostMappedKq, &HostMappedKq, &HostMappedKq)> {
-    match (&m.gate_exps, &m.up_exps, &m.down_exps) {
-        (ExpW::KqHost(g), ExpW::KqHost(u), ExpW::KqHost(d)) => Some((g, u, d)),
+    match &m.experts {
+        RoutedExperts::HostMapped {
+            gate,
+            up,
+            down,
+            cache: None,
+        } => Some((gate, up, down)),
         _ => None,
     }
 }
@@ -1354,26 +1359,34 @@ impl GpuQwen35 {
         if let Some(b) = self.moe_disk.clone() {
             return self.enable_moe_disk_cache(&b, budget);
         }
-        let mut moe: Vec<&mut MoeFfnWeights> = self
+        let mut moe: Vec<&mut RoutedExperts> = self
             .layers
             .iter_mut()
             .map(|l| &mut l.ffn)
             .chain(self.mtp.as_mut().map(|m| &mut m.ffn))
             .filter_map(|ffn| match ffn {
-                Ffn::Moe(m) if m.cache.is_none() => Some(m),
+                Ffn::Moe(m)
+                    if matches!(m.experts, RoutedExperts::HostMapped { cache: None, .. }) =>
+                {
+                    Some(&mut m.experts)
+                }
                 _ => None,
             })
             .collect();
         let price: u64 = moe
             .iter()
-            .filter_map(|m| host_seats(m))
-            .map(|(g, u, d)| ExpertCache::slot_bytes(g, u, d))
+            .map(|e| match &**e {
+                RoutedExperts::HostMapped { gate, up, down, .. } => {
+                    ExpertCache::slot_bytes(gate, up, down)
+                }
+                _ => 0,
+            })
             .sum();
         if price == 0 || !self.exec.has_moe_cache() {
             return Ok(0);
         }
         let cfg = crate::gpu::moe_offload();
-        let budget = cfg.vram_bytes.map_or(budget, |cap| budget.min(cap));
+        let budget = cfg.vram_bytes().map_or(budget, |cap| budget.min(cap));
         let auto = (budget / price) as usize;
         let slots = crate::gpu::moe_cache_slots_pin().unwrap_or(auto);
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
@@ -1387,10 +1400,16 @@ impl GpuQwen35 {
             return Ok(0);
         }
         let mut seated = 0;
-        for m in moe.iter_mut() {
-            if let Some((g, u, d)) = host_seats(m) {
-                let n = slots.min(g.dims[2]);
-                m.cache = Some(self.exec.new_expert_cache(g, u, d, n, 1024)?);
+        for e in moe.iter_mut() {
+            if let RoutedExperts::HostMapped {
+                gate,
+                up,
+                down,
+                cache,
+            } = &mut **e
+            {
+                let n = slots.min(gate.dims[2]);
+                *cache = Some(self.exec.new_expert_cache(gate, up, down, n, 1024)?);
                 seated = n;
             }
         }
@@ -1404,9 +1423,10 @@ impl GpuQwen35 {
         Ok(seated)
     }
 
-    /// The disk backing's slot caches: same budget rule as the pinned one,
-    /// but there is no zero-copy fallback, so a budget that buys fewer slots
-    /// than a token routes to is a load error.
+    /// The disk backing's slot caches: the same budget rule, but there is no
+    /// zero-copy fallback, so a budget that buys fewer slots than a token
+    /// routes to is a load error. The serial lane's decode state and prefill
+    /// scratch are seated first, so the slots take what is left after them.
     fn enable_moe_disk_cache(
         &mut self,
         b: &MoeDiskBacking,
@@ -1415,109 +1435,52 @@ impl GpuQwen35 {
         let dims = self
             .moe
             .ok_or_else(|| GpuModelError::Unsupported("disk backing on a dense model".into()))?;
-        // The serial lane prefills up to max_ctx: seat its decode state and
-        // prefill scratch first, so the slots take only what is left after
-        // them (less a margin for transient allocations).
         self.ensure_decode()?;
         self.ensure_scratch(self.max_ctx)?;
-        let headroom = self
-            .exec
-            .vram_headroom()
-            .ok_or_else(|| {
-                GpuModelError::Unsupported(
-                    "disk-backed MoE experts: free VRAM could not be read to size the slot cache"
-                        .into(),
-                )
-            })?
-            .saturating_sub(512 << 20);
-        let budget = crate::gpu::moe_offload()
-            .vram_bytes
-            .map_or(budget, |cap| budget.min(cap))
-            .min(headroom);
-        let slots = crate::gpu::disk_slots(
-            budget,
-            b.slot_price(),
-            crate::gpu::moe_cache_slots_pin(),
-            dims.n_active,
-            dims.n_expert,
-        )
-        .map_err(|r| GpuModelError::Unsupported(r.to_string()))?;
-        // a prompt's routing is served whole, in waves of experts
+        let headroom = self.exec.vram_headroom().ok_or_else(|| {
+            GpuModelError::Unsupported(
+                "disk-backed MoE experts: free VRAM could not be read to size the slot cache"
+                    .into(),
+            )
+        })?;
+        let price = b.slot_price();
+        let budget = match crate::gpu::moe_cache_slots_pin() {
+            Some(n) => n as u64 * price,
+            None => crate::gpu::moe_offload()
+                .vram_bytes()
+                .map_or(budget, |cap| budget.min(cap))
+                .min(headroom.saturating_sub(512 << 20)),
+        };
+        let slots = crate::gpu::disk_slots(budget, price, dims.n_active, dims.n_expert)
+            .map_err(|r| GpuModelError::Unsupported(r.to_string()))?;
         let mut caches = b
             .seat(&self.exec, slots, self.max_ctx, dims.n_active)?
             .into_iter();
         for l in &mut self.layers {
             if let Ffn::Moe(m) = &mut l.ffn
-                && m.disk.is_some()
+                && let RoutedExperts::Disk { cache, .. } = &mut m.experts
             {
-                m.cache = Some(caches.next().expect("one cache per disk-backed layer"));
+                *cache = Some(caches.next().expect("one cache per disk-backed layer"));
             }
         }
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         tracing::info!(
             slots,
-            cache_gib = gib(slots as u64 * b.slot_price()),
+            cache_gib = gib(slots as u64 * price),
             budget_gib = gib(budget),
-            "qwen35 MoE expert offload: disk-backed slot cache seated (eager path, no graphs)"
+            "qwen35 MoE expert offload: disk-backed slot cache seated (one sequence, eager)"
         );
         Ok(slots)
     }
 
-    /// Refuse `what` when the experts are disk-backed (see `MoeDiskRefusal`).
-    /// A config error, so serving startup fails with the reason instead of
-    /// falling back to a lane that cannot serve either.
-    pub(super) fn refuse_on_disk(&self, what: &'static str) -> Result<(), GpuModelError> {
-        match self.moe_disk {
-            Some(_) => Err(GpuModelError::Config(
-                MoeDiskRefusal::Mode(what).to_string(),
-            )),
-            None => Ok(()),
-        }
-    }
-
-    /// Disk-backed experts serve one sequence on the eager serial path.
-    pub fn serial_only(&self) -> Option<String> {
-        self.moe_disk.as_ref().map(|_| {
-            "disk-backed MoE experts ([moe_offload] disk_artifact) serve one sequence on the \
-             eager serial loop: no batched lane, prefix cache or speculative decoding"
-                .to_string()
-        })
-    }
-
-    /// The disk backing's counters since load; `None` when pinned or resident.
+    /// The disk backing's counters since load; `None` unless disk-backed.
     pub fn moe_disk_stats(&self) -> Option<MoeDiskStats> {
         self.moe_disk.as_ref().map(|b| b.stats())
     }
 
-    /// Write the disk artifact for the routed experts of `map` to `path`,
-    /// without loading the model: one layer's experts are repacked in VRAM
-    /// at a time and written one expert at a time, so neither page-locked
-    /// nor ordinary host memory has to hold the experts. A
-    /// `PADDOCK_MOE_DISK` load of the same file then opens it.
-    pub fn write_expert_artifact(
-        exec: &GpuExecutor,
-        map: &paddock_models::mapped::MappedGguf,
-        path: &std::path::Path,
-    ) -> Result<(), GpuModelError> {
-        if !exec.has_kquant_moe() {
-            return Err(GpuModelError::Unsupported(
-                MoeDiskRefusal::Mode("serving MoE experts without the pack's k-quant pair")
-                    .to_string(),
-            ));
-        }
-        let names = expert_tensor_names(map)?;
-        if names.is_empty() {
-            return Err(GpuModelError::Unsupported(
-                "write_expert_artifact: the file has no routed experts".into(),
-            ));
-        }
-        crate::gpu::write_expert_artifact(exec, map, &names, path)?;
-        Ok(())
-    }
-
-    /// What one slot of the pinned slot cache costs across every host-mapped
-    /// MoE layer not yet cached, and the experts per layer (the most slots
-    /// that can be used); `None` when there is nothing to cache.
+    /// What one slot of the host-mapped slot cache costs across every
+    /// host-mapped MoE layer not yet cached, and the experts per layer (the
+    /// most slots that can be used); `None` when there is nothing to cache.
     pub(super) fn moe_cache_slot_price(&self) -> Option<(u64, usize)> {
         if self.moe_disk.is_some() || !self.exec.has_moe_cache() {
             return None;
@@ -1528,7 +1491,7 @@ impl GpuQwen35 {
             .map(|l| &l.ffn)
             .chain(self.mtp.as_ref().map(|m| &m.ffn))
             .filter_map(|ffn| match ffn {
-                Ffn::Moe(m) if m.cache.is_none() => host_seats(m),
+                Ffn::Moe(m) => host_seats(m),
                 _ => None,
             })
             .collect();
@@ -1540,11 +1503,23 @@ impl GpuQwen35 {
         (price > 0).then_some((price, experts))
     }
 
+    /// Refuse `what` when the experts are disk-backed (see `MoeDiskRefusal`).
+    /// A config error, so serving startup fails with the reason instead of
+    /// falling back to a lane that cannot serve either.
+    pub(super) fn refuse_on_disk(&self, what: &'static str) -> Result<(), GpuModelError> {
+        match self.moe_disk {
+            Some(_) => Err(GpuModelError::Config(
+                crate::gpu::MoeDiskRefusal::Mode(what).to_string(),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// True when any layer serves its experts through the offload slot cache.
     pub fn moe_cache_active(&self) -> bool {
         self.layers
             .iter()
-            .any(|l| matches!(&l.ffn, Ffn::Moe(m) if m.cache.is_some()))
+            .any(|l| matches!(&l.ffn, Ffn::Moe(m) if m.experts.cache().is_some()))
     }
     /// Release everything a failed `enable_batch` attempt seated. The
     /// width-retry ladder halves the width and calls again; a half-built
@@ -1567,13 +1542,13 @@ impl GpuQwen35 {
         }
         for layer in &mut self.layers {
             if let Ffn::Moe(m) = &mut layer.ffn {
-                m.cache = None;
+                m.experts.drop_cache();
             }
         }
         if let Some(mtp) = &mut self.mtp
             && let Ffn::Moe(m) = &mut mtp.ffn
         {
-            m.cache = None;
+            m.experts.drop_cache();
         }
         self.exec.trim_mem_pool();
     }
@@ -1582,11 +1557,9 @@ impl GpuQwen35 {
     /// `(rows resolved, misses)` since load; `None` without a cache. Syncs
     /// the stream - for gates and logs.
     pub fn moe_cache_stats(&self) -> Result<Option<(u64, u64)>, GpuModelError> {
-        // the disk backing resolves on the host; the device counters stay 0.
-        // A slot miss is a disk read or a host tier hit. The head is never
-        // disk-backed: the disk seating leaves it uncached.
+        // the disk backing resolves on the host; its slot misses are reads
         if let Some(s) = self.moe_disk_stats() {
-            return Ok(Some((s.rows, s.misses + s.tier_hits)));
+            return Ok(Some((s.rows, s.misses)));
         }
         let stats = self
             .layers
@@ -1594,7 +1567,7 @@ impl GpuQwen35 {
             .map(|l| &l.ffn)
             .chain(self.mtp.as_ref().map(|m| &m.ffn))
             .filter_map(|ffn| match ffn {
-                Ffn::Moe(m) => m.cache.as_ref(),
+                Ffn::Moe(m) => m.experts.cache(),
                 _ => None,
             })
             .map(|c| c.stats(&self.exec))
@@ -1603,45 +1576,13 @@ impl GpuQwen35 {
     }
 }
 
-enum ExpW {
-    Q8(RepackedQ8),
-    Kq(RepackedKQ),
-    /// k-quant plane in device-mapped host memory (`[moe_offload]`): the
-    /// kernels read it over PCIe on the same addressing as `Kq`. No VRAM.
-    KqHost(HostMappedKq),
-    /// k-quant plane in a disk artifact (`PADDOCK_MOE_DISK`): geometry only.
-    /// Nothing addresses it; the layer serves only through its slot cache.
-    KqDisk(ExpertPlaneLayout),
-}
-
-impl ExpW {
-    fn q8(&self) -> Option<&RepackedQ8> {
-        match self {
-            ExpW::Q8(w) => Some(w),
-            ExpW::Kq(_) | ExpW::KqHost(_) | ExpW::KqDisk(_) => None,
-        }
-    }
-    /// The k-quant plane whichever memory it lives in - every launch takes
-    /// the same `RepackedKQ` view.
-    fn kq(&self) -> Option<&RepackedKQ> {
-        match self {
-            ExpW::Q8(_) => None,
-            ExpW::Kq(w) => Some(w),
-            ExpW::KqHost(w) => Some(w),
-            ExpW::KqDisk(_) => None,
-        }
-    }
-}
-
 struct MoeFfnWeights {
     /// `ffn_gate_inp` [embd, n_expert] F32 - the router.
     router_w: DeviceTensor,
     /// `ffn_{gate,up}_exps` [embd, moe_ff, n_expert], repacked; row
-    /// (e, o) at e*moe_ff + o.
-    gate_exps: ExpW,
-    up_exps: ExpW,
-    /// `ffn_down_exps` [moe_ff, embd, n_expert].
-    down_exps: ExpW,
+    /// (e, o) at e*moe_ff + o. `ffn_down_exps` [moe_ff, embd, n_expert].
+    /// With the `[moe_offload]` slot cache when host-mapped.
+    experts: RoutedExperts,
     /// `ffn_gate_inp_shexp` [embd] F32 - the shared expert's sigmoid scalar gate.
     shexp_gate_inp: DeviceTensor,
     /// `ffn_{gate,up,down}_shexp` - a plain dense SwiGLU FFN of width
@@ -1662,34 +1603,6 @@ struct MoeFfnWeights {
     /// mmq kernels, which read a per-(expert,row) bias unconditionally. qwen MoE
     /// has no bias, so every layer points at one buffer via `Arc`.
     moe_zero_bias: Option<Arc<CudaSlice<f32>>>,
-    /// `[moe_offload]`: the VRAM slot cache over host-mapped expert planes,
-    /// seated by `enable_moe_cache`; the token-batched class serves through
-    /// it when the launch's rows fit its slots.
-    cache: Option<ExpertCache>,
-    /// Disk backing (`PADDOCK_MOE_DISK`): the model's backing and this
-    /// layer's index in its artifact. Every launch then serves through
-    /// `cache`, in waves of at most its slots (ops.rs `moe_routed_disk`).
-    disk: Option<(Arc<MoeDiskBacking>, usize)>,
-}
-
-/// The routed-expert tensor names of the backbone's MoE layers, in artifact
-/// order - what the disk artifact's identity is taken over. A MoE file's
-/// backbone is MoE in every layer; the trailing nextn blocks are not part of
-/// it. Read from the file, so the writer and the loader name the same set.
-fn expert_tensor_names(
-    map: &paddock_models::mapped::MappedGguf,
-) -> Result<Vec<String>, GpuModelError> {
-    use paddock_models::gguf::Value;
-    let field = |k: &str| map.gguf().arch_field(k).and_then(Value::as_u64);
-    if field("expert_count").is_none() {
-        return Ok(Vec::new());
-    }
-    let blocks =
-        field("block_count").ok_or_else(|| GpuModelError::MissingMeta("block_count".into()))?;
-    let n_layers = blocks.saturating_sub(field("nextn_predict_layers").unwrap_or(0));
-    Ok((0..n_layers)
-        .flat_map(|i| ["gate", "up", "down"].map(|p| format!("blk.{i}.ffn_{p}_exps.weight")))
-        .collect())
 }
 
 /// Dense SwiGLU or routed-expert MoE - per-layer FFN. MoE expert weights stay
@@ -1788,6 +1701,10 @@ impl Qwen35Layer {
 /// Qwen3.5 hybrid model, resident on one CUDA device.
 pub struct GpuQwen35 {
     exec: Arc<GpuExecutor>,
+    /// `[moe_offload]` on disk: the expert artifact the MoE layers'
+    /// `RoutedExperts::Disk` share. Its miss path syncs the host between
+    /// kernels, so a disk-backed model runs one sequence, eagerly.
+    moe_disk: Option<Arc<MoeDiskBacking>>,
     /// Second execution lane for pure-decode work (route B): its own
     /// compute+copy streams and cuBLAS handle on the same context
     /// (`fork_stream`). When forked (PADDOCK_OVERLAP, at enable_batch), the
@@ -1946,9 +1863,6 @@ pub struct GpuQwen35 {
     /// speculative-decoding head. Loaded but not yet driven (P3c wiring).
     #[allow(dead_code)]
     mtp: Option<MtpWeights>,
-    /// `PADDOCK_MOE_DISK`: the disk backing every MoE layer's experts read
-    /// from. Serving is then the eager single-sequence path only.
-    moe_disk: Option<Arc<MoeDiskBacking>>,
     /// Resident weight bytes, sampled at the end of load (weights up - MTP
     /// included, since spec is on unless PADDOCK_NO_SPEC says otherwise - and
     /// no KV/DeltaNet state yet: those live in `batch`/`decode`). This is the
@@ -2778,12 +2692,12 @@ impl AuSum {
             self.qw(q);
         }
     }
-    fn expw(&mut self, w: &ExpW) {
+    fn seat(&mut self, w: ExpertSeat<'_>) {
         match w {
-            ExpW::Q8(x) => self.q8(x),
-            ExpW::Kq(x) => self.kq(x),
+            ExpertSeat::Q8(x) => self.q8(x),
+            ExpertSeat::Kq(x) => self.kq(x),
             // host-mapped or on disk: no VRAM, no device allocation to count
-            ExpW::KqHost(_) | ExpW::KqDisk(_) => {}
+            ExpertSeat::HostMapped(_) | ExpertSeat::Absent => {}
         }
     }
     fn fp4(&mut self, w: &RepackedMxfp4) {
@@ -2839,9 +2753,9 @@ impl AuSum {
             }
             Ffn::Moe(m) => {
                 self.dt(&m.router_w);
-                self.expw(&m.gate_exps);
-                self.expw(&m.up_exps);
-                self.expw(&m.down_exps);
+                self.seat(m.experts.gate());
+                self.seat(m.experts.up());
+                self.seat(m.experts.down());
                 self.dt(&m.shexp_gate_inp);
                 self.dw(&m.shexp_gate);
                 self.dw(&m.shexp_up);
