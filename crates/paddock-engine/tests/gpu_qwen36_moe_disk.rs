@@ -5,7 +5,7 @@
 //! Bit for bit (prefill logits and 16 greedy tokens) where both arms run the
 //! same kernel class: 1 and 2 tokens (8 and 16 routed rows, within the 16
 //! slots: the token-batched pair over the slot planes on both) and 37 and
-//! 600 tokens (the sorted pair on both; on disk wave by wave, folded by the
+//! 200 tokens (the sorted pair on both; on disk wave by wave, folded by the
 //! same slot combine). Decode steps route 8 rows, the token-batched class on
 //! both. At 9 tokens (72 rows: more experts than slots, under the sorted
 //! boundary) host-mapped reads the host planes in place while disk runs the
@@ -13,6 +13,11 @@
 //! greedy tokens and the argmax must match and every logit stay within
 //! `LIST_TOL` of host-mapped. Every prompt must also give the same bits on
 //! two disk runs.
+//!
+//! The long prompt is 200 tokens (1600 routed rows, well over the sorted
+//! floor of 128): a 600-token direct prefill fails on an 8 GB 46-SM card on
+//! PR 50's code too (a runtime allocation fails earlier in the prefill and
+//! the router's launcher reports it, `Launch(2)`); see the 1 Dec gate notes.
 //!
 //! The artifact is written to the temp dir on the first run (about 19 GB:
 //! point TMPDIR at NVMe) and reused after; delete
@@ -47,7 +52,7 @@ fn prompts() -> Vec<(Vec<u32>, bool)> {
         (vec![760, 6511], true),
         (ids(9), false),
         (ids(37), true),
-        (ids(600), true),
+        (ids(200), true),
     ]
 }
 
