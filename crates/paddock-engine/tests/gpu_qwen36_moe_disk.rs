@@ -117,8 +117,6 @@ fn run_arm(test: &str, arm: &str, n: usize) -> Vec<String> {
         .args(["--test-threads", "1"])
         .env(ARM, arm)
         .env("PADDOCK_MOE_CACHE_SLOTS", SLOTS.to_string())
-        // the serial prefill chunk (no gate prompt is longer)
-        .env("PADDOCK_CHUNK_TICK_ROWS", CHUNK.to_string())
         .output()
         .expect("run arm");
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
@@ -195,9 +193,9 @@ fn disk_serves_like_host_mapped() {
     }
 }
 
-/// Rows of a serial prefill chunk in the long-context check: within what a
-/// direct prefill is gated at here, so the reference takes no other path.
-const CHUNK: usize = 200;
+/// Rows of one disk-lane prefill pass in a shipped build (the engine's chunk
+/// floor, which caps the disk lane's chunk).
+const CHUNK: usize = 512;
 
 /// The long-context arm: disk-backed at max_ctx 32768 (its slots seated
 /// beside one chunk's scratch) prefilling `CHUNK` + 100 tokens, or the
