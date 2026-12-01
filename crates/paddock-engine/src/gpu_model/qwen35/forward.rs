@@ -377,6 +377,17 @@ impl GpuQwen35 {
             "prompt {t_len} exceeds max_ctx {}",
             self.max_ctx
         );
+        // disk-backed experts: the slot cache is seated beside one chunk's
+        // scratch, not max_ctx's, and this pass starts at position 0 only, so
+        // a longer prompt prefills a chunk and steps the rest
+        let chunk = self.max_ctx.min(self.prefill_chunk_rows);
+        if self.moe_disk.is_some() && t_len > chunk {
+            let mut logits = self.prefill(&tokens[..chunk])?;
+            for &t in &tokens[chunk..] {
+                logits = self.step(t)?;
+            }
+            return Ok(logits);
+        }
         self.ensure_scratch(t_len)?;
 
         let exec = self.exec.clone();
