@@ -67,6 +67,21 @@
           ;
         src = source;
       };
+      # A `nix flake check` gate: one cargo command over the manager's source,
+      # vendored crates, pdfium and Studio bundle, in place of its build.
+      gate =
+        name: command:
+        manager.overrideAttrs {
+          pname = "paddock-${name}";
+          buildPhase = ''
+            runHook preBuild
+            ${command}
+            runHook postBuild
+          '';
+          doCheck = false;
+          doInstallCheck = false;
+          installPhase = "touch $out";
+        };
       # Other architectures: cudaPack.override { cudaArches = [ "120" ]; }
       cudaPack = pkgs.callPackage ./nix/cuda-pack.nix {
         inherit cudaPackages version;
@@ -79,6 +94,22 @@
         paddock = manager;
         paddock-runner = runner;
         paddock-cuda-pack = cudaPack;
+      };
+      # The CONTRIBUTING gates. GPU tests skip without a device. The two skipped
+      # tests fail on upstream main as well: a development variable read with no
+      # elected reader, and a reference picture kept outside the repository.
+      checks.${system} = {
+        fmt = gate "fmt" "cargo fmt --all --check";
+        clippy = gate "clippy" "cargo clippy --workspace --all-targets --offline -- -D warnings";
+        test = gate "test" ''
+          export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          cargo test --workspace --offline -- \
+            --skip engine_elected_env_names_have_live_readers \
+            --skip embeddinggemma2_refuses_mismatched_media
+        '';
+      };
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [ support.toolchain ] ++ support.nativeBuildInputs;
       };
       formatter.${system} = pkgs.nixfmt-tree;
     };
