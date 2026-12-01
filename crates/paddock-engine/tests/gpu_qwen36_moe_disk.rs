@@ -58,8 +58,15 @@ fn moe_disk_gate_arm() {
     let Ok(arm) = std::env::var(ARM) else {
         return;
     };
+    // a refused kernel launch logs its wrapper's call site at WARN
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::io::stderr)
+        .try_init();
     let path = common::model("QWEN36_MOE_UD_GGUF", common::QWEN36_35B_A3B_UD_Q4).expect("model");
     let exec = common::gpu_arc().expect("gpu");
+    let dev = std::sync::Arc::clone(&exec);
+    let free_mib = || dev.device_mem_info().map_or(0, |(free, _)| free >> 20);
     let backing = match arm.starts_with("disk") {
         true => OffloadBacking::Disk {
             vram_bytes: None,
@@ -71,11 +78,19 @@ fn moe_disk_gate_arm() {
     let map = MappedGguf::open(&path).expect("open gguf");
     let mut m = GpuQwen35::load(exec, &map, 1024).expect("load");
     let slots = m.enable_moe_cache(u64::MAX).expect("seat expert cache");
+    eprintln!("{arm}: {slots} slots per layer, {} MiB free", free_mib());
     assert_eq!(slots, SLOTS, "{arm}: slots per layer");
     for (i, (p, _)) in prompts().iter().enumerate() {
         let before = m.moe_disk_stats();
         m.reset();
-        let logits = m.prefill(p).expect("prefill");
+        eprintln!(
+            "{arm} prompt {i}: {} tokens, {} MiB free",
+            p.len(),
+            free_mib()
+        );
+        let logits = m
+            .prefill(p)
+            .unwrap_or_else(|e| panic!("{arm} prompt {i} ({} tokens): prefill: {e:?}", p.len()));
         if let (Some(b), Some(a)) = (before, m.moe_disk_stats()) {
             eprintln!("{arm} prompt {i}: {a:?}");
             assert!(
@@ -93,7 +108,9 @@ fn moe_disk_gate_arm() {
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap_or(0);
         m.reset();
-        let tokens = m.generate_greedy(p, 16, None).expect("generate");
+        let tokens = m
+            .generate_greedy(p, 16, None)
+            .unwrap_or_else(|e| panic!("{arm} prompt {i}: generate: {e:?}"));
         println!(
             "RESULT {i} {} {argmax} {tokens:?}",
             blake3::hash(&bytes).to_hex()
