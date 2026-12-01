@@ -548,6 +548,10 @@ pub(crate) enum MoeDiskRefusal {
     Mode(&'static str),
     /// A forward ran before the slot caches were seated.
     NoCache,
+    /// The host tier holds less than one expert record.
+    TierSmall { bytes: u64, record: u64 },
+    /// The host tier is not smaller than the machine's memory.
+    TierLarge { bytes: u64, total: u64 },
 }
 
 impl std::fmt::Display for MoeDiskRefusal {
@@ -573,6 +577,16 @@ impl std::fmt::Display for MoeDiskRefusal {
                 f,
                 "disk-backed MoE experts need their slot caches seated before the first forward"
             ),
+            Self::TierSmall { bytes, record } => write!(
+                f,
+                "disk-backed MoE experts: [moe_offload] host_ram_gb holds {bytes} bytes, less \
+                 than one {record}-byte expert record - raise it, or drop it"
+            ),
+            Self::TierLarge { bytes, total } => write!(
+                f,
+                "disk-backed MoE experts: [moe_offload] host_ram_gb asks for {bytes} bytes and \
+                 this machine has {total} - lower it"
+            ),
         }
     }
 }
@@ -596,6 +610,33 @@ pub(crate) fn disk_slots(
         return Err(MoeDiskRefusal::Slots { slots, n_active });
     }
     Ok(slots)
+}
+
+/// The host tier's bytes for `[moe_offload] host_ram_gb`: none for none, a
+/// refusal under one `record` or at the machine's memory `total` (when known).
+pub(crate) fn tier_bytes(
+    bytes: u64,
+    record: u64,
+    total: Option<u64>,
+) -> Result<u64, MoeDiskRefusal> {
+    match total {
+        _ if bytes == 0 => Ok(0),
+        _ if bytes < record => Err(MoeDiskRefusal::TierSmall { bytes, record }),
+        Some(total) if bytes >= total => Err(MoeDiskRefusal::TierLarge { bytes, total }),
+        _ => Ok(bytes),
+    }
+}
+
+/// The machine's memory (`MemTotal`), where `/proc/meminfo` says it.
+fn mem_total() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    kib.trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|k| k << 10)
 }
 
 /// One model's disk backing, shared by its MoE layers. Opened at load
@@ -674,9 +715,10 @@ impl MoeDiskBacking {
         let store = DiskExpertStore::open(path, identity, &layouts).map_err(|e| {
             GpuError::Unsupported(format!("disk-backed MoE experts: {}: {e}", path.display()))
         })?;
-        let host = super::moe_offload().disk_host_bytes() as usize;
-        let source: Box<dyn ExpertRecordSource> = match host >= store.staging().0 {
-            true => Box::new(HostTier::new(Box::new(store), host)),
+        let record = store.staging().0 as u64;
+        let host = tier_bytes(super::moe_offload().disk_host_bytes(), record, mem_total())?;
+        let source: Box<dyn ExpertRecordSource> = match host > 0 {
+            true => Box::new(HostTier::new(Box::new(store), host as usize)),
             false => Box::new(store),
         };
         Ok(Self {
@@ -1499,6 +1541,19 @@ mod tests {
             })
         );
         assert!(disk_slots(1 << 30, 0, 8, 256).is_err(), "no price");
+        assert_eq!(tier_bytes(0, 2 << 20, Some(32 << 30)), Ok(0), "no tier");
+        assert_eq!(tier_bytes(16 << 30, 2 << 20, Some(32 << 30)), Ok(16 << 30));
+        assert_eq!(tier_bytes(16 << 30, 2 << 20, None), Ok(16 << 30));
+        let small = MoeDiskRefusal::TierSmall {
+            bytes: 1 << 20,
+            record: 2 << 20,
+        };
+        assert_eq!(tier_bytes(1 << 20, 2 << 20, Some(32 << 30)), Err(small));
+        let large = MoeDiskRefusal::TierLarge {
+            bytes: 32 << 30,
+            total: 32 << 30,
+        };
+        assert_eq!(tier_bytes(32 << 30, 2 << 20, Some(32 << 30)), Err(large));
         for r in [
             MoeDiskRefusal::Quant(GgmlType::Q8_0),
             MoeDiskRefusal::Slots {
@@ -1507,6 +1562,11 @@ mod tests {
             },
             MoeDiskRefusal::Mode("CUDA graph capture"),
             MoeDiskRefusal::NoCache,
+            MoeDiskRefusal::TierSmall {
+                bytes: 1,
+                record: 2,
+            },
+            MoeDiskRefusal::TierLarge { bytes: 2, total: 1 },
         ] {
             let msg = GpuError::from(r).to_string();
             assert!(msg.starts_with("disk-backed MoE experts"), "{msg}");

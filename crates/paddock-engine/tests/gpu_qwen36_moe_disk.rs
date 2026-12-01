@@ -68,8 +68,9 @@ fn moe_disk_gate_arm() {
         true => OffloadBacking::Disk {
             vram_bytes: None,
             artifact: artifact(),
-            // "disk-tier": hot records kept in host RAM in front of it
-            host_bytes: (arm == "disk-tier").then_some(8 << 30),
+            // "disk-tier": a 2 GiB host tier, a tenth of the 20 GB artifact,
+            // so the gate's prompts evict as well as hit
+            host_bytes: (arm == "disk-tier").then_some(2 << 30),
         },
         false => OffloadBacking::HostMapped { vram_bytes: None },
     };

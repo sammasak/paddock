@@ -49,7 +49,9 @@ pub struct MoeOffload {
     /// read over PCIe, for a model whose dense part does not fit beside the
     /// slot cache: any of "token_embd", "output", "shexp", "in_qkv".
     pub dense_host: Vec<String>,
-    /// With `artifact`: GiB of hot expert records kept in host RAM.
+    /// With `artifact`: GiB of plain (pageable, not pinned) host RAM that keeps
+    /// every expert record read from the artifact, least recently read out
+    /// first. Under one record or at the machine's memory is refused at load.
     pub host_ram_gb: Option<f64>,
 }
 
