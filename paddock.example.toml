@@ -198,7 +198,10 @@
 # page-locked RAM. The file is written from the GGUF at the first start (once,
 # about the experts' size; put it on NVMe) and checked against the model at
 # every start. qwen35 MoE files with k-quant experts; one sequence at a time
-# (max_batch = 1), no CUDA graphs or speculative decoding.
+# (max_batch = 1), no CUDA graphs or speculative decoding. Speed is bound by
+# reads: about 0.5 GB a token (measured: 1.4 tok/s decode on a 35B-A3B Q4 at
+# 0.7 GB/s); a prompt longer than one 512-row chunk steps the rest at that
+# rate.
 # artifact = "/srv/paddock/qwen3.6-35b-a3b.experts"
 
 # Override the fixed 3 GiB "graph/prefill scratch" KV-plan reserve (MiB). The
