@@ -701,12 +701,23 @@ impl GpuExecutor {
 }
 
 /// A test double for [`ExpertRecordSource`]: records in memory, served
-/// as the artifact serves them.
+/// as the artifact serves them, with a one-shot fault per `(layer, expert)`
+/// a test can arm.
 #[cfg(test)]
 pub(super) struct FakeRecordSource {
     layouts: Vec<ExpertLayerLayout>,
     n_expert: usize,
     records: Vec<Vec<u8>>,
+    faults: Mutex<std::collections::HashMap<(usize, usize), Fault>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Fault {
+    /// Half the record arrives, then end of file.
+    Short,
+    /// The record arrives with a flipped byte and fails its digest.
+    Corrupt,
 }
 
 #[cfg(test)]
@@ -725,7 +736,13 @@ impl FakeRecordSource {
             layouts,
             n_expert,
             records,
+            faults: Mutex::default(),
         }
+    }
+
+    pub(super) fn fail_next(&self, layer: usize, expert: usize, fault: Fault) {
+        let mut faults = self.faults.lock().expect("fault table");
+        faults.insert((layer, expert), fault);
     }
 }
 
@@ -745,10 +762,43 @@ impl ExpertRecordSource for FakeRecordSource {
         }
         let src = &self.records[layer * self.n_expert + expert];
         let too_small = || io::Error::new(io::ErrorKind::InvalidInput, "staging too small");
-        dst.get_mut(..src.len())
-            .ok_or_else(too_small)?
-            .copy_from_slice(src);
-        Ok(src.len())
+        let dst = dst.get_mut(..src.len()).ok_or_else(too_small)?;
+        dst.copy_from_slice(src);
+        let fault = self
+            .faults
+            .lock()
+            .expect("fault table")
+            .remove(&(layer, expert));
+        match fault {
+            Some(Fault::Short) => {
+                dst[src.len() / 2..].fill(0);
+                let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "injected short read");
+                Err(eof)
+            }
+            Some(Fault::Corrupt) => {
+                dst[0] ^= 1;
+                Err(invalid(format!(
+                    "layer {layer} expert {expert} fails its digest"
+                )))
+            }
+            None => Ok(src.len()),
+        }
+    }
+}
+
+/// A source shared with the test that arms its faults.
+#[cfg(test)]
+impl<T: ExpertRecordSource> ExpertRecordSource for Arc<T> {
+    fn layouts(&self) -> &[ExpertLayerLayout] {
+        (**self).layouts()
+    }
+
+    fn staging(&self) -> (usize, usize) {
+        (**self).staging()
+    }
+
+    fn read_record(&self, layer: usize, expert: usize, dst: &mut [u8]) -> io::Result<usize> {
+        (**self).read_record(layer, expert, dst)
     }
 }
 
