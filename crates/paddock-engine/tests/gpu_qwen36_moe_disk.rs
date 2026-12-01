@@ -117,7 +117,7 @@ fn moe_disk_gate_arm() {
             .generate_greedy(p, 16, None)
             .unwrap_or_else(|e| panic!("{arm} prompt {i}: generate: {e:?}"));
         println!(
-            "RESULT {i} {} {argmax} {tokens:?}",
+            "\nRESULT {i} {} {argmax} {tokens:?}",
             blake3::hash(&bytes).to_hex()
         );
     }
@@ -138,7 +138,9 @@ fn run_arm(arm: &str) -> Vec<String> {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let results: Vec<String> = stdout
         .lines()
-        .filter_map(|l| l.strip_prefix("RESULT ").map(str::to_owned))
+        // libtest prints the test's name without a newline before its output,
+        // so a result line may follow it on the same line
+        .filter_map(|l| l.find("RESULT ").map(|at| l[at + 7..].to_owned()))
         .collect();
     assert_eq!(results.len(), prompts().len(), "{arm} arm results");
     results
