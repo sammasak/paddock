@@ -68,11 +68,15 @@
         src = source;
       };
       # A `nix flake check` gate: one cargo command over the manager's source,
-      # vendored crates, pdfium and Studio bundle, in place of its build.
+      # vendored crates and Studio bundle, with pdfium staged as for the runner
+      # (paddock-pdfium is a workspace member), in place of its build.
       gate =
         name: command:
-        manager.overrideAttrs {
+        manager.overrideAttrs (old: {
           pname = "paddock-${name}";
+          postPatch = old.postPatch + ''
+            install -Dm644 ${support.pdfium} packs/pdfium/linux-x64/libpdfium.a
+          '';
           buildPhase = ''
             runHook preBuild
             ${command}
@@ -81,7 +85,7 @@
           doCheck = false;
           doInstallCheck = false;
           installPhase = "touch $out";
-        };
+        });
       # Other architectures: cudaPack.override { cudaArches = [ "120" ]; }
       cudaPack = pkgs.callPackage ./nix/cuda-pack.nix {
         inherit cudaPackages version;
@@ -100,6 +104,11 @@
       # elected reader, and a reference picture kept outside the repository.
       checks.${system} = {
         fmt = gate "fmt" "cargo fmt --all --check";
+        nixfmt = pkgs.runCommand "paddock-nixfmt" { } ''
+          cd ${self}
+          HOME=$TMPDIR ${pkgs.nixfmt-tree}/bin/treefmt --ci --no-cache --tree-root .
+          touch $out
+        '';
         clippy = gate "clippy" "cargo clippy --workspace --all-targets --offline -- -D warnings";
         test = gate "test" ''
           export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
@@ -109,7 +118,11 @@
         '';
       };
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ support.toolchain ] ++ support.nativeBuildInputs;
+        packages = [
+          support.toolchain
+          pkgs.nodejs
+        ]
+        ++ support.nativeBuildInputs;
       };
       formatter.${system} = pkgs.nixfmt-tree;
     };
