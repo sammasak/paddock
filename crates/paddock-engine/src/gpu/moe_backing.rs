@@ -6,7 +6,7 @@
 //! [`RoutedExperts`] makes the disagreeing combinations unrepresentable
 //! instead of checking them at each launch.
 
-use super::{ExpertCache, HostMappedKq, RepackedKQ, RepackedQ8};
+use super::{ExpertCache, HostMappedKq, MoeDiskBacking, RepackedKQ, RepackedQ8};
 
 /// One routed-expert plane in VRAM.
 pub enum ExpertPlane {
@@ -53,6 +53,15 @@ pub enum RoutedExperts {
         gate_up: ExpertPair,
         down: HostMappedKq,
     },
+    /// Every plane k-quant in the model's expert artifact on disk (`backing`,
+    /// shared by the layers), MoE layer `layer` of it; served only through
+    /// the VRAM slot cache, which the launch fills from the host, so a
+    /// forward before the cache is seated is refused.
+    Disk {
+        backing: std::sync::Arc<MoeDiskBacking>,
+        layer: usize,
+        cache: Option<ExpertCache>,
+    },
 }
 
 /// A view of one expert plane whatever memory it is in; every launch reads a
@@ -62,19 +71,22 @@ pub enum ExpertSeat<'a> {
     Q8(&'a RepackedQ8),
     Kq(&'a RepackedKQ),
     HostMapped(&'a HostMappedKq),
+    /// A disk-backed plane: no bytes of its own; the launch reads the slot
+    /// cache's planes.
+    Absent,
 }
 
 impl<'a> ExpertSeat<'a> {
     pub fn q8(self) -> Option<&'a RepackedQ8> {
         match self {
             ExpertSeat::Q8(w) => Some(w),
-            ExpertSeat::Kq(_) | ExpertSeat::HostMapped(_) => None,
+            ExpertSeat::Kq(_) | ExpertSeat::HostMapped(_) | ExpertSeat::Absent => None,
         }
     }
 
     pub fn kq(self) -> Option<&'a RepackedKQ> {
         match self {
-            ExpertSeat::Q8(_) => None,
+            ExpertSeat::Q8(_) | ExpertSeat::Absent => None,
             ExpertSeat::Kq(w) => Some(w),
             ExpertSeat::HostMapped(w) => Some(w),
         }
@@ -114,6 +126,7 @@ impl RoutedExperts {
             RoutedExperts::HostMapped { gate, .. } | RoutedExperts::HostMappedPair { gate, .. } => {
                 ExpertSeat::HostMapped(gate)
             }
+            RoutedExperts::Disk { .. } => ExpertSeat::Absent,
         }
     }
 
@@ -124,6 +137,7 @@ impl RoutedExperts {
             RoutedExperts::HostMapped { up, .. } | RoutedExperts::HostMappedPair { up, .. } => {
                 ExpertSeat::HostMapped(up)
             }
+            RoutedExperts::Disk { .. } => ExpertSeat::Absent,
         }
     }
 
@@ -135,10 +149,25 @@ impl RoutedExperts {
             RoutedExperts::HostMapped { down, .. } | RoutedExperts::HostMappedDown { down, .. } => {
                 ExpertSeat::HostMapped(down)
             }
+            RoutedExperts::Disk { .. } => ExpertSeat::Absent,
         }
     }
 
-    /// The seated slot cache, if any.
+    /// The disk backing, this layer's index in it and its slot cache once
+    /// seated; `None` on every other backing.
+    pub fn disk(&self) -> Option<(&MoeDiskBacking, usize, Option<&ExpertCache>)> {
+        match self {
+            RoutedExperts::Disk {
+                backing,
+                layer,
+                cache,
+            } => Some((backing, *layer, cache.as_ref())),
+            _ => None,
+        }
+    }
+
+    /// The seated host-mapped slot cache, if any (the device resolves and
+    /// fills it; a disk-backed cache is reached through [`Self::disk`]).
     pub fn cache(&self) -> Option<&ExpertCache> {
         match self {
             RoutedExperts::HostMapped { cache, .. } => cache.as_ref(),
@@ -148,7 +177,7 @@ impl RoutedExperts {
 
     /// Drop the slot cache (a failed batch attempt releases what it seated).
     pub fn drop_cache(&mut self) {
-        if let RoutedExperts::HostMapped { cache, .. } = self {
+        if let RoutedExperts::HostMapped { cache, .. } | RoutedExperts::Disk { cache, .. } = self {
             *cache = None;
         }
     }

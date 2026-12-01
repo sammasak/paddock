@@ -39,12 +39,16 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use cudarc::driver::CudaSlice;
+use paddock_models::ggml_type::GgmlType;
+use paddock_models::mapped::MappedGguf;
 
 use super::expert_store::{
-    DiskExpertStore, ExpertRecordSource, Identity, StagingLease, StagingPool,
+    DiskExpertStore, ExpertRecordSource, Identity, StagingLease, StagingPool, expert_identity,
 };
 use super::host_plane::PinnedBuf;
-use super::moe_cache::{CacheCopier, ExpertCache, ExpertLayerLayout, MOE_CACHE_NONE};
+use super::moe_cache::{
+    CacheCopier, ExpertCache, ExpertLayerLayout, ExpertPlaneLayout, MOE_CACHE_NONE,
+};
 use super::{GpuError, GpuExecutor};
 
 /// The staging pool's ceiling, in records (about 128 MB pinned on the
@@ -90,6 +94,9 @@ pub struct MoeDiskStats {
     pub bytes_read: u64,
     /// Times a fill found every staging buffer in flight and waited.
     pub staging_waits: u64,
+    /// Launches planned, and the waves they were planned in.
+    pub launches: u64,
+    pub waves: u64,
 }
 
 /// Host-side LRU over one layer's slots: the state the resolve kernel keeps
@@ -506,6 +513,15 @@ impl<B, M> Drop for DiskExperts<B, M> {
 /// discovered mid-request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MoeDiskRefusal {
+    /// An expert seat is not a k-quant plane (the artifact holds only the
+    /// k-quant repack).
+    Quant(GgmlType),
+    /// The budget buys fewer slots than one token routes to: there is no
+    /// zero-copy fallback on disk.
+    Slots { slots: usize, n_active: usize },
+    /// A path that captures CUDA graphs or keeps several sequences in
+    /// flight; the miss path syncs the host between kernels.
+    Mode(&'static str),
     /// A forward ran before the slot caches were seated.
     NoCache,
 }
@@ -513,6 +529,22 @@ pub(crate) enum MoeDiskRefusal {
 impl std::fmt::Display for MoeDiskRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Quant(ty) => write!(
+                f,
+                "disk-backed MoE experts need k-quant expert tensors; this file has {ty:?} \
+                 experts - serve it host-mapped"
+            ),
+            Self::Slots { slots, n_active } => write!(
+                f,
+                "disk-backed MoE experts need a VRAM slot cache of at least {n_active} experts \
+                 a layer (top-{n_active} routing); the budget buys {slots} - lower max_ctx or \
+                 raise [moe_offload] vram_gb"
+            ),
+            Self::Mode(what) => write!(
+                f,
+                "disk-backed MoE experts serve one sequence on the eager path; {what} is not \
+                 supported with them - serve this model host-mapped for it"
+            ),
             Self::NoCache => write!(
                 f,
                 "disk-backed MoE experts need their slot caches seated before the first forward"
@@ -527,9 +559,24 @@ impl From<MoeDiskRefusal> for GpuError {
     }
 }
 
+/// Slots per layer for a disk backing: as many as `budget` bytes buy at
+/// `price` bytes a slot, at least `n_active` and at most `n_expert`.
+pub(crate) fn disk_slots(
+    budget: u64,
+    price: u64,
+    n_active: usize,
+    n_expert: usize,
+) -> Result<usize, MoeDiskRefusal> {
+    let slots = (budget.checked_div(price).unwrap_or(0) as usize).min(n_expert);
+    if slots < n_active.max(1) {
+        return Err(MoeDiskRefusal::Slots { slots, n_active });
+    }
+    Ok(slots)
+}
+
 /// One model's disk backing, shared by its MoE layers. Opened at load
 /// against the model's layouts; the slot LRUs are seated with the caches.
-pub(crate) struct MoeDiskBacking {
+pub struct MoeDiskBacking {
     layouts: Vec<ExpertLayerLayout>,
     /// `None` only if seating failed part-way; the model is then reloaded.
     state: Mutex<Option<Seat>>,
@@ -564,10 +611,10 @@ impl DiskRouting {
     /// Upload one wave's routing from `sc` in stream order, through the
     /// executor's pinned small-upload ring.
     fn upload(&mut self, exec: &GpuExecutor, sc: &Scratch, single: bool) -> Result<(), GpuError> {
-        if single {
-            return exec.htod(&sc.slots, &mut self.slots);
-        }
         exec.htod(&sc.routing, &mut self.slots)?;
+        if single {
+            return Ok(());
+        }
         exec.htod(&sc.pairs, &mut self.pairs)?;
         exec.htod(&sc.tokens, &mut self.tokens)?;
         exec.htod(&[sc.pairs.len() as u32], &mut self.n_pairs)?;
@@ -595,7 +642,7 @@ impl LaunchPlan<'_> {
 impl MoeDiskBacking {
     /// Open the artifact at `path` and check it against `identity` and the
     /// model's per-layer `layouts`.
-    pub(crate) fn open(
+    pub(super) fn open(
         path: &Path,
         identity: &Identity,
         layouts: Vec<ExpertLayerLayout>,
@@ -609,6 +656,54 @@ impl MoeDiskBacking {
             scratch: Mutex::new(Scratch::default()),
             routing: OnceLock::new(),
         })
+    }
+
+    /// The backing for the routed experts `names` (gate, up and down per MoE
+    /// layer, in layer order) of `map`: the artifact at `path`, written from
+    /// the GGUF first when it is missing, then opened against the layouts the
+    /// repack would give, read from the GGUF types and shapes alone.
+    pub(crate) fn open_or_write(
+        exec: &GpuExecutor,
+        map: &MappedGguf,
+        names: &[String],
+        path: &Path,
+    ) -> Result<Self, GpuError> {
+        let mut layouts = Vec::with_capacity(names.len() / 3);
+        for layer in names.chunks(3) {
+            let mut planes = Vec::with_capacity(3);
+            for name in layer {
+                let info = map.tensor_info(name).ok_or_else(|| {
+                    GpuError::Unsupported(format!("disk-backed MoE experts: no tensor {name}"))
+                })?;
+                let ty = info.ggml_type;
+                if super::kq_params(ty).is_none() {
+                    return Err(MoeDiskRefusal::Quant(ty).into());
+                }
+                let dims: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
+                let (data, scales) = super::kquant::kq_repacked_bytes(&dims, ty, name)?;
+                planes.push(ExpertPlaneLayout::new(&dims, ty, data, scales)?);
+            }
+            let [g, u, d] = <[_; 3]>::try_from(planes).map_err(|_| {
+                GpuError::Unsupported("disk-backed MoE experts: gate, up and down a layer".into())
+            })?;
+            layouts.push(ExpertLayerLayout::new([g, u, d])?);
+        }
+        if !path.exists() {
+            tracing::info!(
+                path = %path.display(),
+                layers = layouts.len(),
+                "disk-backed MoE experts: writing the expert artifact from the GGUF (once)"
+            );
+            exec.write_expert_artifact(map, names, path)?;
+        }
+        let identity = expert_identity(map, names, exec.pack_version())?;
+        Self::open(path, &identity, layouts)
+    }
+
+    /// Bytes one slot costs in every layer together.
+    pub(crate) fn slot_price(&self) -> u64 {
+        let layer = |l: &ExpertLayerLayout| l.strides().iter().sum::<u64>();
+        self.layouts.iter().map(layer).sum()
     }
 
     /// Seat `slots` per layer: the caches' LRUs, the pinned staging pool,
@@ -662,6 +757,14 @@ impl MoeDiskBacking {
         Ok(caches)
     }
 
+    /// Counters since load; zero before `seat`.
+    pub(crate) fn stats(&self) -> MoeDiskStats {
+        match &*lock(&self.state) {
+            Some(Seat::Seated(x)) => x.stats(),
+            _ => MoeDiskStats::default(),
+        }
+    }
+
     /// Plan one launch of `layer` on its `cache`: download its `rows` routed
     /// ids from `idx` (a host sync) and assign its experts to waves that fit
     /// the cache. Each wave is then served by [`fill_wave`] and the caller's
@@ -683,12 +786,16 @@ impl MoeDiskBacking {
                 cache.disk_layer()
             )));
         }
-        if let Some(Seat::Seated(x)) = &mut *lock(&self.state) {
-            x.settle(&mut CacheCopier { exec, cache })?;
-        }
+        let mut state = lock(&self.state);
+        let Some(Seat::Seated(x)) = &mut *state else {
+            return Err(MoeDiskRefusal::NoCache.into());
+        };
+        x.settle(&mut CacheCopier { exec, cache })?;
         let ids = exec.to_host_u32_len(idx, rows)?;
         let mut sc = lock(&self.scratch);
         let n_waves = sc.plan(ids, n_active, cache.n_expert, cache.slots)?;
+        x.stats.launches += 1;
+        x.stats.waves += n_waves as u64;
         Ok(LaunchPlan {
             cache,
             layer,
@@ -720,6 +827,91 @@ impl MoeDiskBacking {
         dr.upload(exec, &sc, single)?;
         Ok(dr)
     }
+
+    /// [`fill_wave`] for the sorted pair: fills the wave and uploads its
+    /// `pd_moe_align` layout over the slots (see [`sorted_layout`]) into
+    /// `srow`, `sslot` and `bexp`; returns its block count.
+    ///
+    /// [`fill_wave`]: MoeDiskBacking::fill_wave
+    pub(crate) fn fill_wave_sorted(
+        &self,
+        exec: &GpuExecutor,
+        plan: &LaunchPlan<'_>,
+        wave: usize,
+        (srow, sslot, bexp): (
+            &mut CudaSlice<u32>,
+            &mut CudaSlice<u32>,
+            &mut CudaSlice<u32>,
+        ),
+    ) -> Result<usize, GpuError> {
+        let mut state = lock(&self.state);
+        let Some(Seat::Seated(x)) = &mut *state else {
+            return Err(MoeDiskRefusal::NoCache.into());
+        };
+        let mut sc = lock(&self.scratch);
+        let mut dev = CacheCopier {
+            exec,
+            cache: plan.cache,
+        };
+        sc.fill_wave(x, &mut dev, plan, wave)?;
+        let Scratch {
+            pairs,
+            slots,
+            sorted,
+            ..
+        } = &mut *sc;
+        let blocks = sorted_layout(pairs, slots, plan.n_active, plan.cache.slots, sorted)?;
+        exec.htod(&sorted.0, srow)?;
+        exec.htod(&sorted.1, sslot)?;
+        exec.htod(&sorted.2, bexp)?;
+        Ok(blocks)
+    }
+}
+
+/// Rows a block of the sorted MoE pair holds (`PD_MOE_BM` in the pack).
+const PD_MOE_BM: usize = 32;
+
+/// The layout `pd_moe_align` writes, for the pairs of one wave: `pairs`
+/// (`token * n_active + k`, ascending) routed to `slots` (one each, under
+/// `n_slots`) grouped by slot, in slot order, into blocks of `PD_MOE_BM`
+/// rows. Into `out`: each row's token (`MOE_CACHE_NONE` pads a block), its
+/// `k`, and each block's slot. Returns the block count. A row's output in
+/// the sorted pair does not depend on the rows it shares a block with, so
+/// only the grouping matters, not the order within a slot.
+fn sorted_layout(
+    pairs: &[u32],
+    slots: &[u32],
+    n_active: usize,
+    n_slots: usize,
+    out: &mut (Vec<u32>, Vec<u32>, Vec<u32>),
+) -> Result<usize, GpuError> {
+    let (srow, sslot, bexp) = out;
+    let mut count = vec![0usize; n_slots];
+    for &s in slots {
+        *count.get_mut(s as usize).ok_or_else(|| {
+            GpuError::Driver(format!("expert disk backing: slot {s} of {n_slots}"))
+        })? += 1;
+    }
+    let mut first = vec![0usize; n_slots];
+    let mut blocks = 0;
+    bexp.clear();
+    for (s, &c) in count.iter().enumerate() {
+        first[s] = blocks * PD_MOE_BM;
+        let nb = c.div_ceil(PD_MOE_BM);
+        bexp.extend(std::iter::repeat_n(s as u32, nb));
+        blocks += nb;
+    }
+    srow.clear();
+    srow.resize(blocks * PD_MOE_BM, MOE_CACHE_NONE);
+    sslot.clear();
+    sslot.resize(blocks * PD_MOE_BM, 0);
+    for (&p, &s) in pairs.iter().zip(slots) {
+        let at = &mut first[s as usize];
+        srow[*at] = p / n_active as u32;
+        sslot[*at] = p % n_active as u32;
+        *at += 1;
+    }
+    Ok(blocks)
 }
 
 /// Per-launch host scratch of a disk backing.
@@ -739,6 +931,8 @@ struct Scratch {
     routing: Vec<u32>,
     pairs: Vec<u32>,
     tokens: Vec<u32>,
+    /// The wave's sorted layout (`sorted_layout`): rows, `k`s, block slots.
+    sorted: (Vec<u32>, Vec<u32>, Vec<u32>),
 }
 
 impl Scratch {
@@ -757,10 +951,10 @@ impl Scratch {
         Ok(self.n_waves)
     }
 
-    /// Fill wave `wave` of `plan` through `dev` and lay out its routing:
-    /// every row's slot in `slots` when the launch has one wave (returns
-    /// true), else the wave's pairs to their slots and every other pair
-    /// absent in `routing`, with the wave's pairs and tokens.
+    /// Fill wave `wave` of `plan` through `dev` and lay out its routing: the
+    /// wave's pairs (every pair when the launch has one wave), their slots
+    /// and tokens, and `routing` with every other pair absent. Returns
+    /// whether the launch has one wave (no lists to upload).
     fn fill_wave<B: AsRef<[u8]> + AsMut<[u8]>, M>(
         &mut self,
         x: &mut DiskExperts<B, M>,
@@ -787,12 +981,6 @@ impl Scratch {
                 self.n_waves, self.generation
             )));
         }
-        if self.n_waves == 1 {
-            self.slots.clear();
-            self.slots.resize(self.ids.len(), MOE_CACHE_NONE);
-            x.fill(layer, &self.ids, &mut self.slots, dev)?;
-            return Ok(true);
-        }
         let w = wave as u32;
         self.pairs.clear();
         self.rows.clear();
@@ -815,7 +1003,7 @@ impl Scratch {
         for (&p, &s) in self.pairs.iter().zip(&self.slots) {
             self.routing[p as usize] = s;
         }
-        Ok(false)
+        Ok(self.n_waves == 1)
     }
 }
 
@@ -1250,6 +1438,65 @@ mod tests {
         assert!(build(0, big).is_err(), "no slots");
         assert!(build(N_EXPERT + 1, big).is_err(), "slots over experts");
         assert!(build(4, big - 1).is_err(), "staging too small");
+    }
+
+    #[test]
+    fn the_slot_budget_refuses_what_cannot_serve_a_token() {
+        assert_eq!(disk_slots(10 << 20, 1 << 20, 8, 256), Ok(10));
+        assert_eq!(
+            disk_slots(1 << 30, 1 << 20, 8, 256),
+            Ok(256),
+            "capped at n_expert"
+        );
+        let r = disk_slots(4 << 20, 1 << 20, 8, 256);
+        assert_eq!(
+            r,
+            Err(MoeDiskRefusal::Slots {
+                slots: 4,
+                n_active: 8
+            })
+        );
+        assert!(disk_slots(1 << 30, 0, 8, 256).is_err(), "no price");
+        for r in [
+            MoeDiskRefusal::Quant(GgmlType::Q8_0),
+            MoeDiskRefusal::Slots {
+                slots: 4,
+                n_active: 8,
+            },
+            MoeDiskRefusal::Mode("CUDA graph capture"),
+            MoeDiskRefusal::NoCache,
+        ] {
+            let msg = GpuError::from(r).to_string();
+            assert!(msg.starts_with("disk-backed MoE experts"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn the_sorted_layout_groups_pairs_by_slot_in_whole_blocks() {
+        let mut out = Default::default();
+        // pairs 0..5 at top-2 (tokens 0, 0, 1, 1, 2) over slots 2, 0, 2, 2, 0
+        let pairs = [0, 1, 2, 3, 4];
+        let blocks = sorted_layout(&pairs, &[2, 0, 2, 2, 0], 2, 3, &mut out).expect("layout");
+        let (srow, sslot, bexp) = &out;
+        assert_eq!(
+            (blocks, &bexp[..]),
+            (2, &[0, 2][..]),
+            "slot 1 holds no block"
+        );
+        let none = MOE_CACHE_NONE;
+        assert_eq!(
+            &srow[..3],
+            &[0, 2, none],
+            "slot 0: pairs 1 and 4, then padding"
+        );
+        assert_eq!(&sslot[..2], &[1, 0]);
+        let b1 = PD_MOE_BM;
+        assert_eq!(&srow[b1..b1 + 4], &[0, 1, 1, none], "slot 2: pairs 0, 2, 3");
+        assert_eq!(&sslot[b1..b1 + 3], &[0, 0, 1]);
+        assert!(
+            sorted_layout(&[0], &[3], 2, 3, &mut out).is_err(),
+            "a slot past the cache"
+        );
     }
 
     /// A GPU gate's executor, or `None` after a `SKIP:` notice (a failure

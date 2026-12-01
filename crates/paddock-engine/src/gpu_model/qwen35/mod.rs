@@ -19,8 +19,8 @@
 //! Split into gemma4-shaped submodules.
 
 use crate::gpu::{
-    DeviceTensor, ExpertCache, ExpertSeat, GpuExecutor, KvDtype, QuantTensor, QuantW, RepackedKQ,
-    RepackedMxfp4, RepackedQ8, RoutedExperts,
+    DeviceTensor, ExpertCache, ExpertSeat, GpuExecutor, KvDtype, MoeDiskBacking, MoeDiskStats,
+    QuantTensor, QuantW, RepackedKQ, RepackedMxfp4, RepackedQ8, RoutedExperts,
 };
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
@@ -1288,6 +1288,9 @@ impl GpuQwen35 {
     /// slots seated; 0 when nothing is host-mapped or the budget buys too few
     /// to matter, in which case the experts keep serving zero-copy.
     pub fn enable_moe_cache(&mut self, budget: u64) -> Result<usize, GpuModelError> {
+        if let Some(b) = self.moe_disk.clone() {
+            return self.enable_moe_disk_cache(&b, budget);
+        }
         let mut moe: Vec<&mut RoutedExperts> = self
             .layers
             .iter_mut()
@@ -1350,6 +1353,61 @@ impl GpuQwen35 {
             "qwen35 MoE expert offload: VRAM slot cache seated (lower max_ctx / max_batch to grow it)"
         );
         Ok(seated)
+    }
+
+    /// The disk backing's slot caches: the same budget rule, but there is no
+    /// zero-copy fallback, so a budget that buys fewer slots than a token
+    /// routes to is a load error. The serial lane's decode state and prefill
+    /// scratch are seated first, so the slots take what is left after them.
+    fn enable_moe_disk_cache(
+        &mut self,
+        b: &MoeDiskBacking,
+        budget: u64,
+    ) -> Result<usize, GpuModelError> {
+        let dims = self
+            .moe
+            .ok_or_else(|| GpuModelError::Unsupported("disk backing on a dense model".into()))?;
+        self.ensure_decode()?;
+        self.ensure_scratch(self.max_ctx)?;
+        let headroom = self.exec.vram_headroom().ok_or_else(|| {
+            GpuModelError::Unsupported(
+                "disk-backed MoE experts: free VRAM could not be read to size the slot cache"
+                    .into(),
+            )
+        })?;
+        let price = b.slot_price();
+        let budget = match crate::gpu::moe_cache_slots_pin() {
+            Some(n) => n as u64 * price,
+            None => crate::gpu::moe_offload()
+                .vram_bytes()
+                .map_or(budget, |cap| budget.min(cap))
+                .min(headroom.saturating_sub(512 << 20)),
+        };
+        let slots = crate::gpu::disk_slots(budget, price, dims.n_active, dims.n_expert)
+            .map_err(|r| GpuModelError::Unsupported(r.to_string()))?;
+        let mut caches = b
+            .seat(&self.exec, slots, self.max_ctx, dims.n_active)?
+            .into_iter();
+        for l in &mut self.layers {
+            if let Ffn::Moe(m) = &mut l.ffn
+                && let RoutedExperts::Disk { cache, .. } = &mut m.experts
+            {
+                *cache = Some(caches.next().expect("one cache per disk-backed layer"));
+            }
+        }
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        tracing::info!(
+            slots,
+            cache_gib = gib(slots as u64 * price),
+            budget_gib = gib(budget),
+            "qwen35 MoE expert offload: disk-backed slot cache seated (one sequence, eager)"
+        );
+        Ok(slots)
+    }
+
+    /// The disk backing's counters since load; `None` unless disk-backed.
+    pub fn moe_disk_stats(&self) -> Option<MoeDiskStats> {
+        self.moe_disk.as_ref().map(|b| b.stats())
     }
 
     /// True when any layer serves its experts through the offload slot cache.
@@ -1533,6 +1591,10 @@ impl Qwen35Layer {
 /// Qwen3.5 hybrid model, resident on one CUDA device.
 pub struct GpuQwen35 {
     exec: Arc<GpuExecutor>,
+    /// `[moe_offload]` on disk: the expert artifact the MoE layers'
+    /// `RoutedExperts::Disk` share. Its miss path syncs the host between
+    /// kernels, so a disk-backed model runs one sequence, eagerly.
+    moe_disk: Option<Arc<MoeDiskBacking>>,
     /// Second execution lane for pure-decode work (route B): its own
     /// compute+copy streams and cuBLAS handle on the same context
     /// (`fork_stream`). When forked (PADDOCK_OVERLAP, at enable_batch), the
@@ -2518,8 +2580,8 @@ impl AuSum {
         match w {
             ExpertSeat::Q8(x) => self.q8(x),
             ExpertSeat::Kq(x) => self.kq(x),
-            // host-mapped: no VRAM, no device allocation to count
-            ExpertSeat::HostMapped(_) => {}
+            // host-mapped or on disk: no VRAM, no device allocation to count
+            ExpertSeat::HostMapped(_) | ExpertSeat::Absent => {}
         }
     }
     fn fp4(&mut self, w: &RepackedMxfp4) {

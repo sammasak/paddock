@@ -60,18 +60,12 @@ pub use inkling2::{
     INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
     Inkling2Sorted,
 };
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first caller is the miss path in the next change")
-)]
 mod expert_store;
 mod host_plane;
-#[expect(
-    dead_code,
-    reason = "first caller is qwen35's disk backing in the next change"
-)]
 mod moe_disk;
 pub use host_plane::{HostMappedKq, HostMirror};
+pub use moe_disk::{MoeDiskBacking, MoeDiskStats};
+pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots};
 mod moe_backing;
 pub use moe_backing::{ExpertPair, ExpertPlane, ExpertSeat, RoutedExperts};
 mod moe_cache;

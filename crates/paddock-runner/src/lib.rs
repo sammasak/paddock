@@ -319,11 +319,17 @@ pub async fn run(
     // [moe_offload]: armed the same way, read by the MoE families at load
     // (host-map the expert planes) and at enable_batch (seat the slot cache).
     paddock_engine::gpu::set_moe_offload(moe.engine_cfg());
-    if let config::ExpertBacking::HostMapped { vram_gb } = moe {
-        tracing::info!(
+    match &moe {
+        config::ExpertBacking::HostMapped { vram_gb } => tracing::info!(
             vram_gb,
             "[moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)"
-        );
+        ),
+        config::ExpertBacking::Disk { artifact, vram_gb } => tracing::info!(
+            artifact = %artifact.display(),
+            vram_gb,
+            "[moe_offload] MoE experts served from disk (slot cache sized from what the serial lane leaves unless vram_gb caps it)"
+        ),
+        config::ExpertBacking::Resident => {}
     }
     if let Some(mib) = cfg.graph_scratch_mib {
         paddock_engine::kv_plan::set_graph_scratch_mib(mib);
