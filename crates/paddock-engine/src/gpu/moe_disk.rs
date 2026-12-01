@@ -618,10 +618,10 @@ impl DiskRouting {
     /// Upload one wave's routing from `sc` in stream order, through the
     /// executor's pinned small-upload ring.
     fn upload(&mut self, exec: &GpuExecutor, sc: &Scratch, single: bool) -> Result<(), GpuError> {
-        if single {
-            return exec.htod(&sc.slots, &mut self.slots);
-        }
         exec.htod(&sc.routing, &mut self.slots)?;
+        if single {
+            return Ok(());
+        }
         exec.htod(&sc.pairs, &mut self.pairs)?;
         exec.htod(&sc.tokens, &mut self.tokens)?;
         exec.htod(&[sc.pairs.len() as u32], &mut self.n_pairs)?;
@@ -788,6 +788,91 @@ impl MoeDiskBacking {
         dr.upload(exec, &sc, single)?;
         Ok(dr)
     }
+
+    /// [`fill_wave`] for the sorted pair: fills the wave and uploads its
+    /// `pd_moe_align` layout over the slots (see [`sorted_layout`]) into
+    /// `srow`, `sslot` and `bexp`; returns its block count.
+    ///
+    /// [`fill_wave`]: MoeDiskBacking::fill_wave
+    pub(crate) fn fill_wave_sorted(
+        &self,
+        exec: &GpuExecutor,
+        plan: &LaunchPlan<'_>,
+        wave: usize,
+        (srow, sslot, bexp): (
+            &mut CudaSlice<u32>,
+            &mut CudaSlice<u32>,
+            &mut CudaSlice<u32>,
+        ),
+    ) -> Result<usize, GpuError> {
+        let mut state = lock(&self.state);
+        let Some(Seat::Seated(x)) = &mut *state else {
+            return Err(MoeDiskRefusal::NoCache.into());
+        };
+        let mut sc = lock(&self.scratch);
+        let mut dev = CacheCopier {
+            exec,
+            cache: plan.cache,
+        };
+        sc.fill_wave(x, &mut dev, plan, wave)?;
+        let Scratch {
+            pairs,
+            slots,
+            sorted,
+            ..
+        } = &mut *sc;
+        let blocks = sorted_layout(pairs, slots, plan.n_active, plan.cache.slots, sorted)?;
+        exec.htod(&sorted.0, srow)?;
+        exec.htod(&sorted.1, sslot)?;
+        exec.htod(&sorted.2, bexp)?;
+        Ok(blocks)
+    }
+}
+
+/// Rows a block of the sorted MoE pair holds (`PD_MOE_BM` in the pack).
+const PD_MOE_BM: usize = 32;
+
+/// The layout `pd_moe_align` writes, for the pairs of one wave: `pairs`
+/// (`token * n_active + k`, ascending) routed to `slots` (one each, under
+/// `n_slots`) grouped by slot, in slot order, into blocks of `PD_MOE_BM`
+/// rows. Into `out`: each row's token (`MOE_CACHE_NONE` pads a block), its
+/// `k`, and each block's slot. Returns the block count. A row's output in
+/// the sorted pair does not depend on the rows it shares a block with, so
+/// only the grouping matters, not the order within a slot.
+fn sorted_layout(
+    pairs: &[u32],
+    slots: &[u32],
+    n_active: usize,
+    n_slots: usize,
+    out: &mut (Vec<u32>, Vec<u32>, Vec<u32>),
+) -> Result<usize, GpuError> {
+    let (srow, sslot, bexp) = out;
+    let mut count = vec![0usize; n_slots];
+    for &s in slots {
+        *count.get_mut(s as usize).ok_or_else(|| {
+            GpuError::Driver(format!("expert disk backing: slot {s} of {n_slots}"))
+        })? += 1;
+    }
+    let mut first = vec![0usize; n_slots];
+    let mut blocks = 0;
+    bexp.clear();
+    for (s, &c) in count.iter().enumerate() {
+        first[s] = blocks * PD_MOE_BM;
+        let nb = c.div_ceil(PD_MOE_BM);
+        bexp.extend(std::iter::repeat_n(s as u32, nb));
+        blocks += nb;
+    }
+    srow.clear();
+    srow.resize(blocks * PD_MOE_BM, MOE_CACHE_NONE);
+    sslot.clear();
+    sslot.resize(blocks * PD_MOE_BM, 0);
+    for (&p, &s) in pairs.iter().zip(slots) {
+        let at = &mut first[s as usize];
+        srow[*at] = p / n_active as u32;
+        sslot[*at] = p % n_active as u32;
+        *at += 1;
+    }
+    Ok(blocks)
 }
 
 /// Per-launch host scratch of a disk backing.
@@ -807,6 +892,8 @@ struct Scratch {
     routing: Vec<u32>,
     pairs: Vec<u32>,
     tokens: Vec<u32>,
+    /// The wave's sorted layout (`sorted_layout`): rows, `k`s, block slots.
+    sorted: (Vec<u32>, Vec<u32>, Vec<u32>),
 }
 
 impl Scratch {
@@ -825,10 +912,10 @@ impl Scratch {
         Ok(self.n_waves)
     }
 
-    /// Fill wave `wave` of `plan` through `dev` and lay out its routing:
-    /// every row's slot in `slots` when the launch has one wave (returns
-    /// true), else the wave's pairs to their slots and every other pair
-    /// absent in `routing`, with the wave's pairs and tokens.
+    /// Fill wave `wave` of `plan` through `dev` and lay out its routing: the
+    /// wave's pairs (every pair when the launch has one wave), their slots
+    /// and tokens, and `routing` with every other pair absent. Returns
+    /// whether the launch has one wave (no lists to upload).
     fn fill_wave<B: AsRef<[u8]> + AsMut<[u8]>, M>(
         &mut self,
         x: &mut DiskExperts<B, M>,
@@ -855,12 +942,6 @@ impl Scratch {
                 self.n_waves, self.generation
             )));
         }
-        if self.n_waves == 1 {
-            self.slots.clear();
-            self.slots.resize(self.ids.len(), MOE_CACHE_NONE);
-            x.fill(layer, &self.ids, &mut self.slots, dev)?;
-            return Ok(true);
-        }
         let w = wave as u32;
         self.pairs.clear();
         self.rows.clear();
@@ -883,7 +964,7 @@ impl Scratch {
         for (&p, &s) in self.pairs.iter().zip(&self.slots) {
             self.routing[p as usize] = s;
         }
-        Ok(false)
+        Ok(self.n_waves == 1)
     }
 }
 
@@ -1362,6 +1443,34 @@ mod tests {
             let msg = GpuError::from(r).to_string();
             assert!(msg.starts_with("disk-backed MoE experts"), "{msg}");
         }
+    }
+
+    #[test]
+    fn the_sorted_layout_groups_pairs_by_slot_in_whole_blocks() {
+        let mut out = Default::default();
+        // pairs 0..5 at top-2 (tokens 0, 0, 1, 1, 2) over slots 2, 0, 2, 2, 0
+        let pairs = [0, 1, 2, 3, 4];
+        let blocks = sorted_layout(&pairs, &[2, 0, 2, 2, 0], 2, 3, &mut out).expect("layout");
+        let (srow, sslot, bexp) = &out;
+        assert_eq!(
+            (blocks, &bexp[..]),
+            (2, &[0, 2][..]),
+            "slot 1 holds no block"
+        );
+        let none = MOE_CACHE_NONE;
+        assert_eq!(
+            &srow[..3],
+            &[0, 2, none],
+            "slot 0: pairs 1 and 4, then padding"
+        );
+        assert_eq!(&sslot[..2], &[1, 0]);
+        let b1 = PD_MOE_BM;
+        assert_eq!(&srow[b1..b1 + 4], &[0, 1, 1, none], "slot 2: pairs 0, 2, 3");
+        assert_eq!(&sslot[b1..b1 + 3], &[0, 0, 1]);
+        assert!(
+            sorted_layout(&[0], &[3], 2, 3, &mut out).is_err(),
+            "a slot past the cache"
+        );
     }
 
     /// A GPU gate's executor, or `None` after a `SKIP:` notice (a failure

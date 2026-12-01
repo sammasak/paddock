@@ -28,13 +28,13 @@ pub const MOE_CACHE_NONE: u32 = u32::MAX;
 /// The `[moe_offload]` election, armed once by the runner before any model
 /// loads (families read it at load and at enable_batch) - the same shape as
 /// `kv_tier::pool_tier::set_tier_ram_bytes`. Budgets only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MoeOffloadCfg {
     pub backing: OffloadBacking,
 }
 
 /// Where the routed experts of a MoE model are served from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum OffloadBacking {
     /// In VRAM with the rest of the model.
     #[default]
@@ -42,6 +42,13 @@ pub enum OffloadBacking {
     /// In device-mapped host memory behind the VRAM slot cache; `vram_bytes`
     /// caps the cache, `None` lets it take what the KV plan leaves.
     HostMapped { vram_bytes: Option<u64> },
+    /// In an expert artifact on disk (`expert_store.rs`), written from the
+    /// GGUF at load when missing, behind the VRAM slot cache, which a launch
+    /// fills from the host (`moe_disk.rs`); `vram_bytes` as above.
+    Disk {
+        vram_bytes: Option<u64>,
+        artifact: std::path::PathBuf,
+    },
 }
 
 impl MoeOffloadCfg {
@@ -54,7 +61,17 @@ impl MoeOffloadCfg {
     pub fn vram_bytes(&self) -> Option<u64> {
         match self.backing {
             OffloadBacking::Off => None,
-            OffloadBacking::HostMapped { vram_bytes } => vram_bytes,
+            OffloadBacking::HostMapped { vram_bytes } | OffloadBacking::Disk { vram_bytes, .. } => {
+                vram_bytes
+            }
+        }
+    }
+
+    /// The expert artifact, when the experts are served from disk.
+    pub fn disk_artifact(&self) -> Option<&std::path::Path> {
+        match &self.backing {
+            OffloadBacking::Disk { artifact, .. } => Some(artifact),
+            _ => None,
         }
     }
 
@@ -82,7 +99,7 @@ pub fn set_moe_offload(cfg: MoeOffloadCfg) {
 pub fn moe_offload() -> MoeOffloadCfg {
     MOE_OFFLOAD
         .get()
-        .copied()
+        .cloned()
         .unwrap_or_default()
         .with_dev_host(paddock_models::dev_var_os!("PADDOCK_MOE_HOST").is_some())
 }
@@ -685,8 +702,8 @@ mod layout_tests {
     #[test]
     fn the_dev_switch_turns_host_mapping_on_and_keeps_an_armed_cap() {
         let off = MoeOffloadCfg::default();
-        assert_eq!(off.with_dev_host(false), off);
-        let on = off.with_dev_host(true);
+        assert_eq!(off.clone().with_dev_host(false), off);
+        let on = off.clone().with_dev_host(true);
         assert!(on.host_mapped());
         assert_eq!(on.vram_bytes(), None);
         let capped = MoeOffloadCfg {
@@ -694,7 +711,7 @@ mod layout_tests {
                 vram_bytes: Some(1 << 30),
             },
         };
-        assert_eq!(capped.with_dev_host(true), capped);
+        assert_eq!(capped.clone().with_dev_host(true), capped);
         assert_eq!(capped.vram_bytes(), Some(1 << 30));
         assert!(!off.host_mapped());
         assert_eq!(off.vram_bytes(), None);

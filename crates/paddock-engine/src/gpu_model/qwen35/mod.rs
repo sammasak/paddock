@@ -2518,8 +2518,8 @@ impl AuSum {
         match w {
             ExpertSeat::Q8(x) => self.q8(x),
             ExpertSeat::Kq(x) => self.kq(x),
-            // host-mapped: no VRAM, no device allocation to count
-            ExpertSeat::HostMapped(_) => {}
+            // host-mapped or on disk: no VRAM, no device allocation to count
+            ExpertSeat::HostMapped(_) | ExpertSeat::Absent => {}
         }
     }
     fn fp4(&mut self, w: &RepackedMxfp4) {
