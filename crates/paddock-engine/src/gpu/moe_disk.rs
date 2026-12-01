@@ -44,7 +44,8 @@ use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
 
 use super::expert_store::{
-    DiskExpertStore, ExpertRecordSource, Identity, StagingLease, StagingPool, expert_identity,
+    DiskExpertStore, ExpertRecordSource, HostTier, Identity, StagingLease, StagingPool,
+    expert_identity,
 };
 use super::host_plane::PinnedBuf;
 use super::moe_cache::{
@@ -102,6 +103,10 @@ pub struct MoeDiskStats {
     /// Launches planned, and the waves they were planned in.
     pub launches: u64,
     pub waves: u64,
+    /// Of `misses`, records the host tier served from memory, and records it
+    /// took in (`[moe_offload] host_ram_gb`).
+    pub tier_hits: u64,
+    pub tier_admits: u64,
 }
 
 /// Host-side LRU over one layer's slots: the state the resolve kernel keeps
@@ -304,7 +309,13 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
     }
 
     pub(super) fn stats(&self) -> MoeDiskStats {
-        self.stats
+        let tier = self.source.as_ref().and_then(|s| s.tier_counts());
+        let (tier_hits, tier_admits) = tier.unwrap_or_default();
+        MoeDiskStats {
+            tier_hits,
+            tier_admits,
+            ..self.stats
+        }
     }
 
     /// Resolve one launch's (or wave's) `rows` of layer `layer`, fill its
@@ -663,9 +674,14 @@ impl MoeDiskBacking {
         let store = DiskExpertStore::open(path, identity, &layouts).map_err(|e| {
             GpuError::Unsupported(format!("disk-backed MoE experts: {}: {e}", path.display()))
         })?;
+        let host = super::moe_offload().disk_host_bytes() as usize;
+        let source: Box<dyn ExpertRecordSource> = match host >= store.staging().0 {
+            true => Box::new(HostTier::new(Box::new(store), host)),
+            false => Box::new(store),
+        };
         Ok(Self {
             layouts,
-            state: Mutex::new(Some(Seat::Open(Box::new(store)))),
+            state: Mutex::new(Some(Seat::Open(source))),
             scratch: Mutex::new(Scratch::default()),
             routing: OnceLock::new(),
         })

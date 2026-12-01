@@ -324,9 +324,14 @@ pub async fn run(
             vram_gb,
             "[moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)"
         ),
-        config::ExpertBacking::Disk { artifact, vram_gb } => tracing::info!(
+        config::ExpertBacking::Disk {
+            artifact,
+            vram_gb,
+            host_ram_gb,
+        } => tracing::info!(
             artifact = %artifact.display(),
             vram_gb,
+            host_ram_gb,
             "[moe_offload] MoE experts served from disk (slot cache sized from what the serial lane leaves unless vram_gb caps it)"
         ),
         config::ExpertBacking::Resident => {}
