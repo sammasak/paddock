@@ -192,6 +192,14 @@
 # [moe_offload]
 # enabled = true
 # vram_gb = 6.0
+#
+# With `artifact`, the experts are served from a file on disk instead of host
+# RAM, through the same slot cache: for a model whose experts do not fit
+# page-locked RAM. The file is written from the GGUF at the first start (once,
+# about the experts' size; put it on NVMe) and checked against the model at
+# every start. qwen35 MoE files with k-quant experts; one sequence at a time
+# (max_batch = 1), no CUDA graphs or speculative decoding.
+# artifact = "/srv/paddock/qwen3.6-35b-a3b.experts"
 
 # Override the fixed 3 GiB "graph/prefill scratch" KV-plan reserve (MiB). The
 # default is sized for 16-48 GB cards; on an 8 GB card it alone eats the whole

@@ -3667,6 +3667,14 @@ projection floors restored (W8_MIN=64, F8_DEC_MIN=8) - planes resident"
                         ));
                     }
                 }
+                // disk-backed experts: seat the slot cache now, from what the
+                // serial lane leaves (enable_batch refuses such a model)
+                if paddock_engine::gpu::moe_offload().disk_artifact().is_some() {
+                    let slots = model
+                        .enable_moe_cache(u64::MAX)
+                        .map_err(|e| e.to_string())?;
+                    tracing::info!(slots, "[moe_offload] disk-backed slot cache seated");
+                }
                 Ok(Box::new(model))
             }
             other => Err(format!("qwen35 needs cuda (got {other:?})")),
