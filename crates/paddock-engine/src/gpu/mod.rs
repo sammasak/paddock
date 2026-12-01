@@ -56,24 +56,22 @@ mod spec_tree;
 pub use attention::PfQ;
 pub use canvas::CanvasStatus;
 pub use hadamard::HadamardGdnHeads;
-// The disk expert backing (PADDOCK_MOE_DISK): the artifact and staging.
-mod expert_store;
-mod moe_disk;
 pub use inkling2::{
     INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
     Inkling2Sorted,
 };
-pub(crate) use moe_cache::{ExpertLayerLayout, ExpertPlaneLayout};
-pub use moe_disk::MoeDiskStats;
-pub(crate) use moe_disk::{
-    MoeDiskBacking, MoeDiskRefusal, PD_MOE_BM, disk_slots, expert_identity, write_expert_artifact,
-};
+mod expert_store;
 mod host_plane;
+mod moe_disk;
 pub use host_plane::{HostMappedKq, HostMappedQuantW, HostMirror};
+pub use moe_disk::{MoeDiskBacking, MoeDiskStats};
+pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots};
+mod moe_backing;
+pub use moe_backing::{ExpertPair, ExpertPlane, ExpertSeat, RoutedExperts};
 mod moe_cache;
 pub use moe_cache::{
-    DenseHost, ExpertCache, MOE_CACHE_NONE, MoeDiskCfg, MoeOffloadCfg, moe_cache_slots_pin,
-    moe_disk_artifact, moe_offload, set_moe_disk, set_moe_offload,
+    DenseHost, ExpertCache, MOE_CACHE_NONE, MoeOffloadCfg, OffloadBacking, moe_cache_slots_pin,
+    moe_offload, set_moe_offload,
 };
 mod kquant;
 mod kumo;

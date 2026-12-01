@@ -976,7 +976,7 @@ impl Qwen4ExpGpu {
             return Ok(0);
         }
         let cfg = crate::gpu::moe_offload();
-        let budget = cfg.vram_bytes.map_or(budget, |cap| budget.min(cap));
+        let budget = cfg.vram_bytes().map_or(budget, |cap| budget.min(cap));
         let auto = (budget / price) as usize;
         let slots = crate::gpu::moe_cache_slots_pin().unwrap_or(auto);
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;

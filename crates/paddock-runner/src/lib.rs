@@ -87,7 +87,7 @@ pub mod websearch;
 
 use std::sync::Arc;
 
-use config::{Config, ExpertBacking};
+use config::Config;
 use paddock_models::ModelStore;
 use paddock_models::mapped::MappedGguf;
 use routes::AppState;
@@ -318,36 +318,18 @@ pub async fn run(
     }
     // [moe_offload]: armed the same way, read by the MoE families at load
     // (host-map the expert planes) and at enable_batch (seat the slot cache).
-    let gib = |g: f64| (g.max(0.0) * (1u64 << 30) as f64) as u64;
-    let offload = moe.backing.offload_vram_gb();
-    paddock_engine::gpu::set_moe_offload(paddock_engine::gpu::MoeOffloadCfg {
-        dense_host: moe.dense_host,
-        enabled: offload.is_some(),
-        vram_bytes: offload.flatten().map(gib),
-    });
-    if let ExpertBacking::Disk {
-        artifact,
-        host_cache_gb,
-        verify_once,
-        ..
-    } = &moe.backing
-    {
-        paddock_engine::gpu::set_moe_disk(paddock_engine::gpu::MoeDiskCfg {
-            artifact: artifact.clone(),
-            host_cache_bytes: host_cache_gb.map_or(0, gib),
-            verify_once: *verify_once,
-        });
-        tracing::info!(
-            artifact = %artifact.display(),
-            host_cache_gb = *host_cache_gb,
-            "[moe_offload] disk-backed MoE experts armed"
-        );
-    }
-    if let Some(vram_gb) = offload {
-        tracing::info!(
+    paddock_engine::gpu::set_moe_offload(moe.engine_cfg());
+    match &moe.backing {
+        config::ExpertBacking::HostMapped { vram_gb } => tracing::info!(
             vram_gb,
             "[moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)"
-        );
+        ),
+        config::ExpertBacking::Disk { artifact, vram_gb } => tracing::info!(
+            artifact = %artifact.display(),
+            vram_gb,
+            "[moe_offload] MoE experts served from disk (slot cache sized from what the serial lane leaves unless vram_gb caps it)"
+        ),
+        config::ExpertBacking::Resident => {}
     }
     if let Some(rows) = cfg.prefill_chunk_rows {
         if !(512..=16384).contains(&rows) {

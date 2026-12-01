@@ -229,8 +229,8 @@ impl GpuQwen35 {
         // loop bound - which the kernel reads from `d_pos` on device, so the grid is
         // position-independent and one capture is valid at every position. Replaying
         // the graph collapses ~480 per-token kernel launches into a single submit.
-        // Disk-backed experts sync the host mid-step (moe_routed_disk), which
-        // no graph can hold: the same launches run eagerly.
+        // Disk-backed experts sync the host mid-step, which no graph can hold:
+        // the same launches run eagerly.
         if self.moe_disk.is_some() {
             self.record_step()?;
         } else {
@@ -2066,7 +2066,8 @@ impl GpuQwen35 {
                 .memcpy_htod(&[mp; 4], &mut ds.d_mrope)
                 .map_err(e)?;
         }
-        if self.moe_disk.is_none() && self.decode.as_ref().expect("decode").graph_gen.is_none() {
+        let eager = self.moe_disk.is_some();
+        if !eager && self.decode.as_ref().expect("decode").graph_gen.is_none() {
             self.capture_graph_gen()?;
         }
 
@@ -2082,8 +2083,7 @@ impl GpuQwen35 {
                 exec.stream
                     .memcpy_htod(&[0u32], &mut ds.d_step)
                     .map_err(e)?; // reset ring
-                if self.moe_disk.is_none() {
-                    let g = ds.graph_gen.as_ref().expect("gen graph captured above");
+                if let Some(g) = ds.graph_gen.as_ref().filter(|_| !eager) {
                     for _ in 0..k {
                         g.0.launch()
                             .map_err(|x| GpuError::Driver(format!("gen launch: {x}")))?;
@@ -2091,7 +2091,7 @@ impl GpuQwen35 {
                 }
             }
             // disk-backed experts: the graph's launches, eagerly
-            if self.moe_disk.is_some() {
+            if eager {
                 for _ in 0..k {
                     self.record_step()?;
                     self.record_advance()?;

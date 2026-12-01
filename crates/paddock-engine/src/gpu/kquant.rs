@@ -2799,33 +2799,31 @@ impl GpuExecutor {
 }
 
 /// Superblocks of a k-quant tensor of `dims` as the repack lays it out (see
-/// `repack_kquant_raw` for the flat 32-block rows). The repacked plane holds
-/// `n_super * data_b` data and `n_super * kq_scb(ty)` scale bytes.
-pub(super) fn kq_n_super(dims: &[usize], ty: GgmlType, what: &str) -> Result<usize, GpuError> {
+/// `repack_kquant_raw` for the flat 32-block rows).
+fn kq_n_super(dims: &[usize], ty: GgmlType, what: &str) -> Result<usize, GpuError> {
     let in_dim = dims[0];
-    Ok(if in_dim.is_multiple_of(256) {
-        dims.iter().product::<usize>() / 256
-    } else {
-        if !kq_flat32(ty) || !in_dim.is_multiple_of(32) {
-            return Err(GpuError::Driver(format!(
-                "kquant repack {what}: in_dim {in_dim} is not superblock-aligned and {ty:?} has no flat 32-block row layout (IQ4_NL / Q5_1 / Q8_0 only)"
-            )));
-        }
-        let per_row = in_dim / 32;
-        let per_expert = per_row * dims.get(1).copied().unwrap_or(1);
-        if !per_expert.is_multiple_of(8) {
-            return Err(GpuError::Driver(format!(
-                "kquant repack {what}: {per_expert} blocks per [{in_dim} x {}] plane is not a whole number of superblocks",
-                dims.get(1).copied().unwrap_or(1)
-            )));
-        }
-        dims.iter().product::<usize>() / 32 / 8
-    })
+    if in_dim.is_multiple_of(256) {
+        return Ok(dims.iter().product::<usize>() / 256);
+    }
+    if !kq_flat32(ty) || !in_dim.is_multiple_of(32) {
+        return Err(GpuError::Driver(format!(
+            "kquant repack {what}: in_dim {in_dim} is not superblock-aligned and {ty:?} has no flat 32-block row layout (IQ4_NL / Q5_1 / Q8_0 only)"
+        )));
+    }
+    let per_row = in_dim / 32;
+    let per_expert = per_row * dims.get(1).copied().unwrap_or(1);
+    if !per_expert.is_multiple_of(8) {
+        return Err(GpuError::Driver(format!(
+            "kquant repack {what}: {per_expert} blocks per [{in_dim} x {}] plane is not a whole number of superblocks",
+            dims.get(1).copied().unwrap_or(1)
+        )));
+    }
+    Ok(dims.iter().product::<usize>() / 32 / 8)
 }
 
-/// The byte sizes of the repacked data and scale streams of a k-quant
-/// tensor - what `repack_kquant` allocates, without running it.
-pub(super) fn kq_repacked_bytes(
+/// The bytes of the repacked data and scale streams of a k-quant tensor:
+/// what `repack_kquant` allocates, without running it.
+pub(crate) fn kq_repacked_bytes(
     dims: &[usize],
     ty: GgmlType,
     what: &str,
