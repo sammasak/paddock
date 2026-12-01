@@ -215,7 +215,8 @@ const CHUNK: usize = 128;
 /// prefilling the first `CHUNK` of 300 tokens and stepping the rest. "disk":
 /// disk-backed at max_ctx 32768 (its slots seated beside one chunk's
 /// scratch) prefilling the 300 tokens. "disk-long": the same at the shipped
-/// chunk with 612 tokens. Run as a child of `disk_serves_at_the_long_context`.
+/// chunk with 612 tokens. "host-512": the host-mapped serial lane prefilling
+/// 512 tokens directly, twice. Run as a child of `disk_serves_at_the_long_context`.
 #[test]
 #[ignore = "a child process of disk_serves_at_the_long_context"]
 fn moe_disk_long_arm() {
@@ -240,7 +241,11 @@ fn moe_disk_long_arm() {
     let mut m = GpuQwen35::load(exec, &map, max_ctx).expect("load");
     let slots = m.enable_moe_cache(u64::MAX).expect("seat expert cache");
     assert_eq!(slots, SLOTS, "{arm}: slots per layer");
-    let n = if arm == "disk-long" { 612 } else { 300 };
+    let n = match arm.as_str() {
+        "disk-long" => 612,
+        "host-512" => 512,
+        _ => 300,
+    };
     let ids: Vec<u32> = (0..n).map(|i| (i * 7919 + 13) % 150_000 + 100).collect();
     let logits = if arm == "host" {
         let mut l = m.prefill(&ids[..CHUNK]).expect("prefill");
@@ -252,13 +257,26 @@ fn moe_disk_long_arm() {
         m.prefill(&ids).expect("prefill")
     };
     assert!(logits.iter().all(|v| v.is_finite()), "{arm}: finite logits");
+    if arm == "host-512" {
+        // the first pass runs eagerly (its capture cannot grow the K-split
+        // scratch); the second replays the graph captured then
+        m.reset();
+        let again = m.prefill(&ids).expect("prefill again");
+        let bits = |l: &[f32]| l.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&logits),
+            bits(&again),
+            "eager and graph, the same logits"
+        );
+    }
     let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
     println!("\nRESULT {}", blake3::hash(&bytes).to_hex());
 }
 
 /// The disk backing starts at a long context and prefills a prompt longer
 /// than one chunk as the reference does (the same logits, bit for bit), and
-/// a 612-token prompt at the shipped chunk completes the same way twice.
+/// a 612-token prompt at the shipped chunk completes the same way twice; the
+/// host-mapped serial lane prefills 512 rows directly, eagerly then from a graph.
 #[test]
 fn disk_serves_at_the_long_context() {
     if !common::heavy() {
@@ -278,4 +296,6 @@ fn disk_serves_at_the_long_context() {
         first, again,
         "612 tokens at the shipped chunk: the same logits"
     );
+    // a 512-row direct prefill on the host-mapped serial lane (asserted in the child)
+    long("host-512", None);
 }
