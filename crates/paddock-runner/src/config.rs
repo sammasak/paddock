@@ -51,7 +51,10 @@ pub struct MoeOffload {
     pub dense_host: Vec<String>,
     /// With `artifact`: GiB of plain (pageable, not pinned) host RAM that keeps
     /// every expert record read from the artifact, least recently read out
-    /// first. Under one record or at the machine's memory is refused at load.
+    /// first. The disk lane does not page-lock the experts (host-mapped
+    /// serving does), so the tier is its main host memory; under one record,
+    /// or within 4 GiB of the memory limit (the cgroup's memory.max, else
+    /// MemTotal), is refused at load.
     pub host_ram_gb: Option<f64>,
 }
 
