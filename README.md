@@ -380,6 +380,13 @@ nix build --impure --expr \
   '((builtins.getFlake (toString ./.)).packages.x86_64-linux.paddock-cuda-pack.override { cudaArches = [ "120" ]; })'
 ```
 
+For development, `nix develop` (the flake) or `devenv shell` (`devenv.nix`)
+gives the pinned Rust toolchain, node and the native build inputs, and `nix
+flake check` runs fmt, clippy and the workspace tests. In devenv, `devenv tasks
+run paddock:fmt` runs one check; the others are `paddock:clippy`,
+`paddock:test`, `paddock:studio`, `paddock:pack` (the kernel pack through the
+flake) and `paddock:pdfium` (the pdfium prebuilt).
+
 ## Benchmarking
 
 Use [aiperf](https://github.com/ai-dynamo/aiperf), NVIDIA's load generator, for
