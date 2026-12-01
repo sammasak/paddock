@@ -6,7 +6,7 @@
 //! [`RoutedExperts`] makes the disagreeing combinations unrepresentable
 //! instead of checking them at each launch.
 
-use super::{ExpertCache, HostMappedKq, RepackedKQ, RepackedQ8};
+use super::{ExpertCache, HostMappedKq, MoeDiskBacking, RepackedKQ, RepackedQ8};
 
 /// One routed-expert plane in VRAM.
 pub enum ExpertPlane {
@@ -53,11 +53,12 @@ pub enum RoutedExperts {
         gate_up: ExpertPair,
         down: HostMappedKq,
     },
-    /// Every plane k-quant in the model's expert artifact on disk, MoE layer
-    /// `layer` of it; served only through the VRAM slot cache, which the
-    /// launch fills from the host, so a forward before the cache is seated
-    /// is refused.
+    /// Every plane k-quant in the model's expert artifact on disk (`backing`,
+    /// shared by the layers), MoE layer `layer` of it; served only through
+    /// the VRAM slot cache, which the launch fills from the host, so a
+    /// forward before the cache is seated is refused.
     Disk {
+        backing: std::sync::Arc<MoeDiskBacking>,
         layer: usize,
         cache: Option<ExpertCache>,
     },
@@ -152,11 +153,15 @@ impl RoutedExperts {
         }
     }
 
-    /// The disk-backed layer and its slot cache once seated; `None` on every
-    /// other backing.
-    pub fn disk(&self) -> Option<(usize, Option<&ExpertCache>)> {
+    /// The disk backing, this layer's index in it and its slot cache once
+    /// seated; `None` on every other backing.
+    pub fn disk(&self) -> Option<(&MoeDiskBacking, usize, Option<&ExpertCache>)> {
         match self {
-            RoutedExperts::Disk { layer, cache } => Some((*layer, cache.as_ref())),
+            RoutedExperts::Disk {
+                backing,
+                layer,
+                cache,
+            } => Some((backing, *layer, cache.as_ref())),
             _ => None,
         }
     }

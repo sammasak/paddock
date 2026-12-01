@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::gpu::{
-    DeviceTensor, ExpertPair, ExpertPlane, GpuError, GpuExecutor, KvDtype, QuantW, RepackedMxfp4,
-    RepackedQ8, RoutedExperts,
+    DeviceTensor, ExpertPair, ExpertPlane, GpuError, GpuExecutor, KvDtype, MoeDiskBacking,
+    MoeDiskRefusal, QuantW, RepackedMxfp4, RepackedQ8, RoutedExperts,
 };
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
@@ -79,8 +79,17 @@ fn routed_experts(
     exec: &GpuExecutor,
     map: &MappedGguf,
     i: usize,
+    disk: Option<&Arc<MoeDiskBacking>>,
     qt8: impl Fn(&str) -> Result<RepackedQ8, GpuError>,
 ) -> Result<RoutedExperts, GpuError> {
+    if let Some(backing) = disk {
+        // the backing opened this layer's three planes as k-quant
+        return Ok(RoutedExperts::Disk {
+            backing: Arc::clone(backing),
+            layer: i,
+            cache: None,
+        });
+    }
     const GATE: &str = "ffn_gate_exps.weight";
     const UP: &str = "ffn_up_exps.weight";
     const DOWN: &str = "ffn_down_exps.weight";
@@ -425,6 +434,13 @@ impl GpuQwen35 {
                 let kq = crate::gpu::kq_params(t.ggml_type).is_some();
                 (t.name.as_str(), kq, t.byte_size().unwrap_or(0))
             }))
+        } else if crate::gpu::moe_offload().disk_artifact().is_some() {
+            // on disk: no routed-expert plane takes VRAM (and the MTP block,
+            // the only other `_exps` holder, is not loaded with it)
+            map.tensor_infos()
+                .filter(|t| t.name.ends_with("_exps.weight"))
+                .map(|t| t.byte_size().unwrap_or(0))
+                .sum()
         } else {
             0
         };
@@ -815,6 +831,27 @@ impl GpuQwen35 {
             Some((b, scales, rows, cols))
         };
         let mut layers = Vec::with_capacity(n_layers);
+        // [moe_offload] on disk: the artifact holds the backbone's routed
+        // experts, written from the GGUF here when missing, before the
+        // backbone blocks take VRAM.
+        let moe_disk = match crate::gpu::moe_offload().disk_artifact() {
+            Some(path) if moe.is_some() => {
+                if !exec.has_kquant_moe() {
+                    let why =
+                        MoeDiskRefusal::Mode("serving MoE experts without the pack's k-quant pair");
+                    return Err(GpuModelError::Unsupported(why.to_string()));
+                }
+                let names: Vec<String> = (0..n_layers)
+                    .flat_map(|i| {
+                        ["gate", "up", "down"].map(|p| format!("blk.{i}.ffn_{p}_exps.weight"))
+                    })
+                    .collect();
+                Some(Arc::new(MoeDiskBacking::open_or_write(
+                    &exec, map, &names, path,
+                )?))
+            }
+            _ => None,
+        };
         // FFN REPLACE precondition, hoisted above the backbone loop so the
         // Q8_0 source can be dropped in the same iteration that builds its
         // e4m3 twin rather than in a pass afterwards (see `replace_q8` - a
@@ -1098,7 +1135,7 @@ impl GpuQwen35 {
                 // memory instead (gpu/host_plane.rs); see `routed_experts`.
                 Ffn::Moe(MoeFfnWeights {
                     router_w: dt("ffn_gate_inp.weight")?,
-                    experts: routed_experts(&exec, map, i, qt8)?,
+                    experts: routed_experts(&exec, map, i, moe_disk.as_ref(), qt8)?,
                     shexp_gate_inp: dt("ffn_gate_inp_shexp.weight")?,
                     shexp_gate: qt("ffn_gate_shexp.weight")?,
                     shexp_up: qt("ffn_up_shexp.weight")?,
@@ -2014,7 +2051,8 @@ impl GpuQwen35 {
         // the W4A8 rungs (mmq's k-quant arm - dp4a + K-split mma), and the
         // nextn block's own weights go through the same per-tensor QuantW
         // dispatch below. MoE-FFN nextn blocks still need Q8 expert seats.
-        let spec_wanted = std::env::var_os("PADDOCK_NO_SPEC").is_none();
+        // disk-backed experts serve no speculative path (MoeDiskRefusal)
+        let spec_wanted = std::env::var_os("PADDOCK_NO_SPEC").is_none() && moe_disk.is_none();
         let mtp = if n_nextn > 0 && spec_wanted {
             assert_eq!(n_nextn, 1, "only a single nextn/MTP block is supported");
             let i = n_layers; // blk.<n_layers>.*
@@ -2043,7 +2081,7 @@ impl GpuQwen35 {
                     // the token-batched pair there anyway).
                     Ffn::Moe(MoeFfnWeights {
                         router_w: dt("ffn_gate_inp.weight")?,
-                        experts: routed_experts(&exec, map, i, qt8)?,
+                        experts: routed_experts(&exec, map, i, None, qt8)?,
                         shexp_gate_inp: dt("ffn_gate_inp_shexp.weight")?,
                         shexp_gate: qt("ffn_gate_shexp.weight")?,
                         shexp_up: qt("ffn_up_shexp.weight")?,
@@ -2973,6 +3011,7 @@ impl GpuQwen35 {
         let kv_dtype = KvDtype::Fp8E4m3;
         Ok(Self {
             exec,
+            moe_disk,
             n_layers,
             embd,
             n_heads,

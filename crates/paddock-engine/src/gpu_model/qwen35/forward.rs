@@ -229,18 +229,24 @@ impl GpuQwen35 {
         // loop bound - which the kernel reads from `d_pos` on device, so the grid is
         // position-independent and one capture is valid at every position. Replaying
         // the graph collapses ~480 per-token kernel launches into a single submit.
-        if self.decode.as_ref().expect("decode").graph.is_none() {
-            self.capture_graph()?;
+        // Disk-backed experts sync the host mid-step, which no graph can hold:
+        // the same launches run eagerly.
+        if self.moe_disk.is_some() {
+            self.record_step()?;
+        } else {
+            if self.decode.as_ref().expect("decode").graph.is_none() {
+                self.capture_graph()?;
+            }
+            self.decode
+                .as_ref()
+                .expect("decode")
+                .graph
+                .as_ref()
+                .expect("graph captured above")
+                .0
+                .launch()
+                .map_err(|e| GpuError::Driver(format!("graph launch: {e}")))?;
         }
-        self.decode
-            .as_ref()
-            .expect("decode")
-            .graph
-            .as_ref()
-            .expect("graph captured above")
-            .0
-            .launch()
-            .map_err(|e| GpuError::Driver(format!("graph launch: {e}")))?;
 
         let logits = exec.to_host(&self.scratch.as_ref().expect("scratch").d_logits)?;
         debug_assert_eq!(logits.len(), vocab);
@@ -400,7 +406,8 @@ impl GpuQwen35 {
         // llama replays one graph). PADDOCK_NO_PREFILL_GRAPH=1 pins eager; the
         // numerics-pinning A/B envs also force eager - a cached graph baked the
         // DEFAULT dispatch at record time and would silently ignore them.
-        let eager = paddock_models::dev_var_os!("PADDOCK_NO_PREFILL_GRAPH").is_some()
+        let eager = self.moe_disk.is_some()
+            || paddock_models::dev_var_os!("PADDOCK_NO_PREFILL_GRAPH").is_some()
             || paddock_models::dev_var_os!("PADDOCK_NO_CHUNKED_DN").is_some()
             || paddock_models::dev_var!("PADDOCK_PREFILL_ATTN").is_ok_and(|v| !v.is_empty());
         if eager {
@@ -2050,7 +2057,8 @@ impl GpuQwen35 {
                 .memcpy_htod(&[mp; 4], &mut ds.d_mrope)
                 .map_err(e)?;
         }
-        if self.decode.as_ref().expect("decode").graph_gen.is_none() {
+        let eager = self.moe_disk.is_some();
+        if !eager && self.decode.as_ref().expect("decode").graph_gen.is_none() {
             self.capture_graph_gen()?;
         }
 
@@ -2066,10 +2074,18 @@ impl GpuQwen35 {
                 exec.stream
                     .memcpy_htod(&[0u32], &mut ds.d_step)
                     .map_err(e)?; // reset ring
-                let g = ds.graph_gen.as_ref().expect("gen graph captured above");
+                if let Some(g) = ds.graph_gen.as_ref().filter(|_| !eager) {
+                    for _ in 0..k {
+                        g.0.launch()
+                            .map_err(|x| GpuError::Driver(format!("gen launch: {x}")))?;
+                    }
+                }
+            }
+            // disk-backed experts: the graph's launches, eagerly
+            if eager {
                 for _ in 0..k {
-                    g.0.launch()
-                        .map_err(|x| GpuError::Driver(format!("gen launch: {x}")))?;
+                    self.record_step()?;
+                    self.record_advance()?;
                 }
             }
             let ids = exec.to_host_u32(&self.decode.as_ref().expect("decode").d_out)?;

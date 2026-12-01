@@ -41,12 +41,15 @@ use std::time::{Duration, Instant};
 
 use cudarc::driver::CudaSlice;
 use paddock_models::ggml_type::GgmlType;
+use paddock_models::mapped::MappedGguf;
 
 use super::expert_store::{
-    DiskExpertStore, ExpertRecordSource, Identity, StagingLease, StagingPool,
+    DiskExpertStore, ExpertRecordSource, Identity, StagingLease, StagingPool, expert_identity,
 };
 use super::host_plane::PinnedBuf;
-use super::moe_cache::{CacheCopier, ExpertCache, ExpertLayerLayout, MOE_CACHE_NONE};
+use super::moe_cache::{
+    CacheCopier, ExpertCache, ExpertLayerLayout, ExpertPlaneLayout, MOE_CACHE_NONE,
+};
 use super::{GpuError, GpuExecutor};
 
 /// The staging pool's ceiling, in records (about 128 MB pinned on the
@@ -583,7 +586,7 @@ pub(crate) fn disk_slots(
 
 /// One model's disk backing, shared by its MoE layers. Opened at load
 /// against the model's layouts; the slot LRUs are seated with the caches.
-pub(crate) struct MoeDiskBacking {
+pub struct MoeDiskBacking {
     layouts: Vec<ExpertLayerLayout>,
     /// `None` only if seating failed part-way; the model is then reloaded.
     state: Mutex<Option<Seat>>,
@@ -649,7 +652,7 @@ impl LaunchPlan<'_> {
 impl MoeDiskBacking {
     /// Open the artifact at `path` and check it against `identity` and the
     /// model's per-layer `layouts`.
-    pub(crate) fn open(
+    pub(super) fn open(
         path: &Path,
         identity: &Identity,
         layouts: Vec<ExpertLayerLayout>,
@@ -663,6 +666,48 @@ impl MoeDiskBacking {
             scratch: Mutex::new(Scratch::default()),
             routing: OnceLock::new(),
         })
+    }
+
+    /// The backing for the routed experts `names` (gate, up and down per MoE
+    /// layer, in layer order) of `map`: the artifact at `path`, written from
+    /// the GGUF first when it is missing, then opened against the layouts the
+    /// repack would give, read from the GGUF types and shapes alone.
+    pub(crate) fn open_or_write(
+        exec: &GpuExecutor,
+        map: &MappedGguf,
+        names: &[String],
+        path: &Path,
+    ) -> Result<Self, GpuError> {
+        let mut layouts = Vec::with_capacity(names.len() / 3);
+        for layer in names.chunks(3) {
+            let mut planes = Vec::with_capacity(3);
+            for name in layer {
+                let info = map.tensor_info(name).ok_or_else(|| {
+                    GpuError::Unsupported(format!("disk-backed MoE experts: no tensor {name}"))
+                })?;
+                let ty = info.ggml_type;
+                if super::kq_params(ty).is_none() {
+                    return Err(MoeDiskRefusal::Quant(ty).into());
+                }
+                let dims: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
+                let (data, scales) = super::kquant::kq_repacked_bytes(&dims, ty, name)?;
+                planes.push(ExpertPlaneLayout::new(&dims, ty, data, scales)?);
+            }
+            let [g, u, d] = <[_; 3]>::try_from(planes).map_err(|_| {
+                GpuError::Unsupported("disk-backed MoE experts: gate, up and down a layer".into())
+            })?;
+            layouts.push(ExpertLayerLayout::new([g, u, d])?);
+        }
+        if !path.exists() {
+            tracing::info!(
+                path = %path.display(),
+                layers = layouts.len(),
+                "disk-backed MoE experts: writing the expert artifact from the GGUF (once)"
+            );
+            exec.write_expert_artifact(map, names, path)?;
+        }
+        let identity = expert_identity(map, names, exec.pack_version())?;
+        Self::open(path, &identity, layouts)
     }
 
     /// Bytes one slot costs in every layer together.
