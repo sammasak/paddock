@@ -60,6 +60,11 @@ pub use inkling2::{
     INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
     Inkling2Sorted,
 };
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first caller is the miss path in the next change")
+)]
+mod expert_store;
 mod host_plane;
 pub use host_plane::{HostMappedKq, HostMirror};
 mod moe_backing;
