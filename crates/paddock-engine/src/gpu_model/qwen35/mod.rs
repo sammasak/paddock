@@ -1368,7 +1368,7 @@ impl GpuQwen35 {
             .moe
             .ok_or_else(|| GpuModelError::Unsupported("disk backing on a dense model".into()))?;
         self.ensure_decode()?;
-        self.ensure_scratch(self.max_ctx)?;
+        self.ensure_scratch(self.disk_prefill_chunk())?;
         let headroom = self.exec.vram_headroom().ok_or_else(|| {
             GpuModelError::Unsupported(
                 "disk-backed MoE experts: free VRAM could not be read to size the slot cache"
@@ -1386,7 +1386,7 @@ impl GpuQwen35 {
         let slots = crate::gpu::disk_slots(budget, price, dims.n_active, dims.n_expert)
             .map_err(|r| GpuModelError::Unsupported(r.to_string()))?;
         let mut caches = b
-            .seat(&self.exec, slots, self.max_ctx, dims.n_active)?
+            .seat(&self.exec, slots, self.disk_prefill_chunk(), dims.n_active)?
             .into_iter();
         for l in &mut self.layers {
             if let Ffn::Moe(m) = &mut l.ffn
@@ -1403,6 +1403,14 @@ impl GpuQwen35 {
             "qwen35 MoE expert offload: disk-backed slot cache seated (one sequence, eager)"
         );
         Ok(slots)
+    }
+
+    /// Rows of one disk-lane prefill pass: the elected chunk, capped at the
+    /// chunk floor (the lane never steps its chunk down; enable_batch refuses).
+    pub(super) fn disk_prefill_chunk(&self) -> usize {
+        self.max_ctx
+            .min(self.prefill_chunk_rows)
+            .min(PREFILL_CHUNK_ROWS_MIN)
     }
 
     /// The disk backing's counters since load; `None` unless disk-backed.

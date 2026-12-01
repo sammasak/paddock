@@ -106,16 +106,19 @@ fn moe_disk_gate_arm() {
     }
 }
 
-/// Run `arm` in a child of this binary; its `RESULT` lines, in order.
-fn run_arm(arm: &str) -> Vec<String> {
+/// Run `arm` in a child of this binary, at a prefill `chunk` when given (the
+/// shipped one otherwise); its `RESULT` lines, in order.
+fn run_arm(test: &str, arm: &str, n: usize, chunk: Option<usize>) -> Vec<String> {
     let exe = std::env::current_exe().expect("test binary");
-    let out = Command::new(exe)
-        .args(["--exact", "moe_disk_gate_arm", "--ignored", "--nocapture"])
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", test, "--ignored", "--nocapture"])
         .args(["--test-threads", "1"])
         .env(ARM, arm)
-        .env("PADDOCK_MOE_CACHE_SLOTS", SLOTS.to_string())
-        .output()
-        .expect("run arm");
+        .env("PADDOCK_MOE_CACHE_SLOTS", SLOTS.to_string());
+    if let Some(c) = chunk {
+        cmd.env("PADDOCK_CHUNK_TICK_ROWS", c.to_string());
+    }
+    let out = cmd.output().expect("run arm");
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{arm} arm failed");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -125,7 +128,7 @@ fn run_arm(arm: &str) -> Vec<String> {
         // so a result line may follow it on the same line
         .filter_map(|l| l.find("RESULT ").map(|at| l[at + 7..].to_owned()))
         .collect();
-    assert_eq!(results.len(), prompts().len(), "{arm} arm results");
+    assert_eq!(results.len(), n, "{arm} arm results");
     results
 }
 
@@ -147,9 +150,9 @@ fn disk_serves_like_host_mapped() {
     ) else {
         return;
     };
-    let host = run_arm("host");
-    let disk = run_arm("disk");
-    let again = run_arm("disk-again");
+    let host = run_arm("moe_disk_gate_arm", "host", prompts().len(), None);
+    let disk = run_arm("moe_disk_gate_arm", "disk", prompts().len(), None);
+    let again = run_arm("moe_disk_gate_arm", "disk-again", prompts().len(), None);
     for (i, (_, exact)) in prompts().into_iter().enumerate() {
         let (h, d) = (&host[i], &disk[i]);
         assert_eq!(d, &again[i], "prompt {i}: two disk runs, the same bits");
@@ -188,4 +191,77 @@ fn disk_serves_like_host_mapped() {
             let _ = std::fs::remove_file(logits_file(arm, i));
         }
     }
+}
+
+/// Prefill rows a pass in the compared long-context arms (set through
+/// PADDOCK_CHUNK_TICK_ROWS): the host-mapped reference prefills one chunk
+/// directly, and a direct serial prefill of 512 rows fails on an 8 GB card.
+const CHUNK: usize = 128;
+
+/// The long-context arm. "host": the host-mapped reference at max_ctx 1024,
+/// prefilling the first `CHUNK` of 300 tokens and stepping the rest. "disk":
+/// disk-backed at max_ctx 32768 (its slots seated beside one chunk's
+/// scratch) prefilling the 300 tokens. "disk-long": the same at the shipped
+/// chunk with 612 tokens. Run as a child of `disk_serves_at_the_long_context`.
+#[test]
+#[ignore = "a child process of disk_serves_at_the_long_context"]
+fn moe_disk_long_arm() {
+    let Ok(arm) = std::env::var(ARM) else {
+        return;
+    };
+    let path = common::model("QWEN36_MOE_UD_GGUF", common::QWEN36_35B_A3B_UD_Q4).expect("model");
+    let exec = common::gpu_arc().expect("gpu");
+    let (backing, max_ctx) = match arm.starts_with("disk") {
+        true => (
+            OffloadBacking::Disk {
+                vram_bytes: None,
+                artifact: artifact(),
+            },
+            32768,
+        ),
+        false => (OffloadBacking::HostMapped { vram_bytes: None }, 1024),
+    };
+    set_moe_offload(MoeOffloadCfg { backing });
+    let map = MappedGguf::open(&path).expect("open gguf");
+    let mut m = GpuQwen35::load(exec, &map, max_ctx).expect("load");
+    let slots = m.enable_moe_cache(u64::MAX).expect("seat expert cache");
+    assert_eq!(slots, SLOTS, "{arm}: slots per layer");
+    let n = if arm == "disk-long" { 612 } else { 300 };
+    let ids: Vec<u32> = (0..n).map(|i| (i * 7919 + 13) % 150_000 + 100).collect();
+    let logits = if arm == "host" {
+        let mut l = m.prefill(&ids[..CHUNK]).expect("prefill");
+        for &t in &ids[CHUNK..] {
+            l = m.forward_one(t).expect("step");
+        }
+        l
+    } else {
+        m.prefill(&ids).expect("prefill")
+    };
+    assert!(logits.iter().all(|v| v.is_finite()), "{arm}: finite logits");
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    println!("\nRESULT {}", blake3::hash(&bytes).to_hex());
+}
+
+/// The disk backing starts at a long context and prefills a prompt longer
+/// than one chunk as the reference does (the same logits, bit for bit), and
+/// a 612-token prompt at the shipped chunk completes the same way twice.
+#[test]
+fn disk_serves_at_the_long_context() {
+    if !common::heavy() {
+        return;
+    }
+    let (Some(_), Some(_)) = (
+        common::model("QWEN36_MOE_UD_GGUF", common::QWEN36_35B_A3B_UD_Q4),
+        common::pack(),
+    ) else {
+        return;
+    };
+    let long = |arm, chunk| run_arm("moe_disk_long_arm", arm, 1, chunk);
+    let (host, disk) = (long("host", Some(CHUNK)), long("disk", Some(CHUNK)));
+    assert_eq!(host, disk, "a prompt over one chunk: the same logits");
+    let (first, again) = (long("disk-long", None), long("disk-long", None));
+    assert_eq!(
+        first, again,
+        "612 tokens at the shipped chunk: the same logits"
+    );
 }
