@@ -62,9 +62,12 @@ pub use inkling2::{
 };
 mod host_plane;
 pub use host_plane::{HostMappedKq, HostMirror};
+mod moe_backing;
+pub use moe_backing::{ExpertPair, ExpertPlane, ExpertSeat, RoutedExperts};
 mod moe_cache;
 pub use moe_cache::{
-    ExpertCache, MOE_CACHE_NONE, MoeOffloadCfg, moe_cache_slots_pin, moe_offload, set_moe_offload,
+    ExpertCache, MOE_CACHE_NONE, MoeOffloadCfg, OffloadBacking, moe_cache_slots_pin, moe_offload,
+    set_moe_offload,
 };
 mod kquant;
 mod kumo;

@@ -27,12 +27,48 @@ pub const MOE_CACHE_NONE: u32 = u32::MAX;
 
 /// The `[moe_offload]` election, armed once by the runner before any model
 /// loads (families read it at load and at enable_batch) - the same shape as
-/// `kv_tier::pool_tier::set_tier_ram_bytes`. Budgets only: `vram_gb` caps
-/// the slot cache; `None` lets the cache take what the KV plan leaves.
-#[derive(Clone, Copy, Debug, Default)]
+/// `kv_tier::pool_tier::set_tier_ram_bytes`. Budgets only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoeOffloadCfg {
-    pub enabled: bool,
-    pub vram_bytes: Option<u64>,
+    pub backing: OffloadBacking,
+}
+
+/// Where the routed experts of a MoE model are served from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OffloadBacking {
+    /// In VRAM with the rest of the model.
+    #[default]
+    Off,
+    /// In device-mapped host memory behind the VRAM slot cache; `vram_bytes`
+    /// caps the cache, `None` lets it take what the KV plan leaves.
+    HostMapped { vram_bytes: Option<u64> },
+}
+
+impl MoeOffloadCfg {
+    /// The k-quant expert planes go to host memory.
+    pub fn host_mapped(&self) -> bool {
+        matches!(self.backing, OffloadBacking::HostMapped { .. })
+    }
+
+    /// The slot cache's byte cap, when one is set.
+    pub fn vram_bytes(&self) -> Option<u64> {
+        match self.backing {
+            OffloadBacking::Off => None,
+            OffloadBacking::HostMapped { vram_bytes } => vram_bytes,
+        }
+    }
+
+    /// The armed config under the `PADDOCK_MOE_HOST` development switch,
+    /// which turns host mapping on without a config file and keeps an armed
+    /// cap.
+    fn with_dev_host(self, dev_host: bool) -> Self {
+        match self.backing {
+            OffloadBacking::Off if dev_host => Self {
+                backing: OffloadBacking::HostMapped { vram_bytes: None },
+            },
+            _ => self,
+        }
+    }
 }
 
 static MOE_OFFLOAD: std::sync::OnceLock<MoeOffloadCfg> = std::sync::OnceLock::new();
@@ -44,11 +80,11 @@ pub fn set_moe_offload(cfg: MoeOffloadCfg) {
 /// The armed config; `PADDOCK_MOE_HOST=1` is the development switch that
 /// enables it without a config file (tests, bring-up).
 pub fn moe_offload() -> MoeOffloadCfg {
-    let mut c = MOE_OFFLOAD.get().copied().unwrap_or_default();
-    if paddock_models::dev_var_os!("PADDOCK_MOE_HOST").is_some() {
-        c.enabled = true;
-    }
-    c
+    MOE_OFFLOAD
+        .get()
+        .copied()
+        .unwrap_or_default()
+        .with_dev_host(paddock_models::dev_var_os!("PADDOCK_MOE_HOST").is_some())
 }
 
 /// `PADDOCK_MOE_CACHE_SLOTS=<n>`: development pin for the per-layer slot
@@ -562,6 +598,24 @@ impl GpuExecutor {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn the_dev_switch_turns_host_mapping_on_and_keeps_an_armed_cap() {
+        let off = MoeOffloadCfg::default();
+        assert_eq!(off.with_dev_host(false), off);
+        let on = off.with_dev_host(true);
+        assert!(on.host_mapped());
+        assert_eq!(on.vram_bytes(), None);
+        let capped = MoeOffloadCfg {
+            backing: OffloadBacking::HostMapped {
+                vram_bytes: Some(1 << 30),
+            },
+        };
+        assert_eq!(capped.with_dev_host(true), capped);
+        assert_eq!(capped.vram_bytes(), Some(1 << 30));
+        assert!(!off.host_mapped());
+        assert_eq!(off.vram_bytes(), None);
+    }
 
     fn plane(n_expert: usize, data: usize, scales: usize) -> ExpertPlaneLayout {
         ExpertPlaneLayout::new(&[256, 640, n_expert], GgmlType::Q4K, data, scales)

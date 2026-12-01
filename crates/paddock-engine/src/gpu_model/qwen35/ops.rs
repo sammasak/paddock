@@ -1602,8 +1602,9 @@ pub(super) fn moe_ffn(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(128);
-    let seats_q8 =
-        w.gate_exps.q8().is_some() && w.up_exps.q8().is_some() && w.down_exps.q8().is_some();
+    let seats_q8 = w.experts.gate().q8().is_some()
+        && w.experts.up().q8().is_some()
+        && w.experts.down().q8().is_some();
     // k-quant seats ride their own sorted mma pair (20_kquant_moe's ks-ring
     // kernels over the same moe_align layout). That pair kernel is
     // single-dtype, so a file that ever mixes gate/up types keeps the layer
@@ -1618,14 +1619,15 @@ pub(super) fn moe_ffn(
         && exec.compute_capability().0 >= 8
         && paddock_models::dev_var_os!("PADDOCK_NO_QMOE_MMA").is_none();
     let kq_sorted_ok = seats_q8 || {
-        let pair_ok = match (w.gate_exps.kq(), w.up_exps.kq()) {
+        let pair_ok = match (w.experts.gate().kq(), w.experts.up().kq()) {
             (Some(g), Some(u)) => g.ty == u.ty,
             _ => true,
         };
-        let all_kq =
-            w.gate_exps.q8().is_none() && w.up_exps.q8().is_none() && w.down_exps.q8().is_none();
+        let all_kq = w.experts.gate().q8().is_none()
+            && w.experts.up().q8().is_none()
+            && w.experts.down().q8().is_none();
         // i-quant seats have no mma lane: they stay token-batched at every width
-        let any_iq = [&w.gate_exps, &w.up_exps, &w.down_exps]
+        let any_iq = [w.experts.gate(), w.experts.up(), w.experts.down()]
             .iter()
             .any(|e| e.kq().is_some_and(|k| crate::gpu::kq_is_iq(k.ty)));
         exec.has_kquant_moe_mma()
@@ -1866,7 +1868,7 @@ pub(super) fn moe_ffn(
                     max_blocks,
                 )?;
             }
-            match (w.gate_exps.kq(), w.up_exps.kq()) {
+            match (w.experts.gate().kq(), w.experts.up().kq()) {
                 (Some(g), Some(u)) => {
                     let needs = crate::gpu::kq_needs_sums(g.ty);
                     if needs {
@@ -1886,8 +1888,12 @@ pub(super) fn moe_ffn(
                     )?;
                 }
                 _ => {
-                    let g8 = w.gate_exps.q8().expect("loader pairs gate/up residency");
-                    let u8_ = w.up_exps.q8().expect("loader pairs gate/up residency");
+                    let g8 = w
+                        .experts
+                        .gate()
+                        .q8()
+                        .expect("loader pairs gate/up residency");
+                    let u8_ = w.experts.up().q8().expect("loader pairs gate/up residency");
                     if mma {
                         exec.q8_0_moe_gate_up_mma(
                             g8, u8_, srow, bexp, xq, xs, fq, fs, max_blocks, bm,
@@ -1901,7 +1907,7 @@ pub(super) fn moe_ffn(
                     }
                 }
             }
-            match w.down_exps.kq() {
+            match w.experts.down().kq() {
                 Some(d) => {
                     let needs = crate::gpu::kq_needs_sums(d.ty);
                     if needs {
@@ -1924,7 +1930,8 @@ pub(super) fn moe_ffn(
                 }
                 None => {
                     let d8 = w
-                        .down_exps
+                        .experts
+                        .down()
                         .q8()
                         .expect("an expert seat is Q8 when not k-quant");
                     if mma {
@@ -1989,8 +1996,8 @@ pub(super) fn moe_ffn(
         // serve directly (zero-copy).
         let rows = batch * dims.n_active;
         let cache = w
-            .cache
-            .as_ref()
+            .experts
+            .cache()
             .filter(|c| rows <= c.slots && rows <= c.max_rows);
         if let Some(c) = cache {
             exec.moe_cache_resolve(c, idx, rows)?;
@@ -1999,7 +2006,11 @@ pub(super) fn moe_ffn(
         let idx: &CudaSlice<u32> = cache.map_or(idx, |c| c.idx_slot());
         let seats = match cache {
             Some(c) => (Some(&c.gate), Some(&c.up), Some(&c.down)),
-            None => (w.gate_exps.kq(), w.up_exps.kq(), w.down_exps.kq()),
+            None => (
+                w.experts.gate().kq(),
+                w.experts.up().kq(),
+                w.experts.down().kq(),
+            ),
         };
         match (seats.0, seats.1) {
             (Some(g), Some(u)) => {
@@ -2020,8 +2031,12 @@ pub(super) fn moe_ffn(
                 )?;
             }
             _ => {
-                let g8 = w.gate_exps.q8().expect("loader pairs gate/up residency");
-                let u8_ = w.up_exps.q8().expect("loader pairs gate/up residency");
+                let g8 = w
+                    .experts
+                    .gate()
+                    .q8()
+                    .expect("loader pairs gate/up residency");
+                let u8_ = w.experts.up().q8().expect("loader pairs gate/up residency");
                 exec.q8_0_moe_gate_up(g8, u8_, idx, xq, xs, fused, dims.n_active, batch)?;
             }
         }
@@ -2046,7 +2061,8 @@ pub(super) fn moe_ffn(
             }
             None => {
                 let d = w
-                    .down_exps
+                    .experts
+                    .down()
                     .q8()
                     .expect("an expert seat is Q8 when not k-quant");
                 exec.q8_0_moe_down(d, idx, topk_w, fq, fs, proj, dims.n_active, batch)?;
