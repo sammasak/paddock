@@ -38,7 +38,9 @@ pub struct MoeOffload {
     /// Serve the experts from this expert artifact on disk (written from the
     /// GGUF when missing) instead of host RAM.
     pub artifact: Option<PathBuf>,
-    /// With `artifact`: GiB of hot expert records kept in host RAM.
+    /// With `artifact`: GiB of plain (pageable, not pinned) host RAM that keeps
+    /// every expert record read from the artifact, least recently read out
+    /// first. Under one record or at the machine's memory is refused at load.
     pub host_ram_gb: Option<f64>,
 }
 
