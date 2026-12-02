@@ -415,6 +415,8 @@ const AF_CARDS: { hd: string; fields: AfField[] }[] = [
       // scratch reserve, sized for 16-48 GB cards; on an 8 GB card it eats the
       // whole KV grant and starves the [moe_offload] slot cache.
       { key: 'graph_scratch_mib', kind: 'num', int: true, hint: 'graph/prefill scratch reserve, MiB · empty = 3072 · lower it on 8 GB cards' },
+      // `prefill_chunk_rows` (config.rs): qwen35's serving-lane prefill chunk.
+      { key: 'prefill_chunk_rows', kind: 'num', int: true, hint: 'qwen35 prefill chunk, rows · 512-16384 · empty = 8192 · lower it on 8 GB cards (1024)' },
     ],
   },
   // These hints named 1.0 / 0 / 1.0 as the fallback, which was true until the
@@ -492,6 +494,8 @@ const AF_CARDS: { hd: string; fields: AfField[] }[] = [
       // the only place the Studio can set it - and what keeps a round trip
       // through Advanced from deleting a block written by hand.
       { key: 'moe_offload', kind: 'json', hint: 'MoE experts in page-locked RAM, hot ones cached in VRAM · {"enabled": true, "vram_gb": 6.0}' },
+      // `[prefix_resume]` (config.rs PrefixResume): table-shaped like the rows above.
+      { key: 'prefix_resume', kind: 'json', hint: 'qwen35 multi-turn resume gate · {"min_cache_prefix": 512, "resume_live_max": 12}' },
     ],
   },
   {
