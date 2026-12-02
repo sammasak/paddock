@@ -3226,8 +3226,9 @@ pub(super) fn prefill_ffn_f8w(
 ///   the result is the same bit for bit;
 /// - else, when the launch's experts fit the slots (decode), the
 ///   token-batched pair once, as on the host-mapped cache;
-/// - else expert-major over the LIST pair, down accumulating into a zeroed
-///   `proj`: a token's experts are summed in wave order there.
+/// - else expert-major over the LIST gate_up per wave, with each pair's down
+///   term written once into `part` and the slot combine folding them in slot
+///   order, the host-mapped token-batched pair's sum bit for bit.
 #[allow(clippy::too_many_arguments)]
 fn moe_routed_disk(
     exec: &GpuExecutor,
@@ -3300,7 +3301,12 @@ fn moe_routed_disk(
         exec.kquant_moe_down(d, &r.slots, topk_w, fq, fs, ds, proj, na, batch)?;
         return Ok(());
     }
-    exec.zero_region(proj, 0, batch * embd)?;
+    // Bit-identical to the token-batched pair the host-mapped path runs here:
+    // each wave writes its pairs' down terms (a pair as its own token, the same
+    // kernel and per-pair math), every pair lands in `part` once, and the
+    // slot combine folds each token's terms in slot order as that kernel does.
+    exec.zero_region(part, 0, rows * embd)?;
+    let mut terms = exec.alloc(rows * embd)?;
     for wave in 0..plan.n_waves() {
         let r = backing.fill_wave(exec, &plan, wave)?;
         // ssums holds the down sums after a wave: the input's again
@@ -3316,10 +3322,11 @@ fn moe_routed_disk(
             exec.q8_sums_strided(fq, ssums, ff, rows)?;
         }
         let ds = sums(d.ty).then_some(&*ssums);
-        let (tokens, n_tokens) = (&r.tokens, &r.n_tokens);
-        exec.kquant_moe_down_list(
-            d, &r.slots, topk_w, fq, fs, ds, proj, na, batch, tokens, n_tokens,
-        )?;
+        // out-of-wave pairs write zero, so adding the plane keeps every term
+        exec.kquant_moe_down(d, &r.slots, topk_w, fq, fs, ds, &mut terms, 1, rows)?;
+        exec.moe_slot_combine(&terms, part, embd, 1, rows)?;
     }
+    exec.zero_region(proj, 0, batch * embd)?;
+    exec.moe_slot_combine(part, proj, embd, na, batch)?;
     Ok(())
 }
