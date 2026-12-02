@@ -352,22 +352,41 @@ open .build/Paddock.app
 `apps/macos/README.md` has the toolchain it needs, the supported chips and what
 each check covers.
 
-## Building with Nix
+### Nix
 
-On x86_64-linux the flake builds the CPU-only runner and the CUDA kernel pack as
-separate outputs; neither needs a GPU to build.
+On x86_64-linux the flake builds the manager with the Studio, the runner and the
+CUDA kernel pack as separate packages; none needs a GPU to build. aarch64-linux
+is not declared (untested).
 
 ```sh
-nix build .#paddock-runner      # the runner, no CUDA toolkit; runs its tests too
-nix build .#paddock-cuda-sm86   # the kernel pack for sm_86 (alias of .#paddock-cuda-pack)
-nix flake check                 # Nix formatting plus evaluation of every output
-nix develop                     # a shell with the pinned Rust toolchain and native tools
+nix build .#paddock            # the manager (`paddock`) with the Studio built in; the default
+nix build .#paddock-runner     # the runner; no CUDA toolkit; runs its tests too
+nix build .#paddock-cuda-pack  # the kernel pack, sm_86, sm_100 and sm_120 (the release set)
+nix build .#paddock-cuda-sm86  # the kernel pack for sm_86 only (lib/paddock/pd-cuda-sm86.so)
 ```
 
-The CUDA build needs a machine with enough memory: about 6.5 GiB peak and about
-12 minutes on a 12 thread host. It has not been run in CI. For other
-architectures, override `cudaArches` in `nix/cuda-pack.nix`, for example
-`cudaArches = [ "86" "120" ]`.
+The runner loads the pack at runtime:
+
+```sh
+./result/bin/paddock-runner --kernel-pack <pack>/lib/paddock/pd-cuda-sm86-sm100-sm120.so
+```
+
+where `<pack>` is the output path of `nix build .#paddock-cuda-pack` (the file
+name follows the arch list). The version comes from `Cargo.toml`. To build the
+pack for other GPUs, override `cudaArches` (`nix/cuda-pack.nix`), from the
+checkout:
+
+```sh
+nix build --impure --expr \
+  '((builtins.getFlake (toString ./.)).packages.x86_64-linux.paddock-cuda-pack.override { cudaArches = [ "120" ]; })'
+```
+
+For development, `nix develop` (the flake) or `devenv shell` (`devenv.nix`)
+gives the pinned Rust toolchain, node and the native build inputs, and `nix
+flake check` runs fmt, clippy and the workspace tests. In devenv, `devenv tasks
+run paddock:fmt` runs one check; the others are `paddock:clippy`,
+`paddock:test`, `paddock:studio`, `paddock:pack` (the kernel pack through the
+flake) and `paddock:pdfium` (the pdfium prebuilt).
 
 ## Benchmarking
 

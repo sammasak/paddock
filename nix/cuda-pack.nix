@@ -4,8 +4,14 @@
   cudaPackages,
   binutils,
   src,
+  version,
   # Compute capabilities to compile SASS for, without the "sm_" prefix.
-  cudaArches ? [ "86" ],
+  # Default: the set a release passes to build.sh (`--static 86,100,120`).
+  cudaArches ? [
+    "86"
+    "100"
+    "120"
+  ],
 }:
 assert lib.assertMsg (
   lib.versions.major cudaPackages.cuda_nvcc.version == "13"
@@ -16,8 +22,8 @@ let
   pack = "$out/lib/paddock/pd-cuda-${tag}.so";
 in
 stdenv.mkDerivation {
-  pname = "paddock-cuda-${tag}";
-  version = "0.1.21";
+  pname = "paddock-cuda-pack";
+  inherit version;
   inherit src;
   nativeBuildInputs = [
     cudaPackages.cuda_nvcc

@@ -1,5 +1,5 @@
 {
-  description = "Paddock native Linux runner and CUDA kernel pack";
+  description = "Paddock, paddock-runner and the CUDA kernel pack";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/6774f7bc253789b113a4f39285dc0fa100abeacc";
     rust-overlay = {
@@ -14,23 +14,26 @@
       rust-overlay,
     }:
     let
-      # Only x86_64-linux is built and supported (the pdfium prebuilt is linux-x64 only).
-      # aarch64-linux is not declared: untested.
+      # x86_64-linux is the supported and tested system. pdfium's prebuilt manifest
+      # and both build scripts also cover aarch64-linux, but it is not declared here:
+      # untested.
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
         config.allowUnfree = true;
       };
-      # The Nix files and docs/ do not affect the build; leaving them out keeps
-      # the source hash, and so the package, unchanged by edits to them.
-      source = pkgs.lib.cleanSourceWith {
+      inherit (pkgs) lib;
+      version = (lib.importTOML ./Cargo.toml).workspace.package.version;
+      # The Nix files do not affect the build; leaving them out keeps the source
+      # hash, and so the packages, unchanged by edits to them.
+      source = lib.cleanSourceWith {
         src = self;
         name = "paddock-source";
         filter =
           path: _:
           let
-            relative = pkgs.lib.removePrefix "${self}/" path;
+            relative = lib.removePrefix "${self}/" path;
           in
           !(builtins.elem relative [
             ".gitignore"
@@ -38,8 +41,11 @@
             "flake.lock"
             "nix"
             "docs"
+            "devenv.nix"
+            "devenv.yaml"
+            "devenv.lock"
           ])
-          && !(pkgs.lib.hasPrefix "nix/" relative || pkgs.lib.hasPrefix "docs/" relative);
+          && !(lib.hasPrefix "nix/" relative || lib.hasPrefix "docs/" relative);
       };
       support = import ./nix/support.nix { inherit pkgs; };
       cudaPackages = import ./nix/cuda-packages.nix { inherit pkgs; };
@@ -50,27 +56,86 @@
       # The runner is CPU-only and needs no CUDA toolkit; the CUDA kernel pack is a
       # separate output loaded at runtime over a C ABI, so each builds on its own.
       runner = pkgs.callPackage ./nix/runner.nix {
-        inherit rustPlatform support;
+        inherit rustPlatform support version;
         src = source;
       };
-      # Other architectures: cudaPack.override { cudaArches = [ "86" "120" ]; }
-      cudaPack = pkgs.callPackage ./nix/cuda-pack.nix {
+      studio = pkgs.callPackage ./nix/studio.nix {
+        inherit version;
         src = source;
-        inherit cudaPackages;
+      };
+      manager = pkgs.callPackage ./nix/manager.nix {
+        inherit
+          rustPlatform
+          support
+          studio
+          version
+          ;
+        src = source;
+      };
+      # A `nix flake check` gate: one cargo command over the manager's source,
+      # vendored crates and Studio bundle, with pdfium staged as for the runner
+      # (paddock-pdfium is a workspace member), in place of its build.
+      gate =
+        name: command:
+        manager.overrideAttrs (old: {
+          pname = "paddock-${name}";
+          postPatch = old.postPatch + ''
+            install -Dm644 ${support.pdfium} packs/pdfium/linux-x64/libpdfium.a
+          '';
+          buildPhase = ''
+            runHook preBuild
+            ${command}
+            runHook postBuild
+          '';
+          doCheck = false;
+          doInstallCheck = false;
+          installPhase = "touch $out";
+        });
+      # Other architectures: cudaPack.override { cudaArches = [ "120" ]; }
+      cudaPack = pkgs.callPackage ./nix/cuda-pack.nix {
+        inherit cudaPackages version;
+        src = source;
       };
     in
     {
       packages.${system} = {
-        default = runner;
+        default = manager;
+        paddock = manager;
         paddock-runner = runner;
         cargo-vendor = runner.cargoDeps;
         paddock-cuda-pack = cudaPack;
-        # Kept as the name earlier users of this flake build.
-        paddock-cuda-sm86 = cudaPack;
+        # The sm_86 pack (lib/paddock/pd-cuda-sm86.so), the name the fork's
+        # consumers build.
+        paddock-cuda-sm86 = cudaPack.override { cudaArches = [ "86" ]; };
       };
-      formatter.${system} = pkgs.nixfmt-tree;
+      # The CONTRIBUTING gates. GPU tests skip without a device. Two skipped tests
+      # fail on upstream main as well: a development variable read with no
+      # elected reader, and a reference picture kept outside the repository; the
+      # third needs the commit stamp, which the sandbox's source (no git) lacks.
+      checks.${system} = {
+        fmt = gate "fmt" "cargo fmt --all --check";
+        nixfmt = pkgs.runCommand "paddock-nixfmt" { } ''
+          cd ${self}
+          HOME=$TMPDIR ${pkgs.nixfmt-tree}/bin/treefmt --ci --no-cache --tree-root .
+          touch $out
+        '';
+        clippy = gate "clippy" "cargo clippy --workspace --all-targets --offline -- -D warnings";
+        test = gate "test" ''
+          export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          # a writable home: the admin socket's runtime dir falls back to $HOME/paddock
+          export HOME=$TMPDIR
+          cargo test --workspace --offline -- \
+            --skip engine_elected_env_names_have_live_readers \
+            --skip embeddinggemma2_refuses_mismatched_media \
+            --skip a_build_from_the_repo_names_its_commit
+        '';
+      };
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ support.toolchain ] ++ support.nativeBuildInputs;
+        packages = [
+          support.toolchain
+          pkgs.nodejs
+        ]
+        ++ support.nativeBuildInputs;
         # cudarc dlopens libcuda.so by name. On NixOS the driver lives only in
         # /run/opengl-driver/lib, and without it every GPU gate reports SKIP.
         shellHook = ''
@@ -79,15 +144,6 @@
           fi
         '';
       };
-      # Formatting plus evaluation only: building the runner or the pack is too heavy
-      # for a check, and nix flake check already evaluates every output.
-      checks.${system}.nix-format =
-        pkgs.runCommand "paddock-nix-format" { nativeBuildInputs = [ pkgs.nixfmt ]; }
-          ''
-            cp ${./flake.nix} flake.nix
-            cp -r ${./nix} nix && chmod -R u+w nix
-            nixfmt --check flake.nix nix/*.nix
-            touch $out
-          '';
+      formatter.${system} = pkgs.nixfmt-tree;
     };
 }

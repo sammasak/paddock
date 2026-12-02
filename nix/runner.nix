@@ -3,10 +3,11 @@
   rustPlatform,
   support,
   src,
+  version,
 }:
 rustPlatform.buildRustPackage {
   pname = "paddock-runner";
-  version = "0.1.21";
+  inherit version;
   inherit src;
   cargoLock = {
     lockFile = ../Cargo.lock;
