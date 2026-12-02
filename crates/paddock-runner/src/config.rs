@@ -49,6 +49,13 @@ pub struct MoeOffload {
     /// read over PCIe, for a model whose dense part does not fit beside the
     /// slot cache: any of "token_embd", "output", "shexp", "in_qkv".
     pub dense_host: Vec<String>,
+    /// With `artifact`: GiB of plain (pageable, not pinned) host RAM that keeps
+    /// every expert record read from the artifact, least recently read out
+    /// first. The disk lane does not page-lock the experts (host-mapped
+    /// serving does), so the tier is its main host memory; under one record,
+    /// or within 4 GiB of the memory limit (the cgroup's memory.max, else
+    /// MemTotal), is refused at load.
+    pub host_ram_gb: Option<f64>,
 }
 
 /// `[prefix_resume]` - the qwen35 multi-turn resume gate. A cached prefix
@@ -97,10 +104,12 @@ pub enum ExpertBacking {
     /// `vram_gb` when set.
     HostMapped { vram_gb: Option<f64> },
     /// In the expert artifact at `artifact` behind the VRAM slot cache,
-    /// capped at `vram_gb` when set.
+    /// capped at `vram_gb` when set, with `host_ram_gb` of hot records in
+    /// host RAM.
     Disk {
         artifact: PathBuf,
         vram_gb: Option<f64>,
+        host_ram_gb: Option<f64>,
     },
 }
 
@@ -114,9 +123,14 @@ impl ExpertBacking {
             ExpertBacking::HostMapped { vram_gb } => OffloadBacking::HostMapped {
                 vram_bytes: bytes(vram_gb),
             },
-            ExpertBacking::Disk { artifact, vram_gb } => OffloadBacking::Disk {
+            ExpertBacking::Disk {
+                artifact,
+                vram_gb,
+                host_ram_gb,
+            } => OffloadBacking::Disk {
                 vram_bytes: bytes(vram_gb),
                 artifact: artifact.clone(),
+                host_bytes: bytes(host_ram_gb),
             },
         }
     }
@@ -651,6 +665,21 @@ impl Config {
                  drop it to let the slot cache take what the KV plan leaves"
             ));
         }
+        if let Some(g) = mo.host_ram_gb {
+            if !(g.is_finite() && g > 0.0) {
+                return Err(format!(
+                    "[moe_offload] host_ram_gb = {g} is not a positive number of GiB: set it \
+                     above 0, or drop it to read every expert miss from the artifact"
+                ));
+            }
+            if mo.artifact.is_none() {
+                return Err(
+                    "[moe_offload] host_ram_gb keeps disk-backed expert records in host \
+                     RAM, but artifact is not set. Set artifact, or drop host_ram_gb"
+                        .into(),
+                );
+            }
+        }
         let backing = match (mo.enabled, mo.vram_gb) {
             (true, _) if self.device == "metal" => {
                 Err("[moe_offload] enabled: Metal MoE expert offload is not implemented".into())
@@ -664,6 +693,7 @@ impl Config {
                 Some(artifact) => ExpertBacking::Disk {
                     artifact: artifact.clone(),
                     vram_gb,
+                    host_ram_gb: mo.host_ram_gb,
                 },
                 None => ExpertBacking::HostMapped { vram_gb },
             }),
@@ -1022,7 +1052,8 @@ mod tests {
             moe(&format!("max_batch = 1\n{disk}")).map(|o| o.backing),
             Ok(ExpertBacking::Disk {
                 artifact: "/x.experts".into(),
-                vram_gb: None
+                vram_gb: None,
+                host_ram_gb: None
             })
         );
         let cfg = moe(&format!("max_batch = 1\n{disk}vram_gb = 2.0\n"))
@@ -1043,6 +1074,19 @@ mod tests {
             e.contains("artifact") && e.contains("enabled = false"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_host_tier_needs_an_artifact_and_a_positive_size() {
+        let disk = "max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"/x.experts\"\n";
+        let cfg = moe(&format!("{disk}host_ram_gb = 16.0\n"))
+            .expect("disk with a host tier")
+            .engine_cfg();
+        assert_eq!(cfg.disk_host_bytes(), 16 << 30);
+        let e = moe(&format!("{disk}host_ram_gb = 0.0\n")).unwrap_err();
+        assert!(e.contains("host_ram_gb = 0"), "{e}");
+        let e = moe("[moe_offload]\nenabled = true\nhost_ram_gb = 4.0\n").unwrap_err();
+        assert!(e.contains("host_ram_gb") && e.contains("artifact"), "{e}");
     }
 
     #[test]

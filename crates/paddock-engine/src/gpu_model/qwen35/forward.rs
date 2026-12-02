@@ -379,6 +379,17 @@ impl GpuQwen35 {
             "prompt {t_len} exceeds max_ctx {}",
             self.max_ctx
         );
+        // disk-backed experts: the slot cache is seated beside one chunk's
+        // scratch, not max_ctx's, and this pass starts at position 0 only, so
+        // a longer prompt prefills a chunk and steps the rest
+        let chunk = self.disk_prefill_chunk();
+        if self.moe_disk.is_some() && t_len > chunk {
+            let mut logits = self.prefill(&tokens[..chunk])?;
+            for &t in &tokens[chunk..] {
+                logits = self.step(t)?;
+            }
+            return Ok(logits);
+        }
         self.ensure_scratch(t_len)?;
 
         let exec = self.exec.clone();
@@ -412,18 +423,14 @@ impl GpuQwen35 {
             || paddock_models::dev_var_os!("PADDOCK_NO_PREFILL_GRAPH").is_some()
             || paddock_models::dev_var_os!("PADDOCK_NO_CHUNKED_DN").is_some()
             || paddock_models::dev_var!("PADDOCK_PREFILL_ATTN").is_ok_and(|v| !v.is_empty());
+        // A launcher that must grow its scratch cannot inside a capture (the
+        // K-split partial planes, part_scratch.cuh), so a length whose capture
+        // fails runs eagerly, which grows it, and is captured on its next prompt.
+        let cached = (self.decode.as_ref().expect("decode").pf_graphs).contains_key(&t_len);
+        let eager = eager || (!cached && self.capture_prefill_graph(t_len).is_err());
         if eager {
             self.record_prefill(t_len)?;
         } else {
-            if !self
-                .decode
-                .as_ref()
-                .expect("decode")
-                .pf_graphs
-                .contains_key(&t_len)
-            {
-                self.capture_prefill_graph(t_len)?;
-            }
             self.decode.as_ref().expect("decode").pf_graphs[&t_len]
                 .0
                 .launch()

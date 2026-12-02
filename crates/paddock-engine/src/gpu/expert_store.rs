@@ -368,6 +368,11 @@ pub(super) trait ExpertRecordSource: Send + Sync {
     /// its digest; the record's length on success. On an error the contents
     /// of `dst` are unspecified and must not be used.
     fn read_record(&self, layer: usize, expert: usize, dst: &mut [u8]) -> io::Result<usize>;
+
+    /// `(hits, admits)` of a host tier in front of the records, if any.
+    fn tier_counts(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// An opened, header-verified artifact. Records are read through
@@ -700,6 +705,78 @@ impl GpuExecutor {
     }
 }
 
+/// Hot records in host memory in front of a source: a record read through
+/// it is kept, up to `budget` bytes, and served from memory while held; the
+/// least recently used goes first. A failed read is never kept, and a held
+/// record passed its digest when it was read.
+pub(super) struct HostTier {
+    inner: Box<dyn ExpertRecordSource>,
+    budget: usize,
+    state: Mutex<TierState>,
+}
+
+#[derive(Default)]
+struct TierState {
+    /// `(layer, expert)` -> (the tick it was last read at, the record)
+    held: std::collections::HashMap<(usize, usize), (u64, Vec<u8>)>,
+    bytes: usize,
+    tick: u64,
+    hits: u64,
+    admits: u64,
+}
+
+impl HostTier {
+    pub(super) fn new(inner: Box<dyn ExpertRecordSource>, budget: usize) -> Self {
+        Self {
+            inner,
+            budget,
+            state: Mutex::default(),
+        }
+    }
+}
+
+impl ExpertRecordSource for HostTier {
+    fn layouts(&self) -> &[ExpertLayerLayout] {
+        self.inner.layouts()
+    }
+
+    fn staging(&self) -> (usize, usize) {
+        self.inner.staging()
+    }
+
+    fn read_record(&self, layer: usize, expert: usize, dst: &mut [u8]) -> io::Result<usize> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tick += 1;
+        let tick = st.tick;
+        if let Some((used, rec)) = st.held.get_mut(&(layer, expert)) {
+            *used = tick;
+            let too_small = || io::Error::new(io::ErrorKind::InvalidInput, "staging too small");
+            let n = rec.len();
+            dst.get_mut(..n).ok_or_else(too_small)?.copy_from_slice(rec);
+            st.hits += 1;
+            return Ok(n);
+        }
+        let n = self.inner.read_record(layer, expert, dst)?;
+        if n <= self.budget {
+            while st.bytes + n > self.budget {
+                let oldest = st.held.iter().min_by_key(|(_, (used, _))| *used);
+                let key = *oldest.expect("held bytes over budget").0;
+                let (_, rec) = st.held.remove(&key).expect("just found");
+                st.bytes -= rec.len();
+            }
+            st.held.insert((layer, expert), (tick, dst[..n].to_vec()));
+            st.bytes += n;
+            st.admits += 1;
+        }
+        Ok(n)
+    }
+
+    fn tier_counts(&self) -> Option<(u64, u64)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some((st.hits, st.admits))
+    }
+}
+
 /// A test double for [`ExpertRecordSource`]: records in memory, served
 /// as the artifact serves them, with a one-shot fault per `(layer, expert)`
 /// a test can arm.
@@ -896,25 +973,64 @@ mod tests {
         format!("{:?}: {e}", e.kind())
     }
 
+    /// Read `expert` of `layer` through `src` and check it is the record.
+    fn read_back(src: &dyn ExpertRecordSource, layer: usize, expert: usize) {
+        let mut buf = vec![0u8; src.staging().0];
+        let n = src.read_record(layer, expert, &mut buf).expect("read");
+        assert_eq!(
+            buf[..n],
+            record(layer, expert)[..],
+            "layer {layer} expert {expert}"
+        );
+    }
+
     #[test]
-    fn artifact_and_fake_serve_the_same_records() {
+    fn the_host_tier_keeps_recent_records_within_its_budget() {
+        let rec = record(0, 0).len();
+        let fake = Arc::new(FakeRecordSource::new(layouts(), record));
+        let tier = HostTier::new(Box::new(Arc::clone(&fake)), 2 * rec);
+        read_back(&tier, 0, 0);
+        read_back(&tier, 0, 1);
+        // a held record is served without reading the source: its armed
+        // fault stays pending
+        fake.fail_next(0, 0, Fault::Corrupt);
+        read_back(&tier, 0, 0);
+        // a third record evicts the least recently read, (0, 1)
+        read_back(&tier, 0, 2);
+        fake.fail_next(0, 2, Fault::Corrupt);
+        read_back(&tier, 0, 2);
+        read_back(&tier, 0, 0);
+        assert_eq!(tier.tier_counts(), Some((3, 3)), "(hits, admits)");
+        // a failed read is an error and is not kept
+        fake.fail_next(0, 1, Fault::Corrupt);
+        let mut buf = vec![0u8; tier.staging().0];
+        assert!(tier.read_record(0, 1, &mut buf).is_err());
+        assert_eq!(tier.tier_counts(), Some((3, 3)));
+        read_back(&tier, 0, 1);
+        assert_eq!(tier.tier_counts(), Some((3, 4)));
+        // a budget under one record keeps nothing
+        let none = HostTier::new(Box::new(FakeRecordSource::new(layouts(), record)), rec - 1);
+        read_back(&none, 0, 0);
+        read_back(&none, 0, 0);
+        assert_eq!(none.tier_counts(), Some((0, 0)));
+    }
+
+    #[test]
+    fn the_artifact_serves_every_record() {
         let d = dir("round");
         let path = d.0.join("experts.pdxa");
         write(&path);
-        let disk = DiskExpertStore::open(&path, &ID, &layouts()).expect("open");
-        let fake = FakeRecordSource::new(layouts(), record);
-        for src in [&disk as &dyn ExpertRecordSource, &fake] {
-            assert_eq!(src.layouts(), &layouts()[..]);
-            let mut buf = staging(src);
-            // reverse order: reads are positioned, not sequential
-            for (l, e) in (0..2).flat_map(|l| (0..N).rev().map(move |e| (l, e))) {
-                let n = src.read_record(l, e, buf.slice_mut()).expect("read");
-                assert_eq!(buf.slice()[..n], record(l, e)[..], "layer {l} expert {e}");
-            }
-            assert!(err(src.read_record(0, N, buf.slice_mut())).starts_with("InvalidData"));
-            assert!(err(src.read_record(2, 0, buf.slice_mut())).contains("no layer 2"));
-            assert!(err(src.read_record(1, 0, &mut [0u8; 3])).starts_with("InvalidInput"));
+        let src = DiskExpertStore::open(&path, &ID, &layouts()).expect("open");
+        assert_eq!(src.layouts(), &layouts()[..]);
+        let mut buf = staging(&src);
+        // reverse order: reads are positioned, not sequential
+        for (l, e) in (0..2).flat_map(|l| (0..N).rev().map(move |e| (l, e))) {
+            let n = src.read_record(l, e, buf.slice_mut()).expect("read");
+            assert_eq!(buf.slice()[..n], record(l, e)[..], "layer {l} expert {e}");
         }
+        assert!(err(src.read_record(0, N, buf.slice_mut())).starts_with("InvalidData"));
+        assert!(err(src.read_record(2, 0, buf.slice_mut())).contains("no layer 2"));
+        assert!(err(src.read_record(1, 0, &mut [0u8; 3])).starts_with("InvalidInput"));
     }
 
     #[test]
@@ -1110,9 +1226,8 @@ mod tests {
     /// The writer's GPU gate on a real MoE file: write every layer's experts
     /// from the GGUF, open the artifact against the layouts a fresh repack
     /// gives, read every record (each against its digest), and compare the
-    /// first, middle and last expert of each layer with that repack; prints
-    /// the times, peak RSS and the highest VRAM use it sampled. Opt in with
-    /// `PADDOCK_HEAVY_TESTS` (else a skip, also under strict gates, as
+    /// first, middle and last expert of each layer with that repack. Opt in
+    /// with `PADDOCK_HEAVY_TESTS` (else a skip, also under strict gates, as
     /// `tests/common`'s `heavy()`); needs `PADDOCK_PACK` and
     /// `QWEN36_MOE_UD_GGUF` (a k-quant MoE GGUF), missing ones fail under
     /// `PADDOCK_STRICT_GATES`. The artifact (about 19 GB on the 35B-A3B) goes
@@ -1131,25 +1246,6 @@ mod tests {
             Ok(exec) => exec,
             Err(e) => return gate_unavailable(&format!("no executor: {e}")),
         };
-        // VRAM in use and anonymous RSS, sampled at points of the run (the
-        // writer's own peaks fall between samples), and the peak RSS. VmHWM
-        // counts the GGUF's mapped file pages; RssAnon is what backs the
-        // "one record in host memory" claim.
-        let status_kib = |key: &str| {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-            let v = status.lines().find_map(|l| l.strip_prefix(key))?;
-            v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()
-        };
-        let (mut vram_max, mut anon_max) = (None::<u64>, None::<u64>);
-        let mut sample = || {
-            if let Ok((free, total)) = cudarc::driver::result::mem_get_info() {
-                vram_max = vram_max.max(Some((total - free) as u64));
-            }
-            if let Some(k) = status_kib("RssAnon:") {
-                anon_max = anon_max.max(Some(k << 10));
-            }
-        };
-        sample();
         let map = MappedGguf::open(Path::new(&model)).expect("gguf");
         let blocks = (0..).take_while(|i| {
             map.tensor_info(&format!("blk.{i}.attn_norm.weight"))
@@ -1166,17 +1262,8 @@ mod tests {
         );
         let d = dir("gate");
         let path = d.0.join("experts.pdxa");
-        let t0 = std::time::Instant::now();
         exec.write_expert_artifact(&map, &names, &path)
             .expect("write");
-        sample();
-        let size = std::fs::metadata(&path).expect("written").len();
-        eprintln!(
-            "wrote {} layers, {:.2} GiB in {:.1} s",
-            names.len() / 3,
-            size as f64 / (1u64 << 30) as f64,
-            t0.elapsed().as_secs_f64()
-        );
         let (mut layouts, mut samples) = (Vec::new(), Vec::new());
         for (l, layer) in names.chunks(3).enumerate() {
             let repack = |n: &String| {
@@ -1201,33 +1288,18 @@ mod tests {
                 samples.push((l, e, want));
             }
             layouts.push(layout);
-            sample();
         }
         let id = expert_identity(&map, &names, exec.pack_version()).expect("identity");
         let s = DiskExpertStore::open(&path, &[0u8; 32], &layouts).err();
         assert!(s.is_some(), "a foreign identity is refused");
         let s = DiskExpertStore::open(&path, &id, &layouts).expect("opens against the model");
         let mut buf = staging(&s);
-        let t0 = std::time::Instant::now();
         for (l, layout) in layouts.iter().enumerate() {
             for e in 0..layout.n_expert() {
                 s.read_record(l, e, buf.slice_mut())
                     .expect("a record passes its digest");
             }
         }
-        eprintln!("read every record in {:.1} s", t0.elapsed().as_secs_f64());
-        sample();
-        let gib = |b: Option<u64>| {
-            b.map_or("not measured".into(), |b| {
-                format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64)
-            })
-        };
-        eprintln!(
-            "peak RSS {} (VmHWM), RssAnon at most {} and VRAM in use at most {} where sampled",
-            gib(status_kib("VmHWM:").map(|k| k << 10)),
-            gib(anon_max),
-            gib(vram_max)
-        );
         for (l, e, want) in &samples {
             let n = s.read_record(*l, *e, buf.slice_mut()).expect("read");
             assert!(
