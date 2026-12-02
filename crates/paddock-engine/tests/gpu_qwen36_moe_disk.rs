@@ -2,21 +2,16 @@
 //! engine arms one offload value per process, so each arm runs in a child of
 //! this test binary and writes its results; the parent compares them.
 //!
-//! Bit for bit (prefill logits and 16 greedy tokens) where both arms run the
-//! same kernel class: 1 and 2 tokens (8 and 16 routed rows, within the 16
-//! slots: the token-batched pair over the slot planes on both) and 37 and
-//! 200 tokens (the sorted pair on both; on disk wave by wave, folded by the
-//! same slot combine). Decode steps route 8 rows, the token-batched class on
-//! both. At 9 tokens (72 rows: more experts than slots, under the sorted
-//! boundary) host-mapped reads the host planes in place while disk runs the
-//! LIST pair in waves, summing a token's experts in another order: that class
-//! is not bit-identical to host-mapped. Its prefill argmax must match and
-//! every logit stay within `LIST_TOL` of host-mapped; its greedy output is
-//! not compared (measured on the 35B UD-Q4_K_XL, 1 Dec: max |logit
-//! difference| 0.354, the same argmax, the greedy text diverging from step
-//! 1). Every prompt must give the same bits on two disk runs, and on a
-//! disk run with the host tier, which must serve records from the second
-//! prompt on.
+//! Bit for bit (prefill logits and 16 greedy tokens) for every prompt: 1 and 2
+//! tokens (8 and 16 routed rows, within the 16 slots: the token-batched pair
+//! over the slot planes on both), 9 tokens (72 rows: more experts than slots,
+//! under the sorted boundary: host-mapped runs the token-batched pair over the
+//! host planes in place, disk runs it in waves, each pair's down term written
+//! once and folded in slot order by the slot combine) and 37 and 200 tokens
+//! (the sorted pair on both; on disk wave by wave, folded by the same slot
+//! combine). Decode steps route 8 rows, the token-batched class on both.
+//! Every prompt must give the same bits on two disk runs, and on a disk run
+//! with the host tier, which must serve records from the second prompt on.
 //!
 //! The artifact is written to the temp dir on the first run (about 19 GB:
 //! point TMPDIR at NVMe) and reused after; delete
@@ -31,28 +26,14 @@ use paddock_models::mapped::MappedGguf;
 
 const ARM: &str = "PADDOCK_MOE_DISK_GATE_ARM";
 const SLOTS: usize = 16;
-/// Largest logit difference allowed where the arms sum experts in another
-/// order (the 9-token prompt): a stated bound over the measured 0.354.
-const LIST_TOL: f32 = 0.5;
 
 fn artifact() -> std::path::PathBuf {
     std::env::temp_dir().join("pdk-qwen36-moe-disk-gate.experts")
 }
 
-fn logits_file(arm: &str, prompt: usize) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("pdk-moe-disk-gate-{arm}-{prompt}.f32"))
-}
-
-/// `(tokens, bit-exact against host-mapped)`.
-fn prompts() -> Vec<(Vec<u32>, bool)> {
+fn prompts() -> Vec<Vec<u32>> {
     let ids = |n: u32| (0..n).map(|i| (i * 7919 + 13) % 150_000 + 100).collect();
-    vec![
-        (vec![760], true),
-        (vec![760, 6511], true),
-        (ids(9), false),
-        (ids(37), true),
-        (ids(200), true),
-    ]
+    vec![vec![760], vec![760, 6511], ids(9), ids(37), ids(200)]
 }
 
 /// One arm: run as a child of `disk_serves_like_host_mapped`, never alone.
@@ -79,7 +60,7 @@ fn moe_disk_gate_arm() {
     let mut m = GpuQwen35::load(exec, &map, 1024).expect("load");
     let slots = m.enable_moe_cache(u64::MAX).expect("seat expert cache");
     assert_eq!(slots, SLOTS, "{arm}: slots per layer");
-    for (i, (p, _)) in prompts().iter().enumerate() {
+    for (i, p) in prompts().iter().enumerate() {
         let before = m.moe_disk_stats();
         m.reset();
         let logits = m
@@ -102,7 +83,6 @@ fn moe_disk_gate_arm() {
             }
         }
         let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(logits_file(&arm, i), &bytes).expect("write logits");
         let argmax = (0..logits.len())
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap_or(0);
@@ -143,12 +123,6 @@ fn run_arm(test: &str, arm: &str, n: usize, chunk: Option<usize>) -> Vec<String>
     results
 }
 
-fn logits(arm: &str, prompt: usize) -> Vec<f32> {
-    let bytes = std::fs::read(logits_file(arm, prompt)).expect("read logits");
-    let words = bytes.as_chunks::<4>().0.iter();
-    words.map(|w| f32::from_le_bytes(*w)).collect()
-}
-
 #[test]
 fn disk_serves_like_host_mapped() {
     if !common::heavy() {
@@ -165,44 +139,14 @@ fn disk_serves_like_host_mapped() {
     let disk = run_arm("moe_disk_gate_arm", "disk", prompts().len(), None);
     let again = run_arm("moe_disk_gate_arm", "disk-again", prompts().len(), None);
     let tier = run_arm("moe_disk_gate_arm", "disk-tier", prompts().len(), None);
-    for (i, (_, exact)) in prompts().into_iter().enumerate() {
+    for i in 0..prompts().len() {
         let (h, d) = (&host[i], &disk[i]);
         assert_eq!(d, &again[i], "prompt {i}: two disk runs, the same bits");
         assert_eq!(d, &tier[i], "prompt {i}: the host tier, the same bits");
-        if exact {
-            assert_eq!(
-                h, d,
-                "prompt {i}: prefill logits and greedy tokens bit for bit"
-            );
-            continue;
-        }
-        // the LIST class: the same argmax (a result is `i digest argmax
-        // tokens`) and logits within the bound
-        let argmax = |r: &str| r.split(' ').nth(2).map(str::to_owned);
-        assert_eq!(argmax(h), argmax(d), "prompt {i}: prefill argmax");
-        let (hl, dl) = (logits("host", i), logits("disk", i));
-        // zip would stop at the shorter vector and the max would skip a NaN
-        assert!(
-            !hl.is_empty() && hl.len() == dl.len(),
-            "prompt {i}: logit lengths {} and {}",
-            hl.len(),
-            dl.len()
+        assert_eq!(
+            h, d,
+            "prompt {i}: prefill logits and greedy tokens bit for bit"
         );
-        assert!(
-            hl.iter().chain(&dl).all(|v| v.is_finite()),
-            "prompt {i}: a logit is not finite"
-        );
-        let worst = hl
-            .iter()
-            .zip(&dl)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(worst <= LIST_TOL, "prompt {i}: {worst} over {LIST_TOL}");
-    }
-    for i in 0..prompts().len() {
-        for arm in ["host", "disk", "disk-again", "disk-tier"] {
-            let _ = std::fs::remove_file(logits_file(arm, i));
-        }
     }
 }
 
