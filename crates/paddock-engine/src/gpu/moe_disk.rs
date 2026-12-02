@@ -37,14 +37,14 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use cudarc::driver::CudaSlice;
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
 
 use super::expert_store::{
-    DiskExpertStore, ExpertRecordSource, Identity, StagingLease, StagingPool, expert_identity,
+    DiskExpertStore, ExpertRecordSource, HostTier, Identity, StagingLease, StagingPool,
+    expert_identity,
 };
 use super::host_plane::PinnedBuf;
 use super::moe_cache::{
@@ -93,15 +93,15 @@ pub struct MoeDiskStats {
     pub misses: u64,
     /// Record bytes those reads returned.
     pub bytes_read: u64,
-    /// Wall time in reads and digest checks.
-    pub read_time: Duration,
     /// Times a fill found every staging buffer in flight and waited.
     pub staging_waits: u64,
-    /// Wall time the host spent waiting for slot copies to complete.
-    pub wait_time: Duration,
     /// Launches planned, and the waves they were planned in.
     pub launches: u64,
     pub waves: u64,
+    /// Of `misses`, records the host tier served from memory, and records it
+    /// took in (`[moe_offload] host_ram_gb`).
+    pub tier_hits: u64,
+    pub tier_admits: u64,
 }
 
 /// Host-side LRU over one layer's slots: the state the resolve kernel keeps
@@ -304,7 +304,13 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
     }
 
     pub(super) fn stats(&self) -> MoeDiskStats {
-        self.stats
+        let tier = self.source.as_ref().and_then(|s| s.tier_counts());
+        let (tier_hits, tier_admits) = tier.unwrap_or_default();
+        MoeDiskStats {
+            tier_hits,
+            tier_admits,
+            ..self.stats
+        }
     }
 
     /// Resolve one launch's (or wave's) `rows` of layer `layer`, fill its
@@ -380,7 +386,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
             // as many misses as there are free buffers; with none free, wait
             // for the oldest batch's copies only, so the reads overlap
             // whatever the stream still runs
-            if self.pool.available() == 0 && !self.in_flight.is_empty() {
+            if self.pool.available() == 0 {
                 self.stats.staging_waits += 1;
                 self.drain_oldest(dev)?;
             }
@@ -392,7 +398,6 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
             }
             let (batch, rest) = todo.split_at(n);
             todo = rest;
-            let t0 = Instant::now();
             let mut leases = Vec::with_capacity(n);
             for j in batch {
                 let lease = self.pool.acquire().expect("counted free");
@@ -411,7 +416,6 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
                 }
                 self.stats.bytes_read += len as u64;
             }
-            self.stats.read_time += t0.elapsed();
             self.stats.misses += n as u64;
             let mut held = leases.into_iter();
             let mut sent = Vec::with_capacity(n);
@@ -466,10 +470,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
         let Some((last, _)) = self.in_flight.back() else {
             return Ok(());
         };
-        let t0 = Instant::now();
-        let r = dev.wait(last);
-        self.stats.wait_time += t0.elapsed();
-        if let Err(e) = r {
+        if let Err(e) = dev.wait(last) {
             // the device may still read these buffers: keep them leased
             self.broken = true;
             return Err(e);
@@ -493,10 +494,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, M> DiskExperts<B, M> {
         let Some((mark, _)) = self.in_flight.front() else {
             return Ok(());
         };
-        let t0 = Instant::now();
-        let r = dev.wait(mark);
-        self.stats.wait_time += t0.elapsed();
-        if let Err(e) = r {
+        if let Err(e) = dev.wait(mark) {
             self.broken = true;
             return Err(e);
         }
@@ -537,6 +535,10 @@ pub(crate) enum MoeDiskRefusal {
     Mode(&'static str),
     /// A forward ran before the slot caches were seated.
     NoCache,
+    /// The host tier holds less than one expert record.
+    TierSmall { bytes: u64, record: u64 },
+    /// The host tier leaves less than [`TIER_MARGIN`] of the memory limit.
+    TierLarge { bytes: u64, limit: u64 },
 }
 
 impl std::fmt::Display for MoeDiskRefusal {
@@ -562,6 +564,17 @@ impl std::fmt::Display for MoeDiskRefusal {
                 f,
                 "disk-backed MoE experts need their slot caches seated before the first forward"
             ),
+            Self::TierSmall { bytes, record } => write!(
+                f,
+                "disk-backed MoE experts: [moe_offload] host_ram_gb holds {bytes} bytes, less \
+                 than one {record}-byte expert record - raise it, or drop it"
+            ),
+            Self::TierLarge { bytes, limit } => write!(
+                f,
+                "disk-backed MoE experts: [moe_offload] host_ram_gb asks for {bytes} bytes, and \
+                 the memory limit here (the cgroup's memory.max, else MemTotal) is {limit} with \
+                 {TIER_MARGIN} kept for the runner - lower it"
+            ),
         }
     }
 }
@@ -585,6 +598,57 @@ pub(crate) fn disk_slots(
         return Err(MoeDiskRefusal::Slots { slots, n_active });
     }
     Ok(slots)
+}
+
+/// Host memory a tier leaves for the runner beside it: the disk lane's runner
+/// peaked at 5.3 GiB VmHWM on the 35B, most of it reclaimable GGUF pages.
+pub(crate) const TIER_MARGIN: u64 = 4 << 30;
+
+/// The host tier's bytes for `[moe_offload] host_ram_gb`: none for none, a
+/// refusal under one `record` or within [`TIER_MARGIN`] of the memory `limit`
+/// (when known).
+pub(crate) fn tier_bytes(
+    bytes: u64,
+    record: u64,
+    limit: Option<u64>,
+) -> Result<u64, MoeDiskRefusal> {
+    match limit {
+        _ if bytes == 0 => Ok(0),
+        _ if bytes < record => Err(MoeDiskRefusal::TierSmall { bytes, record }),
+        Some(limit) if bytes > limit.saturating_sub(TIER_MARGIN) => {
+            Err(MoeDiskRefusal::TierLarge { bytes, limit })
+        }
+        _ => Ok(bytes),
+    }
+}
+
+/// The memory this process may use: its cgroup's `memory.max` when that is a
+/// number (`"max"` is no limit), capped by the machine's `total`.
+fn memory_limit(memory_max: Option<&str>, total: Option<u64>) -> Option<u64> {
+    let cgroup = memory_max.and_then(|m| m.trim().parse::<u64>().ok());
+    cgroup.into_iter().chain(total).min()
+}
+
+/// [`memory_limit`] for this process (cgroup v2: `/proc/self/cgroup`'s
+/// `0::<path>` under /sys/fs/cgroup).
+fn host_memory_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let path = cgroups.lines().find_map(|l| l.strip_prefix("0::"));
+    let max =
+        path.and_then(|p| std::fs::read_to_string(format!("/sys/fs/cgroup{p}/memory.max")).ok());
+    memory_limit(max.as_deref(), mem_total())
+}
+
+/// The machine's memory (`MemTotal`), where `/proc/meminfo` says it.
+fn mem_total() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    kib.trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|k| k << 10)
 }
 
 /// One model's disk backing, shared by its MoE layers. Opened at load
@@ -663,9 +727,19 @@ impl MoeDiskBacking {
         let store = DiskExpertStore::open(path, identity, &layouts).map_err(|e| {
             GpuError::Unsupported(format!("disk-backed MoE experts: {}: {e}", path.display()))
         })?;
+        let record = store.staging().0 as u64;
+        let host = tier_bytes(
+            super::moe_offload().disk_host_bytes(),
+            record,
+            host_memory_limit(),
+        )?;
+        let source: Box<dyn ExpertRecordSource> = match host > 0 {
+            true => Box::new(HostTier::new(Box::new(store), host as usize)),
+            false => Box::new(store),
+        };
         Ok(Self {
             layouts,
-            state: Mutex::new(Some(Seat::Open(Box::new(store)))),
+            state: Mutex::new(Some(Seat::Open(source))),
             scratch: Mutex::new(Scratch::default()),
             routing: OnceLock::new(),
         })
@@ -1025,25 +1099,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Drop for MoeDiskBacking {
-    /// The counters at unload, so every run reports them without a probe.
-    /// Settles the staging copies first, so the pinned buffers are freed
-    /// rather than leaked (see [`DiskExperts`]'s teardown).
+    /// Settles the staging copies, so the pinned buffers are freed rather
+    /// than leaked (see [`DiskExperts`]'s teardown).
     fn drop(&mut self) {
         if let Some(Seat::Seated(x)) = &mut *lock(&self.state) {
             let _ = x.settle(&mut EventWaiter);
-        }
-        let s = self.stats();
-        if s.rows > 0 {
-            tracing::info!(
-                rows = s.rows,
-                misses = s.misses,
-                hit_pct = 100.0 * (1.0 - s.misses as f64 / s.rows as f64),
-                read_mib = s.bytes_read >> 20,
-                read_s = s.read_time.as_secs_f64(),
-                staging_waits = s.staging_waits,
-                wait_s = s.wait_time.as_secs_f64(),
-                "disk-backed MoE experts: totals at unload"
-            );
         }
     }
 }
@@ -1086,6 +1146,7 @@ fn broken() -> GpuError {
 #[cfg(test)]
 mod tests {
     use paddock_models::ggml_type::GgmlType;
+    use std::time::Duration;
 
     use std::sync::Arc;
 
@@ -1483,6 +1544,27 @@ mod tests {
             })
         );
         assert!(disk_slots(1 << 30, 0, 8, 256).is_err(), "no price");
+        assert_eq!(tier_bytes(0, 2 << 20, Some(32 << 30)), Ok(0), "no tier");
+        assert_eq!(tier_bytes(16 << 30, 2 << 20, Some(32 << 30)), Ok(16 << 30));
+        assert_eq!(tier_bytes(16 << 30, 2 << 20, None), Ok(16 << 30));
+        let small = MoeDiskRefusal::TierSmall {
+            bytes: 1 << 20,
+            record: 2 << 20,
+        };
+        assert_eq!(tier_bytes(1 << 20, 2 << 20, Some(32 << 30)), Err(small));
+        let large = MoeDiskRefusal::TierLarge {
+            bytes: 29 << 30,
+            limit: 32 << 30,
+        };
+        assert_eq!(tier_bytes(29 << 30, 2 << 20, Some(32 << 30)), Err(large));
+        assert_eq!(tier_bytes(28 << 30, 2 << 20, Some(32 << 30)), Ok(28 << 30));
+        // a cgroup cap under the machine's memory bounds the tier
+        let unit = memory_limit(Some("27917287424\n"), Some(32 << 30));
+        assert_eq!(unit, Some(26 << 30));
+        assert!(tier_bytes(23 << 30, 2 << 20, unit).is_err());
+        assert_eq!(memory_limit(Some("max\n"), Some(32 << 30)), Some(32 << 30));
+        assert_eq!(memory_limit(None, Some(32 << 30)), Some(32 << 30));
+        assert_eq!(memory_limit(Some("max"), None), None);
         for r in [
             MoeDiskRefusal::Quant(GgmlType::Q8_0),
             MoeDiskRefusal::Slots {
@@ -1491,6 +1573,11 @@ mod tests {
             },
             MoeDiskRefusal::Mode("CUDA graph capture"),
             MoeDiskRefusal::NoCache,
+            MoeDiskRefusal::TierSmall {
+                bytes: 1,
+                record: 2,
+            },
+            MoeDiskRefusal::TierLarge { bytes: 2, limit: 1 },
         ] {
             let msg = GpuError::from(r).to_string();
             assert!(msg.starts_with("disk-backed MoE experts"), "{msg}");
@@ -1642,12 +1729,6 @@ mod tests {
         assert!(bad.is_err(), "a seventh stream is refused");
     }
 
-    /// A plan for `layer` as `MoeDiskBacking::plan` makes one, without a
-    /// device: only `fill_wave`'s host half reads it.
-    fn plan_of(sc: &Scratch, layer: usize, n_active: usize) -> (usize, u64, usize) {
-        (layer, sc.generation, n_active)
-    }
-
     #[test]
     fn waves_gather_their_pairs_and_scatter_their_slots() {
         let mut x = experts(2, 2);
@@ -1656,7 +1737,7 @@ mod tests {
         // three tokens at top-2 over four experts and two slots: two waves
         let ids = vec![0, 1, 2, 3, 1, 2];
         assert_eq!(sc.plan(ids.clone(), 2, N_EXPERT, 2).expect("plan"), 2);
-        let (layer, generation, n_active) = plan_of(&sc, 0, 2);
+        let (layer, generation, n_active) = (0, sc.generation, 2);
         for (wave, pairs, tokens) in [
             (0, vec![0, 1, 4], vec![0, 2]),
             (1, vec![2, 3, 5], vec![1, 2]),
@@ -1685,7 +1766,7 @@ mod tests {
         assert!(wide.is_err());
         // one wave: every row's slot, no lists
         sc.plan(vec![1, 2], 2, N_EXPERT, 2).expect("plan");
-        let (layer, generation, n_active) = plan_of(&sc, 0, 2);
+        let (layer, generation, n_active) = (0, sc.generation, 2);
         let single = sc.fill_wave_at(&mut x, &mut dev, layer, n_active, generation, 0);
         assert!(single.expect("fill"));
         dev.flush();
