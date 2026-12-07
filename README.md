@@ -356,12 +356,15 @@ each check covers.
 
 On x86_64-linux the flake builds the manager with the Studio, the runner and the
 CUDA kernel pack as separate packages; none needs a GPU to build. aarch64-linux
-is not declared (untested).
+is not declared (untested). The Rust toolchain is `rust-toolchain.toml`'s stable
+channel as of the pinned rust-overlay, so it can trail the newest stable that
+rustup installs. A release links the pack statically into the runner; the flake
+ships it as a separate `.so`.
 
 ```sh
 nix build .#paddock            # the manager (`paddock`) with the Studio built in; the default
 nix build .#paddock-runner     # the runner; no CUDA toolkit; runs its tests too
-nix build .#paddock-cuda-pack  # the kernel pack, sm_86, sm_100 and sm_120 (the release set)
+nix build .#paddock-cuda-pack  # the kernel pack for sm_86, sm_100 and sm_120 (the release arch set), as a .so
 ```
 
 The runner loads the pack at runtime:

@@ -21,7 +21,12 @@
       pkgs = import nixpkgs {
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
-        config.allowUnfree = true;
+        # Only the CUDA toolkit the kernel pack is compiled with is unfree.
+        config.allowUnfreePredicate =
+          p:
+          builtins.all (
+            l: l == nixpkgs.lib.licenses.nvidiaCuda || l == nixpkgs.lib.licenses.nvidiaCudaRedist
+          ) (nixpkgs.lib.toList (p.meta.license or [ ]));
       };
       inherit (pkgs) lib;
       version = (lib.importTOML ./Cargo.toml).workspace.package.version;
@@ -104,7 +109,12 @@
       # elected reader, and a reference picture kept outside the repository; the
       # third needs the commit stamp, which the sandbox's source (no git) lacks.
       checks.${system} = {
-        fmt = gate "fmt" "cargo fmt --all --check";
+        # rustfmt reads only the sources: no vendored crates, Studio or pdfium.
+        fmt = pkgs.runCommand "paddock-fmt" { nativeBuildInputs = [ support.toolchain ]; } ''
+          cd ${source}
+          HOME=$TMPDIR cargo fmt --all --check
+          touch $out
+        '';
         nixfmt = pkgs.runCommand "paddock-nixfmt" { } ''
           cd ${self}
           HOME=$TMPDIR ${pkgs.nixfmt-tree}/bin/treefmt --ci --no-cache --tree-root .

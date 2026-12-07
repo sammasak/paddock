@@ -17,6 +17,12 @@ assert lib.assertMsg (
   lib.versions.major cudaPackages.cuda_nvcc.version == "13"
 ) "Paddock requires a CUDA 13.x kernel compiler";
 assert lib.assertMsg (cudaArches != [ ]) "cudaArches must name at least one architecture";
+assert lib.assertMsg (lib.all (a: builtins.match "[0-9]+" a != null)
+  cudaArches
+) "cudaArches are bare compute capabilities such as \"120\", not \"sm_120\" or \"12.0\"";
+assert lib.assertMsg (
+  lib.unique cudaArches == cudaArches
+) "cudaArches must not repeat an architecture";
 let
   tag = "sm" + lib.concatStringsSep "-sm" cudaArches;
   pack = "$out/lib/paddock/pd-cuda-${tag}.so";
@@ -51,7 +57,7 @@ stdenv.mkDerivation {
     readelf -h ${pack}
     cuobjdump --list-elf ${pack} > "$TMPDIR/pack-elf"
     ${lib.concatMapStrings (arch: ''
-      grep -E "sm_${arch}([^0-9]|$)" "$TMPDIR/pack-elf"
+      grep -E "sm_${arch}([^0-9a-z]|$)" "$TMPDIR/pack-elf"
     '') cudaArches}
     runHook postInstallCheck
   '';
