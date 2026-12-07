@@ -356,12 +356,15 @@ each check covers.
 
 On x86_64-linux the flake builds the manager with the Studio, the runner and the
 CUDA kernel pack as separate packages; none needs a GPU to build. aarch64-linux
-is not declared (untested).
+is not declared (untested). The Rust toolchain is `rust-toolchain.toml`'s stable
+channel as of the pinned rust-overlay, so it can trail the newest stable that
+rustup installs. A release links the pack statically into the runner; the flake
+ships it as a separate `.so`.
 
 ```sh
 nix build .#paddock            # the manager (`paddock`) with the Studio built in; the default
 nix build .#paddock-runner     # the runner; no CUDA toolkit; runs its tests too
-nix build .#paddock-cuda-pack  # the kernel pack, sm_86, sm_100 and sm_120 (the release set)
+nix build .#paddock-cuda-pack  # the kernel pack for sm_86, sm_100 and sm_120 (the release arch set), as a .so
 ```
 
 The runner loads the pack at runtime:
@@ -382,10 +385,12 @@ nix build --impure --expr \
 
 For development, `nix develop` (the flake) or `devenv shell` (`devenv.nix`)
 gives the pinned Rust toolchain, node and the native build inputs, and `nix
-flake check` runs fmt, clippy and the workspace tests. In devenv, `devenv tasks
-run paddock:fmt` runs one check; the others are `paddock:clippy`,
-`paddock:test`, `paddock:studio`, `paddock:pack` (the kernel pack through the
-flake) and `paddock:pdfium` (the pdfium prebuilt).
+flake check` runs fmt, nixfmt, clippy and the workspace tests. Entering the
+devenv shell stages the pinned pdfium prebuilt at
+`packs/pdfium/linux-x64/libpdfium.a` when it is missing, and keeps a differing
+one. In devenv, `devenv tasks run paddock:fmt` runs one check; the others are
+`paddock:clippy`, `paddock:test`, `paddock:studio` and `paddock:pack` (the
+kernel pack through the flake).
 
 ## Benchmarking
 
