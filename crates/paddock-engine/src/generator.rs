@@ -22,9 +22,12 @@ pub trait Generator: Send {
     }
 
     /// Enable batched decode over up to `max_batch` concurrent sequences, each
-    /// pinned to a KV slot (batch row). Returns the capacity actually enabled;
-    /// the default `Ok(1)` means this backend can't batch and the engine falls
-    /// back to the serial loop.
+    /// pinned to a KV slot (batch row). `Ok(c)` is a built batch lane at width
+    /// `c` (a backend may narrow below `max_batch`, down to 1), and the engine
+    /// serves it through the batched loop at any width; a backend that cannot
+    /// batch returns an error, and the engine runs the serial loop only when
+    /// every width failed. The default `Ok(1)` therefore suits only a backend
+    /// whose batched entry points work at width 1.
     fn enable_batch(&mut self, _max_batch: usize) -> Result<usize, GenError> {
         Ok(1)
     }
@@ -68,7 +71,8 @@ pub trait Generator: Send {
 
     /// One batched decode step: `tokens[i]` at `positions[i]` drives KV slot i.
     /// Returns [rows, vocab] logits (row i = slot i's next-token logits). Only
-    /// valid after `enable_batch` returned > 1.
+    /// valid after `enable_batch` returned `Ok` (a lane of any width, 1
+    /// included).
     fn forward_batch(&mut self, _tokens: &[u32], _positions: &[u32]) -> Result<Vec<f32>, GenError> {
         Err(GenError::Backend("batched decode not supported".into()))
     }
