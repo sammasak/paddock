@@ -31,7 +31,9 @@
       inherit (pkgs) lib;
       version = (lib.importTOML ./Cargo.toml).workspace.package.version;
       # The Nix files do not affect the build; leaving them out keeps the source
-      # hash, and so the packages, unchanged by edits to them.
+      # hash, and so the packages, unchanged by edits to them. The Windows
+      # scripts are checked out with CRLF (.gitattributes) but fetched by rev
+      # with LF; leaving them out gives one hash either way.
       source = lib.cleanSourceWith {
         src = self;
         name = "paddock-source";
@@ -45,7 +47,12 @@
             "flake.lock"
             "nix"
           ])
-          && !(lib.hasPrefix "nix/" relative);
+          && !(lib.hasPrefix "nix/" relative)
+          && !(lib.any (ext: lib.hasSuffix ext relative) [
+            ".ps1"
+            ".cmd"
+            ".bat"
+          ]);
       };
       support = import ./nix/support.nix { inherit pkgs; };
       cudaPackages = import ./nix/cuda-packages.nix { inherit pkgs; };
