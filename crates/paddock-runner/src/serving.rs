@@ -3646,12 +3646,13 @@ projection floors restored (W8_MIN=64, F8_DEC_MIN=8) - planes resident"
                             .into(),
                     );
                 }
-                if disk && mmproj.is_some() {
-                    return Err(
+                if let (true, Some(mp)) = (disk, mmproj) {
+                    return Err(format!(
                         "[moe_offload] artifact: disk-backed experts serve no vision projector \
-                         - drop mmproj or artifact"
-                            .into(),
-                    );
+                         ({}) - set vision = false (or drop mmproj) to serve text only, or drop \
+                         artifact",
+                        mp.display()
+                    ));
                 }
                 let exec = make_exec(pack)?;
                 let mut model = paddock_engine::gpu_model::qwen35::GpuQwen35::load_with(
