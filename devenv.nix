@@ -35,8 +35,8 @@ in
       fi
     '';
 
-  # CONTRIBUTING's checks as `nix flake check` runs them, the kernel pack
-  # (through the flake: the shell has no CUDA toolkit) and the pdfium fetch.
+  # CONTRIBUTING's checks as `nix flake check` runs them and the kernel pack
+  # (through the flake: the shell has no CUDA toolkit).
   tasks = {
     "paddock:fmt".exec = "cargo fmt --all --check";
     "paddock:clippy".exec = "cargo clippy --workspace --all-targets -- -D warnings";

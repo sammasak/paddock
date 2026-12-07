@@ -385,10 +385,10 @@ nix build --impure --expr \
 
 For development, `nix develop` (the flake) or `devenv shell` (`devenv.nix`)
 gives the pinned Rust toolchain, node and the native build inputs, and `nix
-flake check` runs fmt, nixfmt, clippy and the workspace tests. Entering the
-devenv shell stages the pinned pdfium prebuilt at
+flake check` runs fmt, nixfmt, clippy and the workspace tests. On x86_64-linux,
+entering the devenv shell stages the pinned pdfium prebuilt at
 `packs/pdfium/linux-x64/libpdfium.a` when it is missing, and keeps a differing
-one. In devenv, `devenv tasks run paddock:fmt` runs one check; the others are
+one; elsewhere, fetch it with `bash packs/pdfium/fetch.sh`. In devenv, `devenv tasks run paddock:fmt` runs one check; the others are
 `paddock:clippy`, `paddock:test`, `paddock:studio` and `paddock:pack` (the
 kernel pack through the flake).
 
