@@ -17,6 +17,7 @@
 //! plan leaves.
 
 use cudarc::driver::{CudaSlice, DevicePtr};
+use paddock_models::ggml_type::GgmlType;
 
 use super::error::check;
 use super::{GpuError, GpuExecutor, HostMappedKq, RepackedKQ};
@@ -26,12 +27,75 @@ pub const MOE_CACHE_NONE: u32 = u32::MAX;
 
 /// The `[moe_offload]` election, armed once by the runner before any model
 /// loads (families read it at load and at enable_batch) - the same shape as
-/// `kv_tier::pool_tier::set_tier_ram_bytes`. Budgets only: `vram_gb` caps
-/// the slot cache; `None` lets the cache take what the KV plan leaves.
-#[derive(Clone, Copy, Debug, Default)]
+/// `kv_tier::pool_tier::set_tier_ram_bytes`. Budgets only.
+#[derive(Clone, Debug, Default)]
 pub struct MoeOffloadCfg {
-    pub enabled: bool,
-    pub vram_bytes: Option<u64>,
+    pub backing: OffloadBacking,
+}
+
+/// Where the routed experts of a MoE model are served from.
+#[derive(Clone, Debug, Default)]
+pub enum OffloadBacking {
+    /// In VRAM with the rest of the model.
+    #[default]
+    Off,
+    /// In device-mapped host memory behind the VRAM slot cache; `vram_bytes`
+    /// caps the cache, `None` lets it take what the KV plan leaves.
+    HostMapped { vram_bytes: Option<u64> },
+    /// In an expert artifact on disk (`expert_store.rs`), written from the
+    /// GGUF at load when missing, behind the VRAM slot cache, which a launch
+    /// fills from the host (`moe_disk.rs`); `vram_bytes` as above.
+    /// `host_bytes` of hot records are kept in host memory in front of it.
+    Disk {
+        vram_bytes: Option<u64>,
+        artifact: std::path::PathBuf,
+        host_bytes: Option<u64>,
+    },
+}
+
+impl MoeOffloadCfg {
+    /// The k-quant expert planes go to host memory.
+    pub fn host_mapped(&self) -> bool {
+        matches!(self.backing, OffloadBacking::HostMapped { .. })
+    }
+
+    /// The slot cache's byte cap, when one is set.
+    pub fn vram_bytes(&self) -> Option<u64> {
+        match self.backing {
+            OffloadBacking::Off => None,
+            OffloadBacking::HostMapped { vram_bytes } | OffloadBacking::Disk { vram_bytes, .. } => {
+                vram_bytes
+            }
+        }
+    }
+
+    /// Bytes of hot expert records the disk backing keeps in host memory.
+    pub fn disk_host_bytes(&self) -> u64 {
+        match self.backing {
+            OffloadBacking::Disk { host_bytes, .. } => host_bytes.unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The expert artifact, when the experts are served from disk.
+    pub fn disk_artifact(&self) -> Option<&std::path::Path> {
+        match &self.backing {
+            OffloadBacking::Disk { artifact, .. } => Some(artifact),
+            _ => None,
+        }
+    }
+
+    /// The armed config under the `PADDOCK_MOE_HOST` development switch,
+    /// which turns host mapping on without a config file and keeps an armed
+    /// cap.
+    fn with_dev_host(self, dev_host: bool) -> Self {
+        match self.backing {
+            OffloadBacking::Off if dev_host => Self {
+                backing: OffloadBacking::HostMapped { vram_bytes: None },
+            },
+            _ => self,
+        }
+    }
 }
 
 static MOE_OFFLOAD: std::sync::OnceLock<MoeOffloadCfg> = std::sync::OnceLock::new();
@@ -43,11 +107,11 @@ pub fn set_moe_offload(cfg: MoeOffloadCfg) {
 /// The armed config; `PADDOCK_MOE_HOST=1` is the development switch that
 /// enables it without a config file (tests, bring-up).
 pub fn moe_offload() -> MoeOffloadCfg {
-    let mut c = MOE_OFFLOAD.get().copied().unwrap_or_default();
-    if paddock_models::dev_var_os!("PADDOCK_MOE_HOST").is_some() {
-        c.enabled = true;
-    }
-    c
+    MOE_OFFLOAD
+        .get()
+        .cloned()
+        .unwrap_or_default()
+        .with_dev_host(paddock_models::dev_var_os!("PADDOCK_MOE_HOST").is_some())
 }
 
 /// `PADDOCK_MOE_CACHE_SLOTS=<n>`: development pin for the per-layer slot
@@ -57,6 +121,140 @@ pub fn moe_cache_slots_pin() -> Option<usize> {
     paddock_models::dev_var!("PADDOCK_MOE_CACHE_SLOTS")
         .ok()
         .and_then(|v| v.parse().ok())
+}
+
+/// One repacked k-quant expert plane by geometry alone: `[in, out,
+/// n_expert]` dims, the quant type and one expert's stride in the data and
+/// scale streams. It holds no bytes and no address, so a slot plane can be
+/// sized from it whatever backs the experts.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ExpertPlaneLayout {
+    dims: Vec<usize>,
+    ty: GgmlType,
+    data_per_expert: usize,
+    scales_per_expert: usize,
+}
+
+impl ExpertPlaneLayout {
+    pub(super) fn new(
+        dims: &[usize],
+        ty: GgmlType,
+        data_bytes: usize,
+        scales_bytes: usize,
+    ) -> Result<Self, GpuError> {
+        let [_, _, n_expert] = *dims else {
+            return Err(GpuError::Driver(format!(
+                "expert cache: plane dims {dims:?} are not [in, out, n_expert]"
+            )));
+        };
+        if n_expert == 0
+            || !data_bytes.is_multiple_of(n_expert)
+            || !scales_bytes.is_multiple_of(n_expert)
+        {
+            return Err(GpuError::Driver(
+                "expert cache: plane bytes are not a whole number of experts".into(),
+            ));
+        }
+        Ok(Self {
+            dims: dims.to_vec(),
+            ty,
+            data_per_expert: data_bytes / n_expert,
+            scales_per_expert: scales_bytes / n_expert,
+        })
+    }
+
+    fn from_host(p: &HostMappedKq) -> Result<Self, GpuError> {
+        Self::new(&p.dims, p.ty, p.data.len(), p.scales.len())
+    }
+
+    /// Type, dims, and one expert's data and scale bytes.
+    pub(super) fn parts(&self) -> (GgmlType, &[usize], usize, usize) {
+        (
+            self.ty,
+            &self.dims,
+            self.data_per_expert,
+            self.scales_per_expert,
+        )
+    }
+}
+
+/// One layer's gate/up/down expert planes. An expert record is six
+/// sections in fill-descriptor order (gate data, gate scales, up data, up
+/// scales, down data, down scales); expert `e` of section `k` starts
+/// `e * strides()[k]` into that section's stream, in the source and in the
+/// slot planes alike.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ExpertLayerLayout {
+    n_expert: usize,
+    planes: [ExpertPlaneLayout; 3],
+}
+
+impl ExpertLayerLayout {
+    pub(super) fn new(planes: [ExpertPlaneLayout; 3]) -> Result<Self, GpuError> {
+        let [g, u, d] = planes.each_ref().map(|p| p.dims[2]);
+        if u != g || d != g {
+            return Err(GpuError::Driver(format!(
+                "expert cache: gate {g}, up {u}, down {d} experts disagree"
+            )));
+        }
+        Ok(Self {
+            n_expert: g,
+            planes,
+        })
+    }
+
+    fn from_host(
+        gate: &HostMappedKq,
+        up: &HostMappedKq,
+        down: &HostMappedKq,
+    ) -> Result<Self, GpuError> {
+        Self::new([
+            ExpertPlaneLayout::from_host(gate)?,
+            ExpertPlaneLayout::from_host(up)?,
+            ExpertPlaneLayout::from_host(down)?,
+        ])
+    }
+
+    pub(super) fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    pub(super) fn planes(&self) -> &[ExpertPlaneLayout; 3] {
+        &self.planes
+    }
+
+    /// Bytes one expert takes in each of the six sections.
+    pub(super) fn strides(&self) -> [u64; 6] {
+        let mut s = [0u64; 6];
+        for (i, p) in self.planes.iter().enumerate() {
+            s[2 * i] = p.data_per_expert as u64;
+            s[2 * i + 1] = p.scales_per_expert as u64;
+        }
+        s
+    }
+}
+
+/// Where a fill reads experts from: the device address of each of the six
+/// sections' expert 0, in [`ExpertLayerLayout`] order.
+struct ExpertFillSource([u64; 6]);
+
+impl ExpertFillSource {
+    /// The host-mapped mirrors, read zero-copy over PCIe.
+    fn host_mapped(
+        exec: &GpuExecutor,
+        gate: &HostMappedKq,
+        up: &HostMappedKq,
+        down: &HostMappedKq,
+    ) -> Self {
+        let mut src = [0u64; 6];
+        for (i, p) in [gate, up, down].into_iter().enumerate() {
+            let (sp, _g1) = p.data.device_ptr(&exec.stream);
+            let (ssp, _g2) = p.scales.device_ptr(&exec.stream);
+            src[2 * i] = sp;
+            src[2 * i + 1] = ssp;
+        }
+        Self(src)
+    }
 }
 
 pub struct ExpertCache {
@@ -99,7 +297,12 @@ pub struct ExpertCache {
     n_rows_w: CudaSlice<u32>,
     /// Fill descriptors: mirror sources, slot destinations, bytes per expert -
     /// gate data, gate scales, up data, up scales, down data, down scales.
-    src: [u64; 6],
+    /// No sources on a disk-backed cache: its misses arrive through
+    /// [`CacheCopier`], never the fill kernel.
+    src: Option<[u64; 6]>,
+    /// The disk backing's layer this cache was seated for; `None` on the
+    /// host-mapped path.
+    disk_layer: Option<usize>,
     dst: [u64; 6],
     bytes: [u64; 6],
 }
@@ -146,6 +349,10 @@ impl ExpertCache {
             + self.down.scales.len()) as u64
     }
 
+    pub(super) fn disk_layer(&self) -> Option<usize> {
+        self.disk_layer
+    }
+
     /// Bytes one slot (one expert across the three planes) costs, from the
     /// mirrors' per-expert strides.
     pub fn slot_bytes(gate: &HostMappedKq, up: &HostMappedKq, down: &HostMappedKq) -> u64 {
@@ -178,39 +385,53 @@ impl GpuExecutor {
         slots: usize,
         max_rows: usize,
     ) -> Result<ExpertCache, GpuError> {
-        let n_expert = gate.dims[2];
-        if slots == 0 || slots > n_expert || up.dims[2] != n_expert || down.dims[2] != n_expert {
+        let layout = ExpertLayerLayout::from_host(gate, up, down)?;
+        let src = ExpertFillSource::host_mapped(self, gate, up, down);
+        self.new_expert_cache_from_layout(&layout, Some(src), slots, max_rows)
+    }
+
+    /// A `slots`-expert cache for MoE layer `layer` whose misses the disk
+    /// backing copies in from the host (`moe_disk.rs`): the same slot
+    /// planes, no fill sources.
+    pub(super) fn new_expert_cache_for_disk(
+        &self,
+        layout: &ExpertLayerLayout,
+        layer: usize,
+        slots: usize,
+        max_rows: usize,
+    ) -> Result<ExpertCache, GpuError> {
+        let mut c = self.new_expert_cache_from_layout(layout, None, slots, max_rows)?;
+        c.disk_layer = Some(layer);
+        Ok(c)
+    }
+
+    /// The cache itself needs only the layer's layout and where misses
+    /// are filled from; the slot planes and fill descriptors follow.
+    fn new_expert_cache_from_layout(
+        &self,
+        layout: &ExpertLayerLayout,
+        src: Option<ExpertFillSource>,
+        slots: usize,
+        max_rows: usize,
+    ) -> Result<ExpertCache, GpuError> {
+        let n_expert = layout.n_expert;
+        if slots == 0 || slots > n_expert {
             return Err(GpuError::Driver(format!(
-                "expert cache: {slots} slots over {n_expert} experts (up {}, down {})",
-                up.dims[2], down.dims[2]
+                "expert cache: {slots} slots over {n_expert} experts"
             )));
         }
-        let mut src = [0u64; 6];
+        let bytes = layout.strides();
         let mut dst = [0u64; 6];
-        let mut bytes = [0u64; 6];
         let mut planes = Vec::with_capacity(3);
-        for (i, p) in [gate, up, down].into_iter().enumerate() {
-            let per_data = p.data.len() / n_expert;
-            let per_scales = p.scales.len() / n_expert;
-            if per_data * n_expert != p.data.len() || per_scales * n_expert != p.scales.len() {
-                return Err(GpuError::Driver(
-                    "expert cache: plane bytes are not a whole number of experts".into(),
-                ));
-            }
-            let data = self.alloc_u8(per_data * slots)?;
-            let scales = self.alloc_u8(per_scales * slots)?;
+        for (i, p) in layout.planes.iter().enumerate() {
+            let data = self.alloc_u8(p.data_per_expert * slots)?;
+            let scales = self.alloc_u8(p.scales_per_expert * slots)?;
             {
-                let (sp, _g1) = p.data.device_ptr(&self.stream);
-                let (ssp, _g2) = p.scales.device_ptr(&self.stream);
                 let (dp, _g3) = data.device_ptr(&self.stream);
                 let (dsp, _g4) = scales.device_ptr(&self.stream);
-                src[2 * i] = sp;
-                src[2 * i + 1] = ssp;
                 dst[2 * i] = dp;
                 dst[2 * i + 1] = dsp;
             }
-            bytes[2 * i] = per_data as u64;
-            bytes[2 * i + 1] = per_scales as u64;
             let mut dims = p.dims.clone();
             dims[2] = slots;
             planes.push(RepackedKQ {
@@ -249,7 +470,8 @@ impl GpuExecutor {
             n_pairs_w: self.to_device_u32(&[0u32])?,
             rows_w: self.to_device_u32(&vec![0u32; max_rows])?,
             n_rows_w: self.to_device_u32(&[0u32])?,
-            src,
+            src: src.map(|s| s.0),
+            disk_layer: None,
             dst,
             bytes,
         })
@@ -425,6 +647,9 @@ impl GpuExecutor {
             .kernels
             .moe_cache_fill
             .ok_or(GpuError::MissingOp("moe_cache_fill"))?;
+        let src = c.src.as_ref().ok_or_else(|| {
+            GpuError::Driver("expert cache: a disk-backed cache has no device fill sources".into())
+        })?;
         let (jb, _g1) = c.jobs.device_ptr(&self.stream);
         let (nj, _g2) = c.n_jobs.device_ptr(&self.stream);
         // SAFETY: pack ABI v1 contract; src/dst/bytes are host arrays the
@@ -434,11 +659,111 @@ impl GpuExecutor {
                 jb as *const _,
                 nj as *const _,
                 rows as u32,
-                c.src.as_ptr() as *const _,
+                src.as_ptr() as *const _,
                 c.dst.as_ptr() as *const _,
                 c.bytes.as_ptr() as *const _,
                 self.stream_ptr(),
             )
         })
+    }
+}
+
+/// The disk backing's device half (`moe_disk::SlotCopier`) for one layer's
+/// cache: host-to-device copies into the slot planes on the engine stream,
+/// so the expert kernels launched after them see the bytes.
+pub(super) struct CacheCopier<'a> {
+    pub(super) exec: &'a GpuExecutor,
+    pub(super) cache: &'a ExpertCache,
+}
+
+impl super::moe_disk::SlotCopier for CacheCopier<'_> {
+    type Mark = cudarc::driver::CudaEvent;
+
+    unsafe fn enqueue(&mut self, stream: usize, slot: u32, src: &[u8]) -> Result<(), GpuError> {
+        let c = self.cache;
+        if stream >= 6 || slot as usize >= c.slots || src.len() as u64 != c.bytes[stream] {
+            return Err(GpuError::Driver(format!(
+                "expert cache: copy of {} bytes into stream {stream} slot {slot} of {}",
+                src.len(),
+                c.slots
+            )));
+        }
+        let dst = c.dst[stream] + u64::from(slot) * c.bytes[stream];
+        // SAFETY: `dst..dst + len` lies inside the slot plane (checked
+        // above); the caller keeps `src` alive and unmodified until a wait
+        // on a later mark returns Ok (the trait's contract).
+        unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.exec.stream.cu_stream()) }
+            .map_err(super::error::from_driver)
+    }
+
+    fn mark(&mut self) -> Result<Self::Mark, GpuError> {
+        self.exec.record_event()
+    }
+
+    fn wait(&mut self, mark: &Self::Mark) -> Result<(), GpuError> {
+        mark.synchronize().map_err(super::error::from_driver)
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn plane(n_expert: usize, data: usize, scales: usize) -> ExpertPlaneLayout {
+        ExpertPlaneLayout::new(&[256, 640, n_expert], GgmlType::Q4K, data, scales)
+            .expect("test plane is a whole number of experts")
+    }
+
+    #[test]
+    fn plane_layout_strides_are_bytes_per_expert() {
+        let p = plane(8, 4096, 768);
+        assert_eq!(p.dims, vec![256, 640, 8]);
+        assert_eq!(p.data_per_expert, 512);
+        assert_eq!(p.scales_per_expert, 96);
+    }
+
+    #[test]
+    fn plane_layout_rejects_bad_geometry_and_partial_experts() {
+        for (dims, data, scales) in [
+            (&[256, 640][..], 4096, 768),
+            (&[256, 640, 8, 1][..], 4096, 768),
+            (&[256, 640, 0][..], 4096, 768),
+            (&[256, 640, 8][..], 4097, 768),
+            (&[256, 640, 8][..], 4096, 769),
+        ] {
+            assert!(ExpertPlaneLayout::new(dims, GgmlType::Q4K, data, scales).is_err());
+        }
+    }
+
+    #[test]
+    fn layer_layout_strides_follow_fill_descriptor_order() {
+        let l = ExpertLayerLayout::new([
+            plane(8, 4096, 768),
+            plane(8, 8192, 1536),
+            plane(8, 2048, 384),
+        ])
+        .expect("planes agree on n_expert");
+        assert_eq!(l.n_expert, 8);
+        assert_eq!(l.strides(), [512, 96, 1024, 192, 256, 48]);
+    }
+
+    #[test]
+    fn layer_layout_rejects_disagreeing_expert_counts() {
+        assert!(
+            ExpertLayerLayout::new([
+                plane(8, 4096, 768),
+                plane(4, 4096, 768),
+                plane(8, 4096, 768)
+            ])
+            .is_err()
+        );
+        assert!(
+            ExpertLayerLayout::new([
+                plane(8, 4096, 768),
+                plane(8, 4096, 768),
+                plane(16, 4096, 768)
+            ])
+            .is_err()
+        );
     }
 }
