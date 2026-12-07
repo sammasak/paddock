@@ -612,6 +612,16 @@ impl Config {
                 );
             }
         }
+        if mo
+            .artifact
+            .as_ref()
+            .is_some_and(|a| a.as_os_str().is_empty())
+        {
+            return Err(
+                "[moe_offload] artifact is empty: set it to the expert artifact's path, or drop it"
+                    .into(),
+            );
+        }
         match (mo.enabled, mo.vram_gb) {
             (true, _) if self.device == "metal" => {
                 Err("[moe_offload] enabled: Metal MoE expert offload is not implemented".into())
@@ -1064,6 +1074,28 @@ mod tests {
             "{e}"
         );
         assert_eq!(moe("device = \"metal\"\n"), Ok(ExpertBacking::Resident));
+    }
+
+    #[test]
+    fn moe_offload_input_shapes() {
+        assert_eq!(moe("[moe_offload]\n"), Ok(ExpertBacking::Resident));
+        assert!(toml::from_str::<Config>("[moe_offload]\nvram_gb = \"4\"\n").is_err());
+        assert!(toml::from_str::<Config>("[moe_offload]\nartifact = 1\n").is_err());
+        let e = moe("max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"\"\n").unwrap_err();
+        assert!(
+            e.contains("[moe_offload] artifact") && e.contains("empty"),
+            "{e}"
+        );
+        let tiny = moe("[moe_offload]\nenabled = true\nvram_gb = 5e-324\n").expect("tiny");
+        assert_eq!(tiny.engine_cfg().vram_bytes(), Some(0));
+        let huge = moe("[moe_offload]\nenabled = true\nvram_gb = 1.7976931348623157e308\n");
+        assert_eq!(
+            huge.expect("huge").engine_cfg().vram_bytes(),
+            Some(u64::MAX)
+        );
+        let nl = moe("max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"/a\\nb\"\n");
+        let cfg = nl.expect("newline path").engine_cfg();
+        assert_eq!(cfg.disk_artifact(), Some(std::path::Path::new("/a\nb")));
     }
 
     #[test]
