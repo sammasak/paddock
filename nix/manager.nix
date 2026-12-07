@@ -10,15 +10,7 @@
 rustPlatform.buildRustPackage {
   pname = "paddock";
   inherit version src;
-  cargoLock = {
-    lockFile = ../Cargo.lock;
-    outputHashes = {
-      "rav1d-1.1.0" = "sha256-HTucSd0i+OVMHSBce6LoxjxpwaUSB0CaXan6Ik8qYQU=";
-      "scriptor-crdt-0.1.0" = "sha256-zztBhts1nt3GL0+2hJQ1uJe+GioO6oxKE4ByLDRVT5I=";
-      "truespar-siftx-0.1.0" = "sha256-ELVOece+gfmJ6R3Ug+mtM666Wy0YU99oih8KPCSu1iI=";
-    };
-  };
-  inherit (support) nativeBuildInputs;
+  inherit (support) cargoLock nativeBuildInputs;
   # rust-embed takes the Studio from static/, which `npm run build` fills.
   postPatch = ''
     mkdir -p crates/paddock-manager/static
