@@ -589,8 +589,10 @@ impl Config {
     /// ignored or contradicts another.
     pub fn expert_offload(&self) -> Result<ExpertBacking, String> {
         let mo = &self.moe_offload;
+        // at least one byte once `engine_cfg` converts it
+        let sized = |g: f64| g.is_finite() && g * (1u64 << 30) as f64 >= 1.0;
         if let Some(g) = mo.vram_gb
-            && !(g.is_finite() && g > 0.0)
+            && !sized(g)
         {
             return Err(format!(
                 "[moe_offload] vram_gb = {g} is not a positive number of GiB: set it above 0, or \
@@ -598,7 +600,7 @@ impl Config {
             ));
         }
         if let Some(g) = mo.host_ram_gb {
-            if !(g.is_finite() && g > 0.0) {
+            if !sized(g) {
                 return Err(format!(
                     "[moe_offload] host_ram_gb = {g} is not a positive number of GiB: set it \
                      above 0, or drop it to read every expert miss from the artifact"
@@ -615,7 +617,7 @@ impl Config {
         if mo
             .artifact
             .as_ref()
-            .is_some_and(|a| a.as_os_str().is_empty())
+            .is_some_and(|a| a.as_os_str().to_str().is_some_and(|a| a.trim().is_empty()))
         {
             return Err(
                 "[moe_offload] artifact is empty: set it to the expert artifact's path, or drop it"
@@ -1081,13 +1083,23 @@ mod tests {
         assert_eq!(moe("[moe_offload]\n"), Ok(ExpertBacking::Resident));
         assert!(toml::from_str::<Config>("[moe_offload]\nvram_gb = \"4\"\n").is_err());
         assert!(toml::from_str::<Config>("[moe_offload]\nartifact = 1\n").is_err());
-        let e = moe("max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"\"\n").unwrap_err();
-        assert!(
-            e.contains("[moe_offload] artifact") && e.contains("empty"),
-            "{e}"
-        );
-        let tiny = moe("[moe_offload]\nenabled = true\nvram_gb = 5e-324\n").expect("tiny");
-        assert_eq!(tiny.engine_cfg().vram_bytes(), Some(0));
+        for a in ["", " \\t"] {
+            let e = moe(&format!(
+                "max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"{a}\"\n"
+            ))
+            .unwrap_err();
+            assert!(
+                e.contains("[moe_offload] artifact") && e.contains("empty"),
+                "{a:?}: {e}"
+            );
+        }
+        let e = moe("[moe_offload]\nenabled = true\nvram_gb = 5e-324\n").unwrap_err();
+        assert!(e.contains("vram_gb"), "{e}");
+        let disk = "max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"/x\"\n";
+        let e = moe(&format!("{disk}host_ram_gb = 1e-10\n")).unwrap_err();
+        assert!(e.contains("host_ram_gb"), "{e}");
+        let one = moe("[moe_offload]\nenabled = true\nvram_gb = 9.313225746154785e-10\n");
+        assert_eq!(one.expect("one byte").engine_cfg().vram_bytes(), Some(1));
         let huge = moe("[moe_offload]\nenabled = true\nvram_gb = 1.7976931348623157e308\n");
         assert_eq!(
             huge.expect("huge").engine_cfg().vram_bytes(),
