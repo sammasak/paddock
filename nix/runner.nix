@@ -25,10 +25,8 @@ rustPlatform.buildRustPackage {
     "-p"
     "paddock-runner"
   ];
-  cargoTestFlags = [
-    "-p"
-    "paddock-runner"
-  ];
+  # The tests run in the flake's `test` check, not in the package a host builds.
+  doCheck = false;
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck

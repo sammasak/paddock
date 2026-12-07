@@ -1,6 +1,5 @@
 {
   lib,
-  cacert,
   rustPlatform,
   support,
   studio,
@@ -28,16 +27,8 @@ rustPlatform.buildRustPackage {
     "-p"
     "paddock-manager"
   ];
-  cargoTestFlags = [
-    "-p"
-    "paddock-manager"
-  ];
-  # The tests build HTTP clients, which load the system CA store; the sandbox
-  # has none.
-  nativeCheckInputs = [ cacert ];
-  preCheck = ''
-    export SSL_CERT_FILE=${cacert}/etc/ssl/certs/ca-bundle.crt
-  '';
+  # The tests run in the flake's `test` check, not in the package a host builds.
+  doCheck = false;
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
