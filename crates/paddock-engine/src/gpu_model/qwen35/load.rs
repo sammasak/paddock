@@ -821,7 +821,8 @@ impl GpuQwen35 {
                     &exec, map, &names, path,
                 )?))
             }
-            _ => None,
+            Some(_) => return Err(GpuModelError::Config(MoeDiskRefusal::Dense.to_string())),
+            None => None,
         };
         // FFN REPLACE precondition, hoisted above the backbone loop so the
         // Q8_0 source can be dropped in the same iteration that builds its

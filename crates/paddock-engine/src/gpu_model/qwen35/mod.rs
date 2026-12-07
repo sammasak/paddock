@@ -1418,6 +1418,18 @@ impl GpuQwen35 {
         self.moe_disk.as_ref().map(|b| b.stats())
     }
 
+    /// Refuse `what` when the experts are disk-backed (see `MoeDiskRefusal`).
+    /// A config error, so serving startup fails with the reason instead of
+    /// falling back to a lane that cannot serve either.
+    pub(super) fn refuse_on_disk(&self, what: &'static str) -> Result<(), GpuModelError> {
+        match self.moe_disk {
+            Some(_) => Err(GpuModelError::Config(
+                crate::gpu::MoeDiskRefusal::Mode(what).to_string(),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// True when any layer serves its experts through the offload slot cache.
     pub fn moe_cache_active(&self) -> bool {
         self.layers

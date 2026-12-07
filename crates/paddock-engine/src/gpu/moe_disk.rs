@@ -535,6 +535,8 @@ pub(crate) enum MoeDiskRefusal {
     Mode(&'static str),
     /// A forward ran before the slot caches were seated.
     NoCache,
+    /// The model has no routed experts to serve from the artifact.
+    Dense,
     /// The host tier holds less than one expert record.
     TierSmall { bytes: u64, record: u64 },
     /// The host tier leaves less than [`TIER_MARGIN`] of the memory limit.
@@ -563,6 +565,11 @@ impl std::fmt::Display for MoeDiskRefusal {
             Self::NoCache => write!(
                 f,
                 "disk-backed MoE experts need their slot caches seated before the first forward"
+            ),
+            Self::Dense => write!(
+                f,
+                "[moe_offload] artifact is set, but this model has no routed experts to serve \
+                 from disk - drop artifact"
             ),
             Self::TierSmall { bytes, record } => write!(
                 f,

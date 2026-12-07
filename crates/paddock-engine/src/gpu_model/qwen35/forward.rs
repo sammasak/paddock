@@ -264,6 +264,7 @@ impl GpuQwen35 {
     /// graph to run this first token. Invalidated (recaptured) after `reset` or any
     /// scratch reallocation, since those move the buffer addresses the graph baked in.
     fn capture_graph(&mut self) -> Result<(), GpuModelError> {
+        self.refuse_on_disk("CUDA graph capture")?;
         let exec = self.exec.clone();
         // Quiesce the stream so no in-flight work is folded into the capture.
         exec.stream
@@ -289,6 +290,7 @@ impl GpuQwen35 {
     /// `d_out[d_step++]`, and advances `d_pos`/`d_mrope`, so the host can replay it
     /// back-to-back with zero per-token round-trip.
     pub(super) fn capture_graph_gen(&mut self) -> Result<(), GpuModelError> {
+        self.refuse_on_disk("CUDA graph capture")?;
         let exec = self.exec.clone();
         exec.stream
             .synchronize()
@@ -448,6 +450,7 @@ impl GpuQwen35 {
     /// length (the launch grids bake in t_len). Same contract as
     /// `capture_graph`: the capture only records, the caller launches.
     fn capture_prefill_graph(&mut self, t_len: usize) -> Result<(), GpuModelError> {
+        self.refuse_on_disk("CUDA graph capture")?;
         let exec = self.exec.clone();
         exec.stream
             .synchronize()
@@ -2122,6 +2125,7 @@ impl GpuQwen35 {
         iters: usize,
     ) -> Result<f64, GpuModelError> {
         assert!(!prompt.is_empty(), "empty prompt");
+        self.refuse_on_disk("bench_decode_ms (CUDA graph replay)")?;
         self.reset();
         for &t in prompt {
             self.step(t)?; // prefill: captures the base graph + fills state
