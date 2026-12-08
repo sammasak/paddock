@@ -2745,4 +2745,353 @@ impl GpuExecutor {
             )
         })
     }
+
+    /// True when the pack carries the expert-major twins of the token-batched
+    /// Q8_0 pair (slots 1050-1051).
+    pub fn has_q8_moe_xm(&self) -> bool {
+        self.kernels.q8_0_moe_gate_up_xm.is_some() && self.kernels.q8_0_moe_down_xm.is_some()
+    }
+
+    /// The expert-major twin of [`Self::q8_0_moe_gate_up`] (slot 1050): the
+    /// same `out` [rows * n_active, ff], every pair's value bit-identical, but
+    /// over `moe_align_bm`'s blocks of `bm` pairs so each expert's rows are
+    /// read once a block instead of once a pair. `geglu` picks the gemma4
+    /// activation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_gate_up_xm(
+        &self,
+        gate: &RepackedQ8,
+        up: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        sorted_slot: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        xq: &CudaSlice<i8>,
+        xs: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n_active: usize,
+        bm: usize,
+        max_blocks: usize,
+        geglu: bool,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_gate_up_xm
+            .ok_or(GpuError::MissingOp("q8_0_moe_gate_up_xm"))?;
+        let (in_dim, ff) = (gate.dims[0], gate.dims[1]);
+        let (gd, _g1) = gate.data.device_ptr(&self.stream);
+        let (gs, _g2) = gate.scale.device_ptr(&self.stream);
+        let (ud, _g3) = up.data.device_ptr(&self.stream);
+        let (us, _g4) = up.scale.device_ptr(&self.stream);
+        let (rp, _g5) = sorted_row.device_ptr(&self.stream);
+        let (sp, _g6) = sorted_slot.device_ptr(&self.stream);
+        let (bp, _g7) = block_expert.device_ptr(&self.stream);
+        let (xp, _g8) = xq.device_ptr(&self.stream);
+        let (cp, _g9) = xs.device_ptr(&self.stream);
+        let (op, _g10) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1050); the sorted arrays hold
+        // max_blocks * bm entries, out every (row, slot) the routing names
+        check(unsafe {
+            f(
+                gd as *const _,
+                gs as *const _,
+                ud as *const _,
+                us as *const _,
+                rp as *const _,
+                sp as *const _,
+                bp as *const _,
+                xp as *const _,
+                cp as *const _,
+                op as *mut _,
+                in_dim as u32,
+                ff as u32,
+                n_active as u32,
+                bm as u32,
+                max_blocks as u32,
+                u32::from(geglu),
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// The expert-major twin of [`Self::q8_0_moe_down`] (slot 1051): per-pair
+    /// partials `part` [rows * n_active, embd] (the topk weight applied the
+    /// token-batched way), folded into the token rows by
+    /// [`Self::moe_slot_combine`] / its init variant in fixed slot order - the
+    /// token-batched down's own fold. `bm` <= 16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_down_xm(
+        &self,
+        down: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        sorted_slot: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        topk_w: &CudaSlice<f32>,
+        fq: &CudaSlice<i8>,
+        fs: &CudaSlice<f32>,
+        part: &mut CudaSlice<f32>,
+        n_active: usize,
+        bm: usize,
+        max_blocks: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_down_xm
+            .ok_or(GpuError::MissingOp("q8_0_moe_down_xm"))?;
+        let (ff, embd) = (down.dims[0], down.dims[1]);
+        let (dd, _g1) = down.data.device_ptr(&self.stream);
+        let (ds, _g2) = down.scale.device_ptr(&self.stream);
+        let (rp, _g3) = sorted_row.device_ptr(&self.stream);
+        let (sp, _g4) = sorted_slot.device_ptr(&self.stream);
+        let (bp, _g5) = block_expert.device_ptr(&self.stream);
+        let (wp, _g6) = topk_w.device_ptr(&self.stream);
+        let (qp, _g7) = fq.device_ptr(&self.stream);
+        let (cp, _g8) = fs.device_ptr(&self.stream);
+        let (pp, _g9) = part.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1051)
+        check(unsafe {
+            f(
+                dd as *const _,
+                ds as *const _,
+                rp as *const _,
+                sp as *const _,
+                bp as *const _,
+                wp as *const _,
+                qp as *const _,
+                cp as *const _,
+                pp as *mut _,
+                ff as u32,
+                embd as u32,
+                n_active as u32,
+                bm as u32,
+                max_blocks as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// True when the pack carries the mmq-tile prefill pair (slots 1053-1054).
+    pub fn has_q8_moe_pm(&self) -> bool {
+        self.kernels.q8_0_moe_gate_up_pm.is_some() && self.kernels.q8_0_moe_down_pm.is_some()
+    }
+
+    /// The sorted Q8_0 gate|up at prefill widths on the dense mmq tile (slot
+    /// 1053): moe_align_bm's 128-row blocks (`n_blocks` of them) gathered from
+    /// `yq` (`quantize_q8_mmq` of the walk's `tok_pad`-padded rows), the GLU
+    /// output quantized into `yo` - the down's input in the mmq layout,
+    /// `[ff / 128][n_blocks * 128]` records of 144 B. `geglu` picks the
+    /// gemma4 activation. Every value the q8 prefill pair's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_gate_up_pm(
+        &self,
+        gate: &RepackedQ8,
+        up: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        yq: &CudaSlice<u8>,
+        yo: &mut CudaSlice<u8>,
+        tok_pad: usize,
+        n_blocks: usize,
+        geglu: bool,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_gate_up_pm
+            .ok_or(GpuError::MissingOp("q8_0_moe_gate_up_pm"))?;
+        let (in_dim, ff) = (gate.dims[0], gate.dims[1]);
+        let (gd, _g1) = gate.data.device_ptr(&self.stream);
+        let (gs, _g2) = gate.scale.device_ptr(&self.stream);
+        let (ud, _g3) = up.data.device_ptr(&self.stream);
+        let (us, _g4) = up.scale.device_ptr(&self.stream);
+        let (rp, _g5) = sorted_row.device_ptr(&self.stream);
+        let (bp, _g6) = block_expert.device_ptr(&self.stream);
+        let (qp, _g7) = yq.device_ptr(&self.stream);
+        let (op, _g8) = yo.device_ptr_mut(&self.stream);
+        // PD_ACT_GELU 0, PD_ACT_SILU 1
+        let act = if geglu { 0u32 } else { 1u32 };
+        // SAFETY: ABI contract (slot 1053)
+        check(unsafe {
+            f(
+                gd as *const _,
+                gs as *const _,
+                ud as *const _,
+                us as *const _,
+                rp as *const _,
+                bp as *const _,
+                qp as *const _,
+                op as *mut _,
+                in_dim as u32,
+                ff as u32,
+                tok_pad as u32,
+                n_blocks as u32,
+                act,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Its down over the same blocks (slot 1054): `yo` in, top-k-weighted
+    /// per-pair partials out, as `q8_0_moe_down_mma` leaves them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_down_pm(
+        &self,
+        down: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        sorted_slot: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        topk_w: &CudaSlice<f32>,
+        yo: &CudaSlice<u8>,
+        part: &mut CudaSlice<f32>,
+        n_active: usize,
+        n_blocks: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_down_pm
+            .ok_or(GpuError::MissingOp("q8_0_moe_down_pm"))?;
+        self.q8_moe_down_pm_call(
+            f,
+            down,
+            sorted_row,
+            sorted_slot,
+            block_expert,
+            topk_w,
+            yo,
+            part,
+            n_active,
+            n_blocks,
+        )
+    }
+
+    /// True when the pack carries the f16-partials MoE tail (slots
+    /// 1073-1074).
+    pub fn has_q8_moe_tail_h16(&self) -> bool {
+        self.kernels.q8_0_moe_down_pm_h16.is_some()
+            && self.kernels.moe_slot_combine_gated_h16.is_some()
+    }
+
+    /// [`Self::q8_0_moe_down_pm`] storing f16 partials (slot 1073), packed
+    /// into the first half of the f32 partial plane's bytes - fold them with
+    /// [`Self::moe_slot_combine_gated_h16`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_down_pm_h16(
+        &self,
+        down: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        sorted_slot: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        topk_w: &CudaSlice<f32>,
+        yo: &CudaSlice<u8>,
+        part: &mut CudaSlice<f32>,
+        n_active: usize,
+        n_blocks: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_down_pm_h16
+            .ok_or(GpuError::MissingOp("q8_0_moe_down_pm_h16"))?;
+        self.q8_moe_down_pm_call(
+            f,
+            down,
+            sorted_row,
+            sorted_slot,
+            block_expert,
+            topk_w,
+            yo,
+            part,
+            n_active,
+            n_blocks,
+        )
+    }
+
+    /// Slot 1074: `out[t] = sum of t's n_active f16 partials (from
+    /// [`Self::q8_0_moe_down_pm_h16`]) + x[t] * sigmoid(s[t * srs])` - the
+    /// slot combine and the shared expert's gated add in one pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_slot_combine_gated_h16(
+        &self,
+        part: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        s: &CudaSlice<f32>,
+        srs: usize,
+        out: &mut CudaSlice<f32>,
+        embd: usize,
+        n_active: usize,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .moe_slot_combine_gated_h16
+            .ok_or(GpuError::MissingOp("moe_slot_combine_gated_h16"))?;
+        // f16 partials: half the plane's f32 elements
+        if 2 * part.len() < rows * n_active * embd
+            || x.len() < rows * embd
+            || out.len() < rows * embd
+            || s.len() < (rows.max(1) - 1) * srs + 1
+        {
+            return Err(GpuError::Unsupported(format!(
+                "moe_slot_combine_gated_h16: {rows} rows against undersized planes"
+            )));
+        }
+        let (pp, _g1) = part.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (sp, _g3) = s.device_ptr(&self.stream);
+        let (op, _g4) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1074); planes sized as checked above
+        check(unsafe {
+            f(
+                pp as *const _,
+                xp as *const _,
+                sp as *const _,
+                srs as u32,
+                op as *mut _,
+                embd as u32,
+                n_active as u32,
+                rows as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q8_moe_down_pm_call(
+        &self,
+        f: paddock_kernels::abi::Q80MoeDownPmFn,
+        down: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        sorted_slot: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        topk_w: &CudaSlice<f32>,
+        yo: &CudaSlice<u8>,
+        part: &mut CudaSlice<f32>,
+        n_active: usize,
+        n_blocks: usize,
+    ) -> Result<(), GpuError> {
+        let (ff, embd) = (down.dims[0], down.dims[1]);
+        let (dd, _g1) = down.data.device_ptr(&self.stream);
+        let (ds, _g2) = down.scale.device_ptr(&self.stream);
+        let (rp, _g3) = sorted_row.device_ptr(&self.stream);
+        let (sp, _g4) = sorted_slot.device_ptr(&self.stream);
+        let (bp, _g5) = block_expert.device_ptr(&self.stream);
+        let (wp, _g6) = topk_w.device_ptr(&self.stream);
+        let (yp, _g7) = yo.device_ptr(&self.stream);
+        let (pp, _g8) = part.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slots 1054 / 1073, one argument list)
+        check(unsafe {
+            f(
+                dd as *const _,
+                ds as *const _,
+                rp as *const _,
+                sp as *const _,
+                bp as *const _,
+                wp as *const _,
+                yp as *const _,
+                pp as *mut _,
+                ff as u32,
+                embd as u32,
+                n_active as u32,
+                n_blocks as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
 }

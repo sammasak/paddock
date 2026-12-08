@@ -2049,6 +2049,15 @@ int pd_gated_delta_recurrent_snap(const void* q, const void* k, const void* v, c
 // stages the x chunk in shared once and 8 warps x 2 output rows share it, cutting
 // activation traffic 16x while the weight is still read exactly once. f32
 // accumulate, scale factored per half-block - same dequant math as the GEMV.
+// Float offset of quad q inside a staged 16-float activation chunk ch, rotated
+// by ch / 2: lanes owning neighbouring chunks sit 64 B apart, and unrotated
+// quads put each eight-lane phase of a float4 read on four banks - a 4-way
+// conflict on every activation read. Rotated, chunks k..k+7 (k even) cover
+// all 32 banks once. Addresses only: every value lands where it did.
+__device__ __forceinline__ uint32_t pd_x16_quad(uint32_t ch, uint32_t q) {
+    return ((q + (ch >> 1)) & 3u) << 2;
+}
+
 __global__ void __launch_bounds__(256) pd_q8_0_gemm_repacked_mt_kernel(
     const int8_t* __restrict__ data, const __half* __restrict__ scale,
     const float* __restrict__ bias, const float* __restrict__ x, float* __restrict__ y,
@@ -2056,7 +2065,7 @@ __global__ void __launch_bounds__(256) pd_q8_0_gemm_repacked_mt_kernel(
     uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     uint32_t o0 = blockIdx.x * PD_MT_BM + warp * 2;   // this warp's two output rows
     uint32_t n_blocks = in_dim >> 5;
-    __shared__ float xsh[PD_MT_ROWS * PD_MT_CHUNK];
+    __shared__ __align__(16) float xsh[PD_MT_ROWS * PD_MT_CHUNK];
 
     // accumulators must index with compile-time t (unrolled loops below) or the
     // arrays spill to local memory and the cost scales linearly with batch (one
@@ -2072,10 +2081,11 @@ __global__ void __launch_bounds__(256) pd_q8_0_gemm_repacked_mt_kernel(
 
     for (uint32_t c0 = 0; c0 < in_dim; c0 += PD_MT_CHUNK) {
         uint32_t clen = in_dim - c0 < PD_MT_CHUNK ? in_dim - c0 : PD_MT_CHUNK;
-        // cooperative stage: batch x chunk floats
+        // cooperative stage: batch x chunk floats, quads rotated (pd_x16_quad)
         for (uint32_t i = tid; i < batch * PD_MT_CHUNK; i += blockDim.x) {
             uint32_t t = i / PD_MT_CHUNK, c = i % PD_MT_CHUNK;
-            xsh[i] = (c < clen) ? x[(size_t)t * in_dim + c0 + c] : 0.0f;
+            xsh[(i & ~15u) + pd_x16_quad(c >> 4, (c >> 2) & 3u) + (c & 3u)] =
+                (c < clen) ? x[(size_t)t * in_dim + c0 + c] : 0.0f;
         }
         __syncthreads();
         // each lane owns one aligned 16-elem subchunk; streaming weight loads so
@@ -2093,10 +2103,15 @@ __global__ void __launch_bounds__(256) pd_q8_0_gemm_repacked_mt_kernel(
             for (uint32_t t = 0; t < PD_MT_ROWS; ++t) {
                 if (t >= batch) break;
                 const float* xt = xs + (size_t)t * PD_MT_CHUNK;
+                float xq[16];
+#pragma unroll
+                for (uint32_t q = 0; q < 4u; ++q)
+                    *reinterpret_cast<float4*>(xq + 4u * q) =
+                        *reinterpret_cast<const float4*>(xt + pd_x16_quad(lane, q));
                 float d0 = 0.0f, d1 = 0.0f;
 #pragma unroll
                 for (uint32_t j = 0; j < 16; ++j) {
-                    float xv = xt[j];
+                    float xv = xq[j];
                     d0 += (float)b0[j] * xv;
                     d1 += (float)b1[j] * xv;
                 }
@@ -2133,90 +2148,6 @@ int pd_q8_0_gemm_repacked_mt(const void* data, const void* scale, const void* bi
     uint32_t blocks = (out_dim + PD_MT_BM - 1) / PD_MT_BM;
     pd_q8_0_gemm_repacked_mt_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
         (const int8_t*)data, (const __half*)scale, (const float*)bias, (const float*)x,
-        (float*)y, in_dim, out_dim, batch);
-    return pd_launch_status();
-}
-
-// Wide-batch dp4a GEMM: 32 batch rows per weight pass (vs 16 in the MT kernel),
-// for B >= 17 where z-tile weight re-reads start to dominate. One output row per
-// warp keeps the accumulator file at 32 registers (compile-time indexed - no
-// spill); 8 warps/block, shared int8 x staging is 16 KB.
-#define PD_MTW_ROWS 32
-#define PD_MTW_BM 8
-__global__ void __launch_bounds__(256) pd_q8_0_gemm_mt_dp4a_wide_kernel(
-    const int8_t* __restrict__ data, const __half* __restrict__ scale,
-    const int8_t* __restrict__ xq, const float* __restrict__ xs,
-    float* __restrict__ y, uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
-    uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-    uint32_t o = blockIdx.x * PD_MTW_BM + warp;   // one output row per warp
-    uint32_t n_blocks = in_dim >> 5;
-    {
-        uint32_t b0 = blockIdx.z * PD_MTW_ROWS;
-        xq += (size_t)b0 * in_dim;
-        xs += (size_t)b0 * n_blocks;
-        y += (size_t)b0 * out_dim;
-        batch = (batch - b0 < PD_MTW_ROWS) ? (batch - b0) : PD_MTW_ROWS;
-    }
-    __shared__ int4 xqs[PD_MTW_ROWS * (PD_MT_CHUNK / 16)];
-    __shared__ float xss[PD_MTW_ROWS * (PD_MT_CHUNK / 32)];
-
-    float acc[PD_MTW_ROWS];
-#pragma unroll
-    for (uint32_t t = 0; t < PD_MTW_ROWS; ++t) acc[t] = 0.0f;
-
-    const int8_t* row = data + (size_t)o * in_dim;
-    const __half* srow = scale + (size_t)o * n_blocks;
-
-    for (uint32_t c0 = 0; c0 < in_dim; c0 += PD_MT_CHUNK) {
-        for (uint32_t i = tid; i < batch * (PD_MT_CHUNK / 16); i += blockDim.x) {
-            uint32_t t = i / (PD_MT_CHUNK / 16), kk = i % (PD_MT_CHUNK / 16);
-            uint32_t sc0 = c0 + kk * 16u;
-            xqs[i] = (sc0 < in_dim)
-                ? *reinterpret_cast<const int4*>(xq + (size_t)t * in_dim + sc0)
-                : make_int4(0, 0, 0, 0);
-        }
-        for (uint32_t i = tid; i < batch * (PD_MT_CHUNK / 32); i += blockDim.x) {
-            uint32_t t = i / (PD_MT_CHUNK / 32), bb = i % (PD_MT_CHUNK / 32);
-            uint32_t blk = (c0 >> 5) + bb;
-            xss[i] = (blk < n_blocks) ? xs[(size_t)t * n_blocks + blk] : 0.0f;
-        }
-        __syncthreads();
-        uint32_t base = c0 + lane * 16u;
-        if (o < out_dim && base < in_dim) {
-            int4 wv = __ldcs(reinterpret_cast<const int4*>(row + base));
-            float ws = __half2float(__ldcs(srow + (base >> 5)));
-#pragma unroll
-            for (uint32_t t = 0; t < PD_MTW_ROWS; ++t) {
-                if (t >= batch) break;
-                int4 xv = xqs[t * (PD_MT_CHUNK / 16) + lane];
-                int s = __dp4a(wv.x, xv.x, 0);
-                s = __dp4a(wv.y, xv.y, s);
-                s = __dp4a(wv.z, xv.z, s);
-                s = __dp4a(wv.w, xv.w, s);
-                acc[t] += ws * xss[t * (PD_MT_CHUNK / 32) + ((lane * 16u) >> 5)] * (float)s;
-            }
-        }
-        __syncthreads();
-    }
-    if (o >= out_dim) return;
-#pragma unroll
-    for (uint32_t t = 0; t < PD_MTW_ROWS; ++t) {
-        if (t >= batch) break;
-        float a = acc[t];
-        for (uint32_t s2 = 16; s2 > 0; s2 >>= 1) a += __shfl_down_sync(0xffffffffu, a, s2);
-        if (lane == 0) y[(size_t)t * out_dim + o] = a;
-    }
-}
-
-PD_EXPORT
-int pd_q8_0_gemm_mt_dp4a_wide(const void* data, const void* scale, const void* xq,
-                              const void* xs, void* y, uint32_t in_dim, uint32_t out_dim,
-                              uint32_t batch, void* stream) {
-    if (out_dim == 0 || batch == 0) return 0;
-    dim3 grid((out_dim + PD_MTW_BM - 1) / PD_MTW_BM, 1,
-              (batch + PD_MTW_ROWS - 1) / PD_MTW_ROWS);
-    pd_q8_0_gemm_mt_dp4a_wide_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
-        (const int8_t*)data, (const __half*)scale, (const int8_t*)xq, (const float*)xs,
         (float*)y, in_dim, out_dim, batch);
     return pd_launch_status();
 }

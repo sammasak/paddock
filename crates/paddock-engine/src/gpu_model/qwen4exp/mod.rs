@@ -257,6 +257,18 @@ pub struct DenseStage {
     /// row, so each row's output is bit-identical to a decode tick's call on
     /// that row (`kq_matmul_rows_exact`). Set per walk, like the flags below.
     pub row_exact: bool,
+    /// The lane's dense planes take one kernel per row at EVERY width (set
+    /// once, at load): the bf16 planes' fused arms elect by row count (the
+    /// one-row inject+silu, up+mix and swiglu GEMVs against the 2-segment and
+    /// mix GEMMs of a verify), so a lane whose verify must be the decode
+    /// tick runs neither - plain `matmul` / `matmul_rows` and the separate
+    /// row-independent epilogues, which a row-exact walk then takes row by
+    /// row. The GGUF lane's k-quant planes carry exact multi-row arms and
+    /// keep their fused elections.
+    pub exact_band: bool,
+    /// The lane decodes (and verifies) its wide Q8_0 planes in the int8
+    /// class (`q8_int8_decode`). Set once, at load (`wide_decode_lane`).
+    pub wide_decode: bool,
     /// A prefill walk (`Phase::Prefill` / `PrefillRuns`): the Q8_0 dense
     /// planes take the prefill-width rungs between 13 and 64 rows (see
     /// `kq_matmul`). Set per walk; the MTP head's passes and every decode walk
@@ -707,6 +719,32 @@ pub(crate) fn mxf8_mma_min() -> usize {
     })
 }
 
+/// One head pass for every slot's depth-1 draft (`mtp_draft_multi`); dev
+/// switch `PADDOCK_Q38FN_MTP_MULTI=0` drafts slot by slot (the A/B leg).
+pub(crate) fn mtp_multi_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q38FN_MTP_MULTI")
+            .ok()
+            .as_deref()
+            != Some("0")
+    })
+}
+
+/// Qwen4's speculation width cap (`spec_live_cap`): 8 live slots, or
+/// `PADDOCK_Q4X_SPEC_LIVE_MAX=<n>` for the A/Bs.
+pub(crate) fn q4x_spec_live_max() -> usize {
+    use std::sync::OnceLock;
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q4X_SPEC_LIVE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
+}
+
 /// A/B override for the elected speculative depth cap (`spec_depth_cap`),
 /// `PADDOCK_Q38FN_SPEC_DEPTH=<n>`. Exists because that cap can only be elected
 /// in serving on this family - the bare draft+verify harness inverts the
@@ -930,18 +968,25 @@ pub(crate) fn q8_launch_rows(in_dim: usize, yq_len: usize) -> usize {
 /// spans buy that back at a TTFT and throughput cost - a rider on a mixed
 /// tick decodes one token where a decode tick speculates (spec-in-mixed is
 /// the lever that would change the trade).
+///
+/// The span is a TIME as much as a row count, and Qwen4-35B-A3B prefills
+/// ~10x faster than the 125B it was elected on: its 1024-row tick is ~0.4 s,
+/// a whole 4096-row walk ~1.1 s - the ~1 s a full tick holds a rider on the
+/// other lanes. So Qwen4 takes the whole walk as its span (the pacer's knee
+/// and depth trims still apply from there): a burst's prompts ingest at the
+/// walk's rate instead of 1024-row ticks at ~2/3 of it.
 /// `PADDOCK_Q38FN_CHUNK_ROWS` overrides (A/B sweeps).
 const CHUNK_ROWS_DEFAULT: usize = 1024;
-pub(crate) fn chunk_rows() -> usize {
+pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
     use std::sync::OnceLock;
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| {
+    static V: OnceLock<Option<usize>> = OnceLock::new();
+    V.get_or_init(|| {
         paddock_models::dev_var!("PADDOCK_Q38FN_CHUNK_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| (16..=8192).contains(&n))
-            .unwrap_or(CHUNK_ROWS_DEFAULT)
     })
+    .unwrap_or(if qwen4 { walk_rows } else { CHUNK_ROWS_DEFAULT })
 }
 
 /// The most rows one device walk of this lane carries - the size of every
@@ -976,6 +1021,23 @@ pub(crate) fn chunked_prefill_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q38FN_NO_CHUNKED").is_none())
+}
+
+/// The prefill MoE pair's partials in f32 instead of f16 (slots 1073-1074,
+/// forward/moe_q8.rs) - `PADDOCK_Q4X_MOE_PART_F32=1`, for A/B.
+pub(crate) fn moe_part_f32() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MOE_PART_F32").is_some())
+}
+
+/// A mixed tick's decode rows run as their own decode tick ahead of the
+/// prompt spans' walk (forward/chunked.rs). DEFAULT on;
+/// `PADDOCK_Q4X_BAND_FUSED=1` puts them back in the spans' walk for A/B.
+pub(crate) fn mixed_band_fused() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_BAND_FUSED").is_some())
 }
 
 pub(crate) fn inwalk_ckpt_enabled() -> bool {
@@ -1386,7 +1448,7 @@ impl DensePlane {
         &self,
         e: &GpuExecutor,
         x: &CudaSlice<f32>,
-        h: &CudaSlice<f32>,
+        h: crate::gpu::HcPlane<'_>,
         aux: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         batch: usize,
@@ -1410,6 +1472,28 @@ impl DensePlane {
         Ok(true)
     }
 
+    /// The plane's (in_dim, out_dim).
+    pub fn in_out(&self) -> (usize, usize) {
+        match self {
+            DensePlane::Bf16(w) => (w.dims[0], w.dims[1]),
+            DensePlane::Dual {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::F16 {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::F8Row {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::Mxf8 {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::Kq {
+                in_dim, out_dim, ..
+            } => (*in_dim, *out_dim),
+        }
+    }
+
     pub fn matmul(
         &self,
         e: &GpuExecutor,
@@ -1419,6 +1503,50 @@ impl DensePlane {
         stage: &mut DenseStage,
     ) -> Result<(), GpuError> {
         let site = std::panic::Location::caller();
+        // A row-exact walk (the speculative verify): every row where the
+        // decode tick's one-row call lands it. The GGUF classes carry their
+        // own multi-row exact arms (`kq_matmul_rows_exact`); every other
+        // class elects its kernel by row count - the bf16 GEMV / mr / tile
+        // rungs reduce in different orders - so it runs its one-row entry row
+        // by row. Measured on Qwen4's BF16 QSA indexer plane: past 2051
+        // visible tokens the indexer's scores moved, and with them the
+        // selection - a verify row 0.53 off the tick in the logits.
+        if stage.row_exact && batch > 1 && !matches!(self, DensePlane::Kq { .. }) {
+            // bf16 planes: the one-row kernel's multi-row twin, one weight
+            // read for every row (the stock GEMV's for narrow outs and row
+            // segments, the narrow-K arm's for the wide-out planes - see
+            // `bf16_matmul`'s election)
+            if let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self {
+                let (wi, wo) = (w.dims[0], w.dims[1]);
+                let twin = if wi <= nk_gemv_max_in() && wo >= nk_gemv_min_out() {
+                    e.bf16_gemv_nk_mr(w, x, y, batch)?
+                } else {
+                    e.bf16_gemv_rows_exact(w, 0, wo, x, y, batch)?
+                };
+                if twin {
+                    dense_site(site, wi, wo, batch, "bf16 row-exact twin");
+                    return Ok(());
+                }
+            }
+            let (in_dim, out_dim) = self.in_out();
+            let (Some(mut xr), Some(mut yr)) = (stage.xrow.take(), stage.yrow.take()) else {
+                return Err(GpuError::Unsupported(
+                    "row-exact matmul without its single-row staging".into(),
+                ));
+            };
+            let mut run = || -> Result<(), GpuError> {
+                for r in 0..batch {
+                    e.copy_region(x, r * in_dim, &mut xr, 0, in_dim)?;
+                    self.matmul(e, &xr, &mut yr, 1, stage)?;
+                    e.copy_region(&yr, 0, y, r * out_dim, out_dim)?;
+                }
+                Ok(())
+            };
+            let res = run();
+            stage.xrow = Some(xr);
+            stage.yrow = Some(yr);
+            return res;
+        }
         match self {
             DensePlane::Bf16(w) => bf16_matmul(e, w, x, y, batch),
             DensePlane::Dual {
@@ -1434,6 +1562,7 @@ impl DensePlane {
                 // 13.5; the wide-out and deep-K planes stay on their bands.
                 let lowm_win = (*in_dim == 640) || (*in_dim == 2560 && *out_dim <= 6144);
                 if (1..=8).contains(&batch)
+                    && !stage.exact_band
                     && lowm_on()
                     && stage.f16_ok
                     && stage.lowm_ok
@@ -1450,6 +1579,7 @@ impl DensePlane {
                 // 2026-08-30; the wide-out pair stays on the bf16 GEMV band
                 // where it is faster).
                 let f16_sel = stage.f16_ok
+                    && !stage.exact_band
                     && tc5b1_on()
                     && batch <= 8
                     && !(*in_dim == 2560 && *out_dim >= 10240);
@@ -1650,6 +1780,37 @@ impl DensePlane {
         batch: usize,
         stage: &mut DenseStage,
     ) -> Result<(), GpuError> {
+        // a row-exact walk: each row as the one-row call lands it (see
+        // `matmul`)
+        if stage.row_exact
+            && batch > 1
+            && matches!(self, DensePlane::Bf16(_) | DensePlane::Dual { .. })
+        {
+            // the one-row GEMV's multi-row twin on the segment
+            if let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self
+                && e.bf16_gemv_rows_exact(w, first_row, out_dim, x, y, batch)?
+            {
+                return Ok(());
+            }
+            let (in_dim, _) = self.in_out();
+            let (Some(mut xr), Some(mut yr)) = (stage.xrow.take(), stage.yrow.take()) else {
+                return Err(GpuError::Unsupported(
+                    "row-exact matmul_rows without its single-row staging".into(),
+                ));
+            };
+            let mut run = || -> Result<(), GpuError> {
+                for r in 0..batch {
+                    e.copy_region(x, r * in_dim, &mut xr, 0, in_dim)?;
+                    self.matmul_rows(e, first_row, out_dim, &xr, &mut yr, 1, stage)?;
+                    e.copy_region(&yr, 0, y, r * out_dim, out_dim)?;
+                }
+                Ok(())
+            };
+            let res = run();
+            stage.xrow = Some(xr);
+            stage.yrow = Some(yr);
+            return res;
+        }
         match self {
             DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => {
                 e.bf16_gemm_rows(w, first_row, out_dim, x, y, batch)
@@ -1804,6 +1965,177 @@ fn q8_sk_split(
     })
 }
 
+/// Whether a Q8_0 plane runs the int8 decode class at `batch` rows: int8
+/// activations per 32 (`quantize_q8`), and every row reduced as
+/// `pd_q8_0_gemm_mt_dp4a_wide` reduces it - its narrow twin (slot 1079) up to
+/// 8 rows, the wide kernel past them, bit for bit either way. So a decode
+/// tick at any width and a speculative verify of any width (its row-exact
+/// walk takes the same call, `kq_matmul_rows_exact`) land every row alike,
+/// and the verify reads each plane once for all its rows. The f32 class the
+/// lane decoded in before is compute-bound past a handful of rows: at 16 rows
+/// a pass cost ~3x the plane's bytes, at 32 the mt tile read it twice (44 of
+/// a 140 ms c32 tick on GB10), and the verify's per-row twins made a depth-1
+/// round at 8 slots ~1.8 decode ticks. The int8 class is the prefill walk's
+/// for these planes and llama.cpp's decode class. Only the planes whose
+/// output rows fill the die; the narrow ones take the class's split-K form
+/// (`q8_int8_narrow`). A lane flag (`wide_decode_lane`).
+fn q8_int8_decode(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    batch: usize,
+    stage: &DenseStage,
+) -> bool {
+    let (in_dim, out_dim) = (q.dims[0], q.dims[1]);
+    stage.wide_decode
+        && (!stage.prefill || stage.row_exact)
+        && batch >= 1
+        && out_dim.div_ceil(8) >= e.sm_count() * 4
+        && in_dim.is_multiple_of(32)
+        && e.has_q8_0_gemm_mt_dp4a_wide()
+        && e.has_q8_0_gemv_dp4a_rows()
+        && stage.q.len() >= batch * in_dim
+        && stage.xs.len() >= batch * in_dim / 32
+}
+
+/// The int8 decode class for the planes `q8_int8_decode` leaves out - too
+/// few output rows to fill the die (the hyper-connection down [8192 -> 256]
+/// and its inject rows, the shared-expert gate / up [2048 -> 512], the QSA k
+/// / v): the split-K form (slot 1081), each row's K in spans folded in a
+/// fixed order, at the split this returns. Before it these planes ran the
+/// batch-1 f32 K-split GEMV and its token twin at every width - 21 + 10 us
+/// for the down plane and its f32 inject at one row, ~52 at a 16-row verify,
+/// against a ~8 us byte floor - about a tenth of a one-row decode tick.
+/// `out_b` counts the rows of a second plane riding the same launch.
+fn q8_int8_narrow(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    out_b: usize,
+    batch: usize,
+    stage: &DenseStage,
+) -> Option<usize> {
+    let (in_dim, out_dim) = (q.dims[0], q.dims[1]);
+    let out = out_dim + out_b;
+    // the split is the primary plane's: a rider must not move its bits
+    let split = q8_int8_sk_split(e.sm_count(), in_dim, out_dim);
+    (stage.wide_decode
+        && (!stage.prefill || stage.row_exact)
+        && batch >= 1
+        && out_dim.div_ceil(8) < e.sm_count() * 4
+        && in_dim.is_multiple_of(32)
+        && e.has_q8_0_gemv_dp4a_sk()
+        && stage.q.len() >= batch * in_dim
+        && stage.xs.len() >= batch * in_dim / 32
+        && stage.sk_part.len() >= batch * out * split
+        && stage.sk_cnt.len() >= out.div_ceil(8) * batch.div_ceil(16)
+        && paddock_models::dev_var_os!("PADDOCK_Q4X_NO_INT8_SK").is_none())
+    .then_some(split)
+}
+
+/// Slot 1081's split for a plane: from its shape and the die alone, never the
+/// batch (that is what keeps every width on one set of bits). About four
+/// blocks an SM, and spans of at least two 512-column chunks - GB10, 16 rows:
+/// the down plane [8192 -> 260] 25 us at 3 spans, 19 at 6, 23 at 9; the
+/// shared-expert planes [2048 -> 512] 13 us at 2 spans, 15 at 3.
+pub fn q8_int8_sk_split(sms: usize, in_dim: usize, out_rows: usize) -> usize {
+    let groups = out_rows.div_ceil(8).max(1);
+    let chunks = in_dim.div_ceil(512);
+    (4 * sms).div_ceil(groups).clamp(1, (chunks / 2).max(1))
+}
+
+/// Slot 1081's call: `b` a second plane of the same K into its own output.
+#[allow(clippy::too_many_arguments)]
+fn q8_int8_sk_matmul(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    b: Option<(&crate::gpu::RepackedQ8, &mut CudaSlice<f32>)>,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    batch: usize,
+    split: usize,
+    stage: &mut DenseStage,
+) -> Result<(), GpuError> {
+    let in_dim = in_dim_of(q);
+    e.quantize_q8(x, &mut stage.q, &mut stage.xs, batch * in_dim)?;
+    e.q8_0_gemv_dp4a_sk(
+        q,
+        b,
+        &stage.q,
+        &stage.xs,
+        y,
+        &mut stage.sk_part,
+        &mut stage.sk_cnt,
+        batch,
+        split,
+    )
+}
+
+/// Two Q8_0 planes of one input in one slot 1081 launch - the
+/// hyper-connection down and its inject rows. `Ok(false)` when either is not
+/// a Q8_0 plane or the int8 class does not take them; nothing ran.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q8_int8_sk_pair(
+    e: &GpuExecutor,
+    a: &DensePlane,
+    b: &DensePlane,
+    x: &CudaSlice<f32>,
+    ya: &mut CudaSlice<f32>,
+    yb: &mut CudaSlice<f32>,
+    batch: usize,
+    stage: &mut DenseStage,
+) -> Result<bool, GpuError> {
+    let (
+        DensePlane::Kq {
+            w: QuantW::Q8(qa), ..
+        },
+        DensePlane::Kq {
+            w: QuantW::Q8(qb), ..
+        },
+    ) = (a, b)
+    else {
+        return Ok(false);
+    };
+    if qb.dims[0] != qa.dims[0] {
+        return Ok(false);
+    }
+    let Some(split) = q8_int8_narrow(e, qa, qb.dims[1], batch, stage) else {
+        return Ok(false);
+    };
+    q8_int8_sk_matmul(e, qa, Some((qb, yb)), x, ya, batch, split, stage)?;
+    Ok(true)
+}
+
+/// The int8 decode class's call (`q8_int8_decode`).
+fn q8_int8_matmul(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    batch: usize,
+    stage: &mut DenseStage,
+) -> Result<(), GpuError> {
+    let in_dim = in_dim_of(q);
+    e.quantize_q8(x, &mut stage.q, &mut stage.xs, batch * in_dim)?;
+    if batch <= 8 {
+        e.q8_0_gemv_dp4a_rows(q, &stage.q, &stage.xs, y, batch)
+    } else {
+        e.q8_0_gemm_mt_dp4a_wide(q, &stage.q, &stage.xs, y, batch)
+    }
+}
+
+/// Whether a lane decodes its wide Q8_0 planes in the int8 class
+/// (`DenseStage::wide_decode`): Qwen4. `PADDOCK_Q4X_F32_DECODE` keeps the
+/// f32 class (A/B; Qwen4 then caps speculation as before).
+pub(crate) fn wide_decode_lane(qwen4: bool) -> bool {
+    qwen4 && !f32_decode()
+}
+
+/// `PADDOCK_Q4X_F32_DECODE`: see `wide_decode_lane`.
+pub(crate) fn f32_decode() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_F32_DECODE").is_some())
+}
+
 /// `PADDOCK_Q38FN_VERIFY_PER_ROW=1`: every row-exact dense call takes the
 /// per-row fallback (A/B against the multi-row exact arms; same bits).
 fn verify_per_row_forced() -> bool {
@@ -1833,6 +2165,16 @@ fn kq_matmul_rows_exact(
     out_dim: usize,
     stage: &mut DenseStage,
 ) -> Result<(), GpuError> {
+    if let QuantW::Q8(q) = w
+        && q8_int8_decode(e, q, batch, stage)
+    {
+        return q8_int8_matmul(e, q, x, y, batch, stage);
+    }
+    if let QuantW::Q8(q) = w
+        && let Some(split) = q8_int8_narrow(e, q, 0, batch, stage)
+    {
+        return q8_int8_sk_matmul(e, q, None, x, y, batch, split, stage);
+    }
     if !verify_per_row_forced() {
         match w {
             // Q6_K: the multi-column W4A8 GEMV walks each column exactly as the
@@ -1943,6 +2285,12 @@ fn kq_matmul(
             // the shape (rows the launch has vs the blocks the die holds),
             // not chosen: it is the factor that fills the machine, capped so
             // each chunk stays deep enough to amortize its own reduction.
+            if q8_int8_decode(e, q, batch, stage) {
+                return q8_int8_matmul(e, q, x, y, batch, stage);
+            }
+            if let Some(split) = q8_int8_narrow(e, q, 0, batch, stage) {
+                return q8_int8_sk_matmul(e, q, None, x, y, batch, split, stage);
+            }
             if let Some(split) = q8_sk_split(e, q, batch, stage) {
                 return e.q8_0_gemv_sk(
                     q,
@@ -2011,6 +2359,19 @@ fn kq_matmul(
                 e.q8_0_gemm_mt_dp4a_wide(q, &stage.q, &stage.xs, y, batch)
             } else if batch <= 12 {
                 e.q8_0_gemm_repacked_mt(q, None, x, y, batch)
+            } else if batch <= 64 {
+                // A decode walk of 13..=64 rows (a wide batched tick, a
+                // verify off the exact class): the mt tile in 16-row chunks,
+                // one weight pass a chunk, in the decode ticks' f32-activation
+                // class. The plain per-row GEMM below reads the whole plane
+                // once per ROW - at 32 rows every dense projection 32 times.
+                let mut off = 0;
+                while off < batch {
+                    let rows = (batch - off).min(Q8_MT_ROWS);
+                    e.q8_0_gemm_repacked_mt_at(q, x, y, off, rows)?;
+                    off += rows;
+                }
+                Ok(())
             } else {
                 e.q8_0_gemm_repacked(q, None, x, y, batch)
             }
@@ -2163,6 +2524,15 @@ pub enum ExpertSeats {
         up: RepackedQ8,
         down: RepackedQ8,
     },
+    /// A 128x128 block-scaled FP8 checkpoint's experts as they ship (e4m3 +
+    /// f32 block scales), W8A8 on the e4m3 tile (`gpu/moe_f8g.rs`): the same
+    /// per-token values at every width, so a verify is the decode tick and a
+    /// prefill row is too. VRAM only.
+    F8g {
+        gate: crate::gpu::F8gPlane,
+        up: crate::gpu::F8gPlane,
+        down: crate::gpu::F8gPlane,
+    },
 }
 
 /// One hyper-connection sub-block (attn_ and mlp_ each have one; the final
@@ -2197,6 +2567,10 @@ pub struct HcW {
     pub up_p42: Option<CudaSlice<u8>>,
     /// block_inject_weight [4, 4*hidden] f32, when it was not folded in
     pub inject: Option<DeviceTensor>,
+    /// The same inject rows as a Q8_0 plane, when the file ships them so (the
+    /// GGUF's fused down + inject tensor): the int8 decode class reads them in
+    /// the down plane's launch (`q8_int8_sk_pair`), not as an f32 matvec.
+    pub inject_q8: Option<DensePlane>,
 }
 
 /// GDN (gated DeltaNet) mixer - split planes, sigmoid output gate.

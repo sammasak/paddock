@@ -11,6 +11,9 @@ use paddock_engine::transcriber::Transcriber;
 use paddock_models::mapped::MappedGguf;
 use paddock_tokenizer::GgufTokenizer;
 
+mod calib;
+pub use calib::{CalibCache, calib_corpus, calib_rerank_corpus};
+
 /// Everything the completion routes need for one served model.
 /// What speculation the LOAD actually wired - self-reported over the admin
 /// surface so the manager's catalog-side prediction (describe_spec) defers
@@ -75,6 +78,12 @@ pub struct ServingModel {
     /// `<system-reminder>` fold - probed once at load,
     /// `chat_template::renders_late_system`.
     pub late_system_native: bool,
+    /// Qwen4's chat protocol: prompts are built by the native encoder
+    /// (`chat_template::qwen4`) instead of a render of the checkpoint's
+    /// compatibility template. Keyed on the tokenizer's identity - the
+    /// GGUF's `qwen4` pre-tokenizer, the HF config's `qwen4_moe` - because
+    /// Qwen3.8's template writes the same effort line.
+    pub qwen4_chat: bool,
     /// The template renders image parts inside tool replies (probed at load,
     /// `chat_template::renders_tool_images`) - with a vision tower, a picture a
     /// tool returned reaches the model; otherwise it becomes a text note.
@@ -197,7 +206,8 @@ impl ServingModel {
     /// text (`<|audio|>` on granite-speech, the image/audio pads) pass
     /// through: a stray one still meets the media-count checks downstream.
     pub fn content_shield(&self) -> Option<paddock_tokenizer::Shield<'_>> {
-        if self.document_parser {
+        // the Qwen4 encoder encodes message data as plain text itself
+        if self.document_parser || self.qwen4_chat {
             return None;
         }
         let pads: Vec<String> = [self.image_pad_id, self.audio_pad_id]
@@ -209,6 +219,33 @@ impl ServingModel {
             .collect();
         let exempt: Vec<&str> = pads.iter().map(String::as_str).collect();
         self.tokenizer.shield(&exempt)
+    }
+
+    /// A chat request's prompt and how it encodes: the Qwen4 encoder's
+    /// segments where the checkpoint speaks that protocol, else the template
+    /// render with its shielded ranges.
+    pub(crate) fn render_chat(
+        &self,
+        shield: Option<&mut paddock_tokenizer::Shield<'_>>,
+        template: &str,
+        messages: &mut [serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        kwargs: Option<&serde_json::Value>,
+    ) -> Result<(String, crate::chat::PromptEncoding), String> {
+        if self.qwen4_chat {
+            let c = crate::chat_template::qwen4::controls(kwargs)?;
+            let r = crate::chat_template::qwen4::encode(messages, tools, c)?;
+            return Ok((r.text, crate::chat::PromptEncoding::Segments(r.segments)));
+        }
+        let (prompt, shielded) = crate::chat_template::render_shielded(
+            shield,
+            template,
+            messages,
+            tools,
+            kwargs,
+            &self.template_specials(),
+        )?;
+        Ok((prompt, crate::chat::PromptEncoding::Shielded(shielded)))
     }
 
     /// The request's template kwargs with this checkpoint's own defaults
@@ -274,6 +311,8 @@ impl ServingModel {
             paddock_models::sampling::LIGHTONOCR3
         } else if self.audio_frontend == AudioFrontend::Transcribe {
             paddock_models::sampling::TRANSCRIBE
+        } else if self.qwen4_chat {
+            paddock_models::sampling::QWEN4
         } else {
             &self.arch
         }
@@ -1330,6 +1369,15 @@ pub fn is_encoder_arch(arch: &str) -> bool {
     matches!(arch, "qwen3" | "gemma-embedding2")
 }
 
+/// Whether the checkpoint folder ships Qwen4's picture tower: the visual
+/// tensors in its shard index and the processor file the tower's pixel
+/// budget comes from.
+fn qwen4_checkpoint_tower(dir: &Path) -> bool {
+    dir.join("preprocessor_config.json").is_file()
+        && std::fs::read_to_string(dir.join("model.safetensors.index.json"))
+            .is_ok_and(|s| s.contains("\"model.visual.patch_embed.proj.weight\""))
+}
+
 /// True when the companion mmproj GGUF carries an audio tower
 /// (`clip.has_audio_encoder`) - the discriminator that routes arch `qwen3`
 /// to the ASR generative family instead of the embeddings encoder.
@@ -1351,228 +1399,6 @@ pub fn mmproj_is_audio(path: &Path) -> bool {
             Some(paddock_models::gguf::Value::Bool(true))
         )
     })
-}
-
-/// Calibration-verdict disk cache: the verdict is deterministic per
-/// (model bytes, kernel pack bytes, corpus schema), so cache it and skip
-/// the ~2-5 s of calibration encodes on every start. Model and pack are
-/// fingerprinted by (size, FNV-64 of the first + last MiB) - cheap, and any
-/// real content change (different quant, different model, rebuilt pack with
-/// changed kernel numerics) moves it. Bump SCHEMA when the corpus, the
-/// ladder names, or the acceptance rule change.
-const CALIB_SCHEMA: u32 = 6; // v6: F8Smooth rungs + dual-alpha s-vector blobs
-
-fn fnv1a64(chunks: &[&[u8]]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for c in chunks {
-        for &b in *c {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
-}
-
-/// (size, FNV-64 over size + first MiB + last MiB) of a file.
-fn file_fingerprint(path: &Path) -> std::io::Result<(u64, u64)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path)?;
-    let size = f.metadata()?.len();
-    let n = (1 << 20).min(size as usize);
-    let mut head = vec![0u8; n];
-    f.read_exact(&mut head)?;
-    let mut tail = vec![0u8; n];
-    f.seek(SeekFrom::End(-(n as i64)))?;
-    f.read_exact(&mut tail)?;
-    Ok((size, fnv1a64(&[&size.to_le_bytes(), &head, &tail])))
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct CalibCacheEntry {
-    schema: u32,
-    model_size: u64,
-    model_hash: String,
-    pack_size: u64,
-    pack_hash: String,
-    profile: String,
-    /// Base64 of the engine's SmoothQuant s-vector export - lets a warm
-    /// start apply a smooth profile without re-running the stats encode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    smooth: Option<String>,
-}
-
-/// Where a model's calibration verdict lives:
-/// `<data root>/cache/calib/bs-<model_hash>.json` (three-mode root).
-fn calib_cache_path(model_hash: u64) -> Option<PathBuf> {
-    Some(
-        paddock_admin::data_root()
-            .join("cache")
-            .join("calib")
-            .join(format!("bs-{model_hash:016x}.json")),
-    )
-}
-
-/// Look up a cached verdict for (model, pack). Returns (cache_path, entry
-/// fingerprints, cached profile if valid). IO errors degrade to a miss.
-pub struct CalibCache {
-    path: Option<PathBuf>,
-    entry: CalibCacheEntry,
-}
-
-impl CalibCache {
-    pub fn probe(model: &Path, pack: Option<&Path>) -> (Self, Option<(String, Option<Vec<u8>>)>) {
-        let (msize, mhash) = file_fingerprint(model).unwrap_or((0, 0));
-        let (psize, phash) = pack
-            .and_then(|p| file_fingerprint(p).ok())
-            .unwrap_or((0, 0));
-        let entry = CalibCacheEntry {
-            schema: CALIB_SCHEMA,
-            model_size: msize,
-            model_hash: format!("{mhash:016x}"),
-            pack_size: psize,
-            pack_hash: format!("{phash:016x}"),
-            profile: String::new(),
-            smooth: None,
-        };
-        let path = if mhash != 0 {
-            calib_cache_path(mhash)
-        } else {
-            None
-        };
-        let cached = path
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<CalibCacheEntry>(&b).ok())
-            .filter(|c| {
-                c.schema == entry.schema
-                    && c.model_size == entry.model_size
-                    && c.model_hash == entry.model_hash
-                    && c.pack_size == entry.pack_size
-                    && c.pack_hash == entry.pack_hash
-            })
-            .map(|c| {
-                let smooth = c.smooth.as_deref().and_then(|b| {
-                    use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD.decode(b).ok()
-                });
-                (c.profile, smooth)
-            });
-        (Self { path, entry }, cached)
-    }
-
-    /// Persist a verdict (best-effort: cache failures must never fail a
-    /// load). `smooth` carries the engine's s-vector export for smooth
-    /// profiles.
-    pub fn store(mut self, profile: &str, smooth: Option<Vec<u8>>) {
-        let Some(path) = self.path.take() else { return };
-        self.entry.profile = profile.to_owned();
-        self.entry.smooth = smooth.map(|b| {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(b)
-        });
-        let write = || -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let body = serde_json::to_vec_pretty(&self.entry)?;
-            std::fs::write(&path, body)
-        };
-        if let Err(e) = write() {
-            tracing::warn!(path = %path.display(), error = %e, "calibration cache write failed");
-        }
-    }
-}
-
-/// Reranker calibration task: 16 queries x 12 candidate docs each (the
-/// known-relevant passage among 11 distractors from the same generator as
-/// [`calib_corpus`]); the metric is the yes/no judge's ranking of the
-/// relevant doc. Returns (query, docs, relevant-index-in-docs) triples.
-pub fn calib_rerank_corpus() -> Vec<(String, Vec<String>, usize)> {
-    let (texts, n_docs, rel) = calib_corpus();
-    let mut out = Vec::with_capacity(16);
-    for qi in 0..16 {
-        let query = texts[n_docs + qi * 4].clone();
-        let target = rel[qi * 4];
-        let rel_idx = (qi * 5) % 12; // deterministic, varies the answer slot
-        let mut docs = Vec::with_capacity(12);
-        for j in 0..12 {
-            if j == rel_idx {
-                docs.push(texts[target].clone());
-            } else {
-                // HARD negatives: consecutive corpus docs share the query's
-                // subject (the corpus is subject-major), differing only in
-                // verb/object - unrelated distractors saturate the judge
-                // (measured 16/16 everywhere) and discriminate nothing
-                let d = (target + j + 1) % n_docs;
-                docs.push(texts[d].clone());
-            }
-        }
-        out.push((query, docs, rel_idx));
-    }
-    out
-}
-
-/// The load-time calibration corpus: 384 distinct synthetic passages and 64
-/// paraphrase queries with known source docs - the same retrieval task as
-/// the offline `qwen3_embed_quality` gate (keep the two generators in sync),
-/// so the load-time verdict and the offline gate agree by construction.
-/// Returns (texts docs-then-queries, n_docs, per-query source index).
-pub fn calib_corpus() -> (Vec<String>, usize, Vec<usize>) {
-    const SUBJECTS: [&str; 8] = [
-        "the migration scheduler",
-        "a coral reef ecosystem",
-        "the bond portfolio",
-        "a convolutional network",
-        "the volcanic monitoring array",
-        "an ancient trade route",
-        "the fermentation process",
-        "a distributed cache layer",
-    ];
-    const VERBS: [&str; 8] = [
-        "coordinates",
-        "degrades under",
-        "hedges against",
-        "classifies",
-        "detects precursors of",
-        "connected",
-        "converts sugars during",
-        "invalidates entries after",
-    ];
-    const OBJECTS: [&str; 6] = [
-        "seasonal workload spikes across regions",
-        "sustained thermal stress and acidification",
-        "interest rate shocks in emerging markets",
-        "handwritten postal codes at scale",
-        "major eruptions weeks in advance",
-        "inland cities with coastal ports",
-    ];
-    let mut texts = Vec::new();
-    for (i, s) in SUBJECTS.iter().enumerate() {
-        for (j, v) in VERBS.iter().enumerate() {
-            for (k, o) in OBJECTS.iter().enumerate() {
-                let idx = (i * VERBS.len() + j) * OBJECTS.len() + k;
-                texts.push(format!(
-                    "Report {idx}: field observations confirm that {s} {v} {o}, \
-                     which analysts consider significant for planning cycle {}.",
-                    idx % 17
-                ));
-            }
-        }
-    }
-    let n_docs = texts.len();
-    let mut rel = Vec::with_capacity(64);
-    for qi in 0..64 {
-        let doc = qi * 6;
-        let i = doc / (VERBS.len() * OBJECTS.len());
-        let j = (doc / OBJECTS.len()) % VERBS.len();
-        let k = doc % OBJECTS.len();
-        texts.push(format!(
-            "Which report documents that {} {} {}?",
-            SUBJECTS[i], VERBS[j], OBJECTS[k]
-        ));
-        rel.push(doc);
-    }
-    (texts, n_docs, rel)
 }
 
 /// Load a dense Qwen3 retrieval model through the shared encoder scheduler.
@@ -2184,6 +2010,9 @@ pub(crate) fn load_with_residency(
             // None off Metal, so `mtp` never reached attach_dflash and the NVFP4
             // lane served spec = "on" at the no-spec rate)
             mtp,
+            // Qwen4's checkpoint serves pictures through the mmproj companion
+            // (its `model.visual.*` is that file's tensors, bit for bit)
+            mmproj,
             residency,
         );
     }
@@ -2333,6 +2162,13 @@ pub(crate) fn load_with_residency(
     let late_system_native = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_late_system);
+    let qwen4_chat = arch == "qwen4exp"
+        && map
+            .gguf()
+            .metadata
+            .get("tokenizer.ggml.pre")
+            .and_then(paddock_models::gguf::Value::as_str)
+            == Some("qwen4");
     let tool_images = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_tool_images);
@@ -2433,6 +2269,7 @@ pub(crate) fn load_with_residency(
         chat_template,
         task_tags,
         late_system_native,
+        qwen4_chat,
         tool_images,
         reasoning_close_nl,
         dialect,
@@ -2446,6 +2283,7 @@ pub(crate) fn load_with_residency(
             && !granite_audio
             && (arch == "qwen35"
                 || arch == "qwen35moe"
+                || arch == "qwen4exp"
                 || arch == "gemma4"
                 // the gemma4 body again, with its own converted tower
                 || arch == "diffusion-gemma"
@@ -2504,6 +2342,7 @@ fn load_hf_dir(
     max_batch: usize,
     vram_budget: Option<u64>,
     mtp: Option<&Path>,
+    mmproj: Option<&Path>,
     residency: Option<crate::generation_residency::Options>,
 ) -> Result<ServingModel, ServeError> {
     let splash = dir.join("manifest.json").is_file() && dir.join("target").is_dir();
@@ -2656,7 +2495,7 @@ fn load_hf_dir(
         // Off macOS this arm returns before its tail, which the lint reads as
         // dead code; the two halves belong to different builds.
         #[allow(unreachable_code)]
-        "qwen4_exp" if device == "metal" => {
+        "qwen4_exp" | "qwen4_moe" if device == "metal" => {
             #[cfg(all(target_os = "macos", feature = "metal"))]
             paddock_metal::FlashNextMlxPlan::inspect(dir)
                 .map_err(|e| ServeError::Open(dir.to_path_buf(), e.to_string()))?;
@@ -2672,7 +2511,7 @@ fn load_hf_dir(
         // `qwen3_8_flash_next` is the same architecture under Mia-AiLab's
         // spelling - see Qwen4ExpConfig::read, which validates the fields
         // rather than the name.
-        "qwen4_exp" | "qwen3_8_flash_next" => {
+        "qwen4_exp" | "qwen3_8_flash_next" | "qwen4_moe" => {
             paddock_models::qwen4exp::Qwen4ExpConfig::read(dir)
                 .map_err(|e| ServeError::Open(dir.to_path_buf(), e.to_string()))?;
             "qwen4exp".to_owned()
@@ -2700,6 +2539,7 @@ fn load_hf_dir(
     let late_system_native = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_late_system);
+    let qwen4_chat = model_type == "qwen4_moe";
     let tool_images = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_tool_images);
@@ -2738,9 +2578,22 @@ fn load_hf_dir(
         && device != "metal"
         && paddock_models::inkling2::Inkling2Config::read(dir)
             .is_ok_and(|c| c.value().get("vision_config").is_some());
+    // Qwen4's tower on its checkpoint lane: the configured mmproj, else the
+    // checkpoint's own `model.visual.*` unless `vision = false` (the engine
+    // leaves it unloaded and the request side answers through `vision_off`)
+    let qwen4_vision = arch == "qwen4exp"
+        && device != "metal"
+        && (mmproj.is_some() || model_type == "qwen4_moe" && qwen4_checkpoint_tower(dir));
+    if mmproj.is_some() && !qwen4_vision {
+        tracing::warn!(
+            arch,
+            "mmproj is set, but this checkpoint lane loads no GGUF tower - serving without it"
+        );
+    }
     let supports_vision = nemotron_parse
         || super_vl
         || inkling_vision
+        || qwen4_vision
         || device == "metal"
             && (splash
                 || bonsai
@@ -2756,7 +2609,7 @@ fn load_hf_dir(
         // time
         tokenizer.token_to_id("<|unused_200054|>")
     } else if supports_vision {
-        tokenizer.token_to_id(if splash || bonsai || small_mlx_vision {
+        tokenizer.token_to_id(if splash || bonsai || small_mlx_vision || qwen4_vision {
             "<|image_pad|>"
         } else if arch == "muse-glimmer" {
             "<|patch|>"
@@ -2780,7 +2633,7 @@ fn load_hf_dir(
         pack.map(Path::to_path_buf),
         max_ctx,
         max_batch,
-        None,
+        mmproj.filter(|_| qwen4_vision).map(Path::to_path_buf),
         mtp.map(Path::to_path_buf),
         None,
         vram_budget,
@@ -2818,6 +2671,7 @@ fn load_hf_dir(
         chat_template,
         task_tags,
         late_system_native,
+        qwen4_chat,
         tool_images,
         reasoning_close_nl,
         dialect,
@@ -3529,21 +3383,22 @@ fn build_generator(
                 // just without speculation - but it is said out loud, because
                 // a drafter that is present and unused looks exactly like one
                 // that is working badly.
-                // Off until the head's drafts are right. It loads and drafts,
-                // but on NVIDIA's NVFP4 checkpoint none of them is accepted
-                // (measured 2026-09-19: 128 drafted, 0 accepted, and the
-                // wasted draft+verify took decode from 18.89 to 7.01 tok/s) -
-                // the proposals come back scattered uniformly over the 248k
-                // vocab, so the head's logits are noise rather than merely
-                // imprecise. The FP8 expert transcode is not the cause (cosine
-                // 0.99998 against the source) and the block's dims match a
-                // decoder attention layer exactly, so something in how the
-                // head is assembled is still wrong. Attaching it by default
-                // would make this lane slower, so it asks to be switched on:
-                // PADDOCK_Q4X_INFILE_MTP=1.
-                if model.has_in_file_mtp()
-                    && std::env::var("PADDOCK_Q4X_INFILE_MTP").is_ok_and(|v| v != "0")
-                {
+                // Qwen4's checkpoints attach it by default: the verify is the
+                // decode tick (the exact band + the bf16 row twins) and on the
+                // FP8 release the head accepts ~80% (c1 35 -> 43 tok/s).
+                // Elsewhere opt-in (PADDOCK_Q4X_INFILE_MTP=1; `=0` turns it off
+                // everywhere): its drafts were noise on NVIDIA's Flash-Next
+                // NVFP4 export (2026-09-19: 128 drafted, 0 accepted) because
+                // the head's FP8 experts rode a Q8_0 seat whose int8 scratch
+                // was a 1-element stub on that lane - sized off the seats now,
+                // not re-measured there.
+                let infile = std::env::var("PADDOCK_Q4X_INFILE_MTP").ok();
+                let want_head = match infile.as_deref() {
+                    Some("0") => false,
+                    Some(_) => true,
+                    None => model.config().qwen4,
+                };
+                if model.has_in_file_mtp() && want_head {
                     match model.attach_mtp_in_file() {
                         Ok(()) => {}
                         Err(e) => eprintln!(
@@ -3551,6 +3406,19 @@ fn build_generator(
                              speculation"
                         ),
                     }
+                }
+                // the picture tower: Qwen4's FP8 release keeps `model.visual.*`
+                // in BF16, bit for bit the mmproj companion's tensors - a
+                // configured mmproj wins, else the checkpoint's own loads
+                // unless `vision = false`
+                if let Some(mp) = mmproj {
+                    let mmap = MappedGguf::open(mp).map_err(|e| e.to_string())?;
+                    model.attach_vision(&mmap).map_err(|e| e.to_string())?;
+                } else if model.config().qwen4
+                    && qwen4_checkpoint_tower(path)
+                    && std::env::var_os("PADDOCK_NO_VISION").is_none()
+                {
+                    model.attach_vision_hf(path).map_err(|e| e.to_string())?;
                 }
                 Ok(Box::new(model) as Box<dyn Generator>)
             }
@@ -3587,12 +3455,20 @@ fn build_generator(
                         max_batch.max(1),
                     )
                     .map_err(|e| e.to_string())?;
-                // The MTP head is a separate GGUF for this family (blk.48 +
-                // nextn, unsloth's mtp-*-shared-Q8_0.gguf); attached before
-                // the expert cache so its planes are out of the headroom that
-                // cache sizes from.
+                // The MTP head: a separate GGUF for Flash-Next (blk.48 +
+                // nextn, unsloth's mtp-*-shared-Q8_0.gguf), inside the quant
+                // itself for Qwen4 (its last block) - the same loader reads
+                // either. Attached before the expert cache so its planes are
+                // out of the headroom that cache sizes from.
                 if let Some(mp) = mtp {
                     model.attach_mtp(mp).map_err(|e| e.to_string())?;
+                } else if model.has_in_file_mtp() {
+                    model.attach_mtp(path).map_err(|e| e.to_string())?;
+                }
+                // Qwen4's tower (the Qwen3.5 geometry), ahead of the cache too
+                if let Some(mp) = mmproj {
+                    let mmap = MappedGguf::open(mp).map_err(|e| e.to_string())?;
+                    model.attach_vision(&mmap).map_err(|e| e.to_string())?;
                 }
                 let host = model.expert_host_bytes();
                 if host > 0 {

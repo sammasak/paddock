@@ -1268,6 +1268,7 @@ const singlePass = computed(() =>
       c === 'image-generation' ||
       c === 'segmentation' ||
       c === 'masks' ||
+      c === 'faces' ||
       c === 'decision' ||
       c === 'tabular' ||
       c === 'diarization' ||

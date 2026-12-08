@@ -15,8 +15,9 @@
 //! A chain re-enters on its own output: step i reads the block output of step
 //! i-1 in place of the trunk row it does not have. That shape is ds4's
 //! (`ds4_qwen4exp_mtp.c` in the cudafast track engine, MIT) - studied for the
-//! technique, none of its code is here. One reading is taken on its word:
-//! `hnorm` is a single statistic over the whole stream row, not grouped.
+//! technique, none of its code is here. One reading is taken on its word for
+//! Flash-Next: `hnorm` is a single statistic over the whole stream row, not
+//! grouped. Qwen4's head groups it per stream (see `mtp_pass`).
 //!
 //! Bookkeeping. Per slot the head has written rows for positions `[base, end)`
 //! and keeps the trunk rows for `[end, pos)` in a small stash - their next
@@ -65,7 +66,9 @@ pub(crate) struct Mtp {
     stash_n: Vec<usize>,
     /// trunk stream rows not yet fed: [slots, STASH_CAP, hc_width]
     stash: CudaSlice<f32>,
-    /// the chain's carry: the head block's output row from the last step
+    /// the chain's carry: the head block's output row from the last step -
+    /// one a slot for the multi-slot chain (`mtp_chain_multi`), row 0 for the
+    /// per-slot one
     multi: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     pick: CudaSlice<u32>,
@@ -157,9 +160,10 @@ pub(crate) fn spec_rs_on() -> bool {
 }
 
 impl Qwen4ExpGpu {
-    /// Attach a sideloaded MTP head GGUF (`--mtp`). The GGUF lane needs this
-    /// because unsloth's UD export strips the in-file block; a safetensors
-    /// checkpoint that carries its own takes `attach_mtp_in_file` instead.
+    /// Attach a MTP head off a GGUF (`--mtp`): a sideloaded head file
+    /// (unsloth's Flash-Next UD exports strip the in-file block) or the
+    /// model's own GGUF when it carries the head; a safetensors checkpoint
+    /// that carries its own takes `attach_mtp_in_file` instead.
     pub fn attach_mtp(&mut self, path: &Path) -> Result<(), GpuModelError> {
         if !matches!(self.st, PleSource::Gguf { .. }) {
             return Err(GpuModelError::Unsupported(
@@ -197,10 +201,12 @@ impl Qwen4ExpGpu {
     }
 
     /// Does this checkpoint carry its own MTP block? `text_config.mtp_num_
-    /// hidden_layers` is the declaration; the GGUF lane always answers false
-    /// because the export it reads has the block stripped.
+    /// hidden_layers` declares it for safetensors, `nextn_predict_layers` for
+    /// a GGUF (Qwen4's quants keep it as their last block, which
+    /// [`Self::attach_mtp`] on the model's own path reads; Flash-Next's UD
+    /// exports stripped it).
     pub fn has_in_file_mtp(&self) -> bool {
-        matches!(self.st, PleSource::St(_)) && self.cfg.mtp_layers > 0
+        self.cfg.mtp_layers > 0
     }
 
     /// The pack entries a draft chain cannot run without.
@@ -229,20 +235,28 @@ impl Qwen4ExpGpu {
         let bps = super::super::pages::blocks_per_slot(t);
         let kv_bytes =
             slots * bps * crate::kv_pool::BLOCK_TOKENS * c.n_kv_heads * c.head_dim * KV().bytes();
-        let seed = SEED_CHUNK.min(t);
-        // moe_align's bound: every expert rounds its pairs up to one block
-        let nb = seed * c.n_active / 32 + c.n_expert;
-        let wide = Q8Wide {
-            srow: e.alloc_u32(nb * 32)?,
-            sslot: e.alloc_u32(nb * 32)?,
-            bexp: e.alloc_u32(nb)?,
-            fused: e.alloc(nb * 32 * c.moe_ff)?,
-            fq: e.alloc_i8(nb * 32 * c.moe_ff)?,
-            fs: e.alloc(nb * c.moe_ff)?,
-            part: e.alloc(seed * c.n_active * c.hidden)?,
-            max_rows: seed,
-            max_blocks: nb,
+        // the head's seat: Q8_0 (a GGUF head, a transcoded FP8 one) or the
+        // 128x128 FP8 tile
+        let (q8, f8) = match &w.layer.moe.seats {
+            crate::gpu_model::qwen4exp::ExpertSeats::F8g { .. } => (false, true),
+            _ => (true, false),
         };
+        // The head's own sorted scratch covers its narrow passes; a prompt
+        // seeds in passes as wide as the trunk's walk when the trunk's scratch
+        // carries this seat's kind (head_block borrows it): every pass
+        // re-streams the head's experts, so 256-row passes cost a 4K walk
+        // ~45 ms of seeding against ~15 in one
+        let (tq8, tf8) = super::moe_q8::wide_kinds(self.layers.iter().map(|l| &l.moe.seats));
+        let share = self.trunk_wide.is_some() && (!q8 || tq8) && (!f8 || tf8);
+        // `PADDOCK_Q4X_MTP_SEED=<rows>` pins the pass width (A/B)
+        let seed = paddock_models::dev_var!("PADDOCK_Q4X_MTP_SEED")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&r| r > 0 && (share || r <= SEED_CHUNK))
+            .unwrap_or(if share { self.walk_rows } else { SEED_CHUNK })
+            .min(if share { self.walk_rows } else { SEED_CHUNK })
+            .min(t);
+        let wide = Q8Wide::new(e, c, SEED_CHUNK.min(t), q8, f8)?;
         // The added-token tail: the trailing run of non-normal token types
         // (control / user-defined) above the BPE ids - 276 on this tokenizer.
         let draft_tail = match &self.st {
@@ -282,9 +296,10 @@ impl Qwen4ExpGpu {
             end: vec![0; slots],
             stash_n: vec![0; slots],
             stash: e.alloc(slots * STASH_CAP * c.hc_width())?,
-            multi: e.alloc(c.hc_width())?,
-            logits: e.alloc(c.vocab)?,
-            pick: e.alloc_u32(1)?,
+            multi: e.alloc(slots * c.hc_width())?,
+            // one row a slot: `mtp_draft_multi` picks for every slot at once
+            logits: e.alloc(slots * c.vocab)?,
+            pick: e.alloc_u32(slots)?,
             zero_inj: e.alloc(seed.max(STASH_CAP) * c.hc_count)?,
             wide,
             seed_chunk: seed,
@@ -383,6 +398,9 @@ impl Qwen4ExpGpu {
         ids: &[u32],
     ) -> Result<(), GpuModelError> {
         let hw = self.cfg.hc_width();
+        // which plane the walk left its state in - read before the head's
+        // passes below, which reset the flag for their own (f32) state
+        let trunk16 = self.sc.h16;
         let (known, seed) = {
             let Some(m) = self.mtp.as_mut() else {
                 return Ok(());
@@ -394,6 +412,14 @@ impl Qwen4ExpGpu {
                 return Ok(());
             }
             if m.stash_n[slot] != 0 || m.end[slot] != from {
+                tracing::debug!(
+                    slot,
+                    end = m.end[slot],
+                    stash = m.stash_n[slot],
+                    from,
+                    to,
+                    "qwen4exp MTP: prefill span out of step"
+                );
                 Self::mtp_cold(m, slot, "prefill span out of step");
                 return Ok(());
             }
@@ -401,8 +427,10 @@ impl Qwen4ExpGpu {
             let known = if to < ids.len() { n } else { n - 1 };
             if known < n {
                 // before any head pass: a pass rewrites d_h from row 0
-                self.exec.copy_region(
-                    &self.sc.d_h,
+                h_rows_out(
+                    &self.exec,
+                    &self.sc,
+                    trunk16,
                     (row_off + n - 1) * hw,
                     &mut m.stash,
                     slot * STASH_CAP * hw,
@@ -416,13 +444,21 @@ impl Qwen4ExpGpu {
             let len = (known - done).min(seed);
             // This chunk's rows are still intact: each earlier pass wrote d_h
             // rows [0, its own len), all below this chunk's offset.
-            self.exec.copy_region(
-                &self.sc.d_h,
-                (row_off + done) * hw,
-                &mut self.sc.d_gate,
-                0,
-                len * hw,
-            )?;
+            {
+                let Scratch {
+                    d_h, d_h16, d_gate, ..
+                } = &mut self.sc;
+                match d_h16.as_ref().filter(|_| trunk16) {
+                    Some(p) => {
+                        self.exec
+                            .q4x_hc_widen_h16(p, (row_off + done) * hw, d_gate, 0, len * hw)?
+                    }
+                    None => {
+                        self.exec
+                            .copy_region(d_h, (row_off + done) * hw, d_gate, 0, len * hw)?
+                    }
+                }
+            }
             self.mtp_pass(
                 slot,
                 from + done,
@@ -461,8 +497,10 @@ impl Qwen4ExpGpu {
                 Self::mtp_cold(m, sl, "decode row out of step");
                 continue;
             }
-            self.exec.copy_region(
-                &self.sc.d_h,
+            h_rows_out(
+                &self.exec,
+                &self.sc,
+                self.sc.h16,
                 j * hw,
                 &mut m.stash,
                 (sl * STASH_CAP + m.stash_n[sl]) * hw,
@@ -490,6 +528,14 @@ impl Qwen4ExpGpu {
             return Ok(());
         }
         if m.end[slot] + m.stash_n[slot] != pos || m.stash_n[slot] + c > STASH_CAP {
+            tracing::debug!(
+                slot,
+                end = m.end[slot],
+                stash = m.stash_n[slot],
+                pos,
+                c,
+                "qwen4exp MTP: verify rows out of step"
+            );
             Self::mtp_cold(m, slot, "verify rows out of step");
             return Ok(());
         }
@@ -569,6 +615,16 @@ impl Qwen4ExpGpu {
     ) -> Result<Vec<u32>, GpuModelError> {
         let pos = self.pos[slot];
         if !self.mtp_warm(slot, pos) {
+            if let Some(m) = self.mtp.as_ref() {
+                tracing::debug!(
+                    slot,
+                    pos,
+                    tracked = m.tracked[slot],
+                    end = m.end[slot],
+                    stash = m.stash_n[slot],
+                    "qwen4exp MTP: no draft, slot not warm"
+                );
+            }
             return Ok(Vec::new());
         }
         let k = k
@@ -634,6 +690,326 @@ impl Qwen4ExpGpu {
         Ok(drafts)
     }
 
+    /// Every warm slot's depth-1 draft in ONE head pass. Slot i's fed rows
+    /// and its pending token are run i; the head block walks all runs at once
+    /// (the multi-slot prefill attention over the head's planes, or the decode
+    /// attention when every run is one row), and the head mixer and lm_head
+    /// read their weights once for all the slots' last rows, ending in one
+    /// readback. Per slot `mtp_draft` read the 248K-row head and synced once
+    /// per slot: at 8 live slots that was most of a round's drafting time.
+    /// Same rows and same per-row math as the per-slot passes; the drafts
+    /// only propose, the verify decides every token.
+    pub(super) fn mtp_draft_multi(
+        &mut self,
+        pendings: &[(usize, u32)],
+        k: usize,
+    ) -> Result<Vec<Vec<u32>>, GpuModelError> {
+        let mut out = vec![Vec::new(); pendings.len()];
+        let hw = self.cfg.hc_width();
+        // (pendings index, slot, head row p0 (= end), tokens)
+        let mut items: Vec<(usize, usize, usize, Vec<u32>)> = Vec::new();
+        let mut rows = 0usize;
+        let cap = self.mtp.as_ref().map_or(0, |m| m.seed_chunk);
+        for (i, &(slot, pending)) in pendings.iter().enumerate() {
+            let pos = self.pos[slot];
+            if !self.mtp_warm(slot, pos) || self.max_tokens.saturating_sub(pos + 1) == 0 {
+                continue;
+            }
+            let m = self.mtp.as_ref().expect("warm");
+            let (end, sn) = (m.end[slot], m.stash_n[slot]);
+            let mut toks: Vec<u32> = (end + 1..pos)
+                .map(|p| self.stream[slot][2 + p] as u32)
+                .collect();
+            toks.push(pending);
+            if toks.len() != sn || rows + sn > cap {
+                // out of the common shape: this slot drafts on its own
+                out[i] = self.mtp_draft(slot, pending, k)?;
+                continue;
+            }
+            rows += sn;
+            items.push((i, slot, end, toks));
+        }
+        if items.is_empty() {
+            return Ok(out);
+        }
+        let timing = std::env::var_os("PADDOCK_Q38FN_TIMING").is_some();
+        let t0 = std::time::Instant::now();
+        let s_n = items.len();
+        let Self {
+            exec: e,
+            cfg: c,
+            embed,
+            lm_head,
+            max_tokens,
+            sc,
+            stage,
+            mtp,
+            mm,
+            trunk_wide,
+            ..
+        } = self;
+        let m = mtp.as_mut().expect("MTP head attached");
+        // stage the runs: tokens, head-relative positions, rope planes, the
+        // slot vector, the stash rows into d_gate, and the run / tile tables
+        let mut toks_all = Vec::with_capacity(rows);
+        let mut pos = Vec::with_capacity(rows);
+        let mut slots = Vec::with_capacity(rows);
+        let mut rope_rows = Vec::with_capacity(rows);
+        let mut runs = Vec::with_capacity(s_n);
+        let mut splice = Vec::new();
+        let mut off = 0;
+        for (_, slot, p0, toks) in &items {
+            let (slot, p0, n) = (*slot, *p0, toks.len());
+            let base = m.base[slot];
+            if p0 < base || p0 - base + n > *max_tokens {
+                return Err(GpuModelError::Unsupported(format!(
+                    "MTP head pass: {n} rows at position {p0} (cache base {base}, {} rows)",
+                    *max_tokens
+                )));
+            }
+            let hp0 = p0 - base;
+            toks_all.extend_from_slice(toks);
+            pos.extend(hp0 as u32..(hp0 + n) as u32);
+            slots.extend(std::iter::repeat_n(slot as u32, n));
+            rope_rows.extend((hp0..hp0 + n).map(|p| (slot, p, base)));
+            e.copy_region(
+                &m.stash,
+                slot * STASH_CAP * hw,
+                &mut sc.d_gate,
+                off * hw,
+                n * hw,
+            )?;
+            for mut sp in super::multimodal::splices(mm[slot].as_deref(), p0 + 1, p0 + 1 + n) {
+                sp.dst += off;
+                splice.push(sp);
+            }
+            runs.push(Run {
+                slot,
+                off,
+                len: n,
+                row0: hp0,
+            });
+            off += n;
+        }
+        let (rope, block) = super::multimodal::rope_planes(mm, rope_rows.into_iter(), QSA_BLOCK);
+        e.upload_u32(&toks_all, &mut sc.d_tok)?;
+        e.upload_u32(&pos, &mut sc.d_pos)?;
+        e.upload_u32(&rope, &mut sc.d_mrope)?;
+        e.upload_u32(&block, &mut sc.d_idx_bpos)?;
+        e.upload_u32(&slots, &mut sc.d_slots)?;
+        let one_row = runs.iter().all(|r| r.len == 1);
+        if !one_row {
+            let mut t_row0 = Vec::new();
+            let mut t_slot = Vec::new();
+            for r in &runs {
+                let mut row = r.off;
+                while row < r.off + r.len {
+                    t_row0.push(row as u32);
+                    t_slot.push(r.slot as u32);
+                    row += PD_APF_TQ;
+                }
+            }
+            e.upload_u32(&t_row0, &mut sc.d_tile_row0)?;
+            e.upload_u32(&t_slot, &mut sc.d_tile_slot)?;
+            let roff: Vec<u32> = runs.iter().map(|r| r.off as u32).collect();
+            let rlen: Vec<u32> = runs.iter().map(|r| r.len as u32).collect();
+            let rslot: Vec<u32> = runs.iter().map(|r| r.slot as u32).collect();
+            e.upload_u32(&roff, &mut sc.d_run_off)?;
+            e.upload_u32(&rlen, &mut sc.d_run_len)?;
+            e.upload_u32(&rslot, &mut sc.d_run_slot)?;
+            let mut offs = roff;
+            offs.push(rows as u32);
+            e.upload_u32(&offs, &mut sc.d_run_offs)?;
+        }
+        // one row a slot: the decode attention covers every row at its own
+        // slot's keys; else the multi-slot prefill attention over the runs
+        let phase = if one_row {
+            Phase::DecodeBatch
+        } else {
+            Phase::PrefillRuns
+        };
+        head_block(
+            e,
+            c,
+            embed,
+            sc,
+            stage,
+            m,
+            *max_tokens,
+            rows,
+            phase,
+            &runs,
+            &splice,
+            true,
+            trunk_wide.as_mut(),
+        )?;
+        let Mtp {
+            w,
+            logits,
+            pick,
+            multi,
+            ..
+        } = &mut **m;
+        let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
+        // every slot's last row's normalized state -> d_pkn row i, then the
+        // head mixer and the full-vocabulary lm_head over the S rows; its
+        // block output -> the chain's carry row i
+        for (j, r) in runs.iter().enumerate() {
+            let last = (r.off + r.len - 1) * hw;
+            e.copy_region(&sc.d_xn, last, &mut sc.d_pkn, j * hw, hw)?;
+            if k > 1 {
+                e.copy_region(&sc.d_h, last, multi, j * hw, hw)?;
+            }
+        }
+        w.head_mix
+            .down
+            .matmul(e, &sc.d_pkn, &mut sc.d_m, s_n, stage)?;
+        e.q4x_scale_silu(&mut sc.d_m, s_n * lr, 1.0 / hc as f32)?;
+        w.head_mix
+            .up
+            .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
+        e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
+        lm_head.matmul(e, &sc.d_bi, logits, s_n, stage)?;
+        e.argmax_rows(logits, pick, s_n, c.vocab)?;
+        let view = pick
+            .try_slice(0..s_n)
+            .ok_or_else(|| GpuError::Driver("MTP pick view".into()))?;
+        let ids = e
+            .stream
+            .clone_dtoh(&view)
+            .map_err(crate::gpu::from_driver)?;
+        // fed through the pending token's row: the head now holds every row
+        // below the slot's position, as `mtp_draft` leaves it
+        for (j, (i, slot, p0, toks)) in items.iter().enumerate() {
+            out[*i] = vec![ids[j]];
+            m.end[*slot] = p0 + toks.len();
+            m.stash_n[*slot] = 0;
+        }
+        if timing {
+            eprintln!(
+                "[spec-draft] {s_n} slots, {rows} rows in one head pass {:7.2} ms",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if k > 1 {
+            let chain: Vec<(usize, usize)> = items.iter().map(|it| (it.0, it.1)).collect();
+            self.mtp_chain_multi(&chain, &mut out, k)?;
+        }
+        Ok(out)
+    }
+
+    /// Steps 2..=k of the slots `mtp_draft_multi` drafted together, one head
+    /// pass a step for all of them: row j is slot j's chain carry (its head
+    /// block output on the previous draft row) with that draft as its token,
+    /// at the slot's next position, as `mtp_draft`'s chain step takes it; then
+    /// one head mixer and lm_head pass over the rows. Per slot, a depth-3
+    /// draft at 8 live slots was 24 sequential head passes, each reading the
+    /// whole 248K-row head, which priced every depth past 1 out of the round.
+    /// The chain stops where the shortest slot's room does.
+    fn mtp_chain_multi(
+        &mut self,
+        items: &[(usize, usize)],
+        out: &mut [Vec<u32>],
+        k: usize,
+    ) -> Result<(), GpuModelError> {
+        let s_n = items.len();
+        let hw = self.cfg.hc_width();
+        let room = items
+            .iter()
+            .map(|&(_, slot)| self.max_tokens.saturating_sub(self.pos[slot] + 1))
+            .min()
+            .unwrap_or(0);
+        let k = k.min(MTP_MAX_DRAFT).min(room);
+        for step in 1..k {
+            let Self {
+                exec: e,
+                cfg: c,
+                embed,
+                lm_head,
+                max_tokens,
+                sc,
+                stage,
+                mtp,
+                mm,
+                trunk_wide,
+                pos: slot_pos,
+                ..
+            } = self;
+            let m = mtp.as_mut().expect("MTP head attached");
+            let mut toks = Vec::with_capacity(s_n);
+            let mut hpos = Vec::with_capacity(s_n);
+            let mut slots = Vec::with_capacity(s_n);
+            let mut rope_rows = Vec::with_capacity(s_n);
+            for &(i, slot) in items {
+                let (p0, base) = (slot_pos[slot] - 1 + step, m.base[slot]);
+                if p0 < base || p0 - base >= *max_tokens {
+                    return Err(GpuModelError::Unsupported(format!(
+                        "MTP chain step at position {p0} (cache base {base}, {} rows)",
+                        *max_tokens
+                    )));
+                }
+                toks.push(out[i][step - 1]);
+                hpos.push((p0 - base) as u32);
+                slots.push(slot as u32);
+                rope_rows.push((slot, p0 - base, base));
+            }
+            let (rope, block) =
+                super::multimodal::rope_planes(mm, rope_rows.into_iter(), QSA_BLOCK);
+            e.upload_u32(&toks, &mut sc.d_tok)?;
+            e.upload_u32(&hpos, &mut sc.d_pos)?;
+            e.upload_u32(&rope, &mut sc.d_mrope)?;
+            e.upload_u32(&block, &mut sc.d_idx_bpos)?;
+            e.upload_u32(&slots, &mut sc.d_slots)?;
+            e.copy_region(&m.multi, 0, &mut sc.d_gate, 0, s_n * hw)?;
+            head_block(
+                e,
+                c,
+                embed,
+                sc,
+                stage,
+                m,
+                *max_tokens,
+                s_n,
+                Phase::DecodeBatch,
+                &[],
+                &[],
+                true,
+                trunk_wide.as_mut(),
+            )?;
+            let Mtp {
+                w,
+                logits,
+                pick,
+                multi,
+                ..
+            } = &mut **m;
+            let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
+            e.copy_region(&sc.d_h, 0, multi, 0, s_n * hw)?;
+            e.copy_region(&sc.d_xn, 0, &mut sc.d_pkn, 0, s_n * hw)?;
+            w.head_mix
+                .down
+                .matmul(e, &sc.d_pkn, &mut sc.d_m, s_n, stage)?;
+            e.q4x_scale_silu(&mut sc.d_m, s_n * lr, 1.0 / hc as f32)?;
+            w.head_mix
+                .up
+                .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
+            e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
+            lm_head.matmul(e, &sc.d_bi, logits, s_n, stage)?;
+            e.argmax_rows(logits, pick, s_n, c.vocab)?;
+            let view = pick
+                .try_slice(0..s_n)
+                .ok_or_else(|| GpuError::Driver("MTP pick view".into()))?;
+            let ids = e
+                .stream
+                .clone_dtoh(&view)
+                .map_err(crate::gpu::from_driver)?;
+            for (j, &(i, _)) in items.iter().enumerate() {
+                out[i].push(ids[j]);
+            }
+        }
+        Ok(())
+    }
+
     /// One head pass over `toks.len()` rows of `slot` at positions `p0..`:
     /// row i pairs the stream row the caller staged at `d_gate[i]` with
     /// `toks[i]`, the token at `p0 + i + 1`. Writes head KV. With `draft`,
@@ -659,10 +1035,11 @@ impl Qwen4ExpGpu {
             sc,
             stage,
             mtp,
+            mm,
+            trunk_wide,
             ..
         } = self;
         let m = mtp.as_mut().expect("MTP head attached");
-        let (h, hw, hc, lr, eps) = (c.hidden, c.hc_width(), c.hc_count, c.hc_lowrank, c.eps);
         if n == 0 || p0 < m.base[slot] || p0 - m.base[slot] + n > *max_tokens {
             return Err(GpuModelError::Unsupported(format!(
                 "MTP head pass: {n} rows at position {p0} (cache base {}, {} rows)",
@@ -671,56 +1048,17 @@ impl Qwen4ExpGpu {
         }
         let hp0 = p0 - m.base[slot];
         let pos: Vec<u32> = (hp0 as u32..(hp0 + n) as u32).collect();
-        let mrope: Vec<u32> = (0..4).flat_map(|_| pos.iter().copied()).collect();
+        // a picture prompt's head rotates by the sequence's own positions
+        let base = m.base[slot];
+        let (rope, block) =
+            super::multimodal::rope_planes(mm, (hp0..hp0 + n).map(|p| (slot, p, base)), QSA_BLOCK);
         e.upload_u32(toks, &mut sc.d_tok)?;
         e.upload_u32(&pos, &mut sc.d_pos)?;
-        e.upload_u32(&mrope, &mut sc.d_mrope)?;
+        e.upload_u32(&rope, &mut sc.d_mrope)?;
+        e.upload_u32(&block, &mut sc.d_idx_bpos)?;
         e.upload_u32(&vec![slot as u32; n], &mut sc.d_slots)?;
-        let Mtp {
-            w,
-            kv_k,
-            kv_v,
-            tab,
-            bps,
-            multi,
-            logits,
-            pick,
-            zero_inj,
-            wide,
-            draft_prefix,
-            draft_tail,
-            ..
-        } = &mut **m;
-
-        // e = fc_embedding(enorm(embed(tok))), one row per token -> d_mix
-        match embed {
-            Embed::Bf16(t) => e.embed_gather_bf16(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
-            Embed::Kq(t) => e.kquant_gather(t, &sc.d_tok, &mut sc.d_x, h, n)?,
-            Embed::Q8(t) => e.embed_gather_q8(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
-        }
-        e.rmsnorm_batch(&sc.d_x, &w.enorm.buf, &mut sc.d_bi, h, eps, n)?;
-        w.eh_e.matmul(e, &sc.d_bi, &mut sc.d_mix, n, stage)?;
-        // h_s = fc_hidden(hnorm(stream)) over the four streams as plain rows,
-        // straight into the stream layout [n, hc, hidden] of d_h
-        e.rmsnorm_batch(&sc.d_gate, &w.hnorm.buf, &mut sc.d_xn, hw, eps, n)?;
-        w.eh_h.matmul(e, &sc.d_xn, &mut sc.d_h, n * hc, stage)?;
-        // x_s = h_s + e: the combine at weight exactly 1
-        e.q4x_hc_combine(&mut sc.d_h, &sc.d_mix, zero_inj, n, hc, h)?;
-
-        // the block - the trunk's own sub-passes, on the head's weights and KV.
-        // The stage flags are per walk; the head's planes are all Kq, which
-        // reads none of them, so they go to their inert values.
-        stage.f16_ok = false;
-        stage.lowm_ok = false;
-        stage.f16_max = usize::MAX;
-        stage.row_exact = false;
-        stage.prefill = false;
-        let l = &w.layer;
-        let MixerW::Attn(aw) = &l.mixer else {
-            return Err(GpuModelError::Unsupported(
-                "MTP head block is not an attention block".into(),
-            ));
-        };
+        // row i embeds the token at p0 + i + 1: a picture's rows there
+        let splice = super::multimodal::splices(mm[slot].as_deref(), p0 + 1, p0 + 1 + n);
         // one row takes the slot-vector decode attention; a span of one slot
         // takes the prefill attention at its rows' positions
         let phase = if n == 1 {
@@ -728,58 +1066,34 @@ impl Qwen4ExpGpu {
         } else {
             Phase::Prefill
         };
-        let attn_inj = hc_mix_pass(e, c, &l.attn_hc, sc, stage, n, false, false, None)?;
-        attn_pass(
+        head_block(
             e,
             c,
-            aw,
+            embed,
             sc,
             stage,
-            kv_k,
-            kv_v,
-            None, // the MTP head's attention is dense: it drafts, the model verifies
-            false,
+            m,
             *max_tokens,
-            tab,
-            *bps,
             n,
             phase,
             &[],
-            0,
-            false,
+            &splice,
+            draft,
+            trunk_wide.as_mut(),
         )?;
-        let (mlp_pre, _, _) = combine(
-            e,
-            sc,
-            attn_inj,
-            Some(&l.mlp_hc.norm),
-            None,
-            None,
-            n,
-            hc,
-            h,
-            eps,
-            stage,
-        )?;
-        let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre, false, None)?;
-        moe_pass(e, c, &l.moe, sc, stage, n, false, n == 1, Some(wide))?;
-        let (normed, _, _) = combine(
-            e,
-            sc,
-            mlp_inj,
-            draft.then_some(&w.head_mix.norm),
-            None,
-            None,
-            n,
-            hc,
-            h,
-            eps,
-            stage,
-        )?;
+        let Mtp {
+            w,
+            multi,
+            logits,
+            pick,
+            draft_prefix,
+            draft_tail,
+            ..
+        } = &mut **m;
+        let (h, hw, hc, lr) = (c.hidden, c.hc_width(), c.hc_count, c.hc_lowrank);
         if !draft {
             return Ok(None);
         }
-        debug_assert!(normed, "a combine with a next norm leaves it in d_xn");
 
         // the chain carry, then the head mixer + lm_head over the last row
         // only (its normalized state -> d_pkn, which the head never uses)
@@ -885,4 +1199,155 @@ impl Qwen4ExpGpu {
         };
         Ok(Some(id))
     }
+}
+
+/// The head block over `n` staged rows (`d_tok`, `d_pos`, `d_slots`, the rope
+/// planes and, for a runs walk, the run / tile tables are the caller's; the
+/// rows' trunk streams sit in `d_gate`): embedding glue, the block on the
+/// head's weights and KV, and its final combine - with `draft`, normalized
+/// for the head mixer into `d_xn`, the block output itself in `d_h`.
+#[allow(clippy::too_many_arguments)]
+fn head_block(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    embed: &Embed,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    m: &mut Mtp,
+    max_tokens: usize,
+    n: usize,
+    phase: Phase,
+    runs: &[Run],
+    splice: &[super::multimodal::Splice],
+    draft: bool,
+    // the trunk's sorted-MoE scratch: a pass wider than the head's own takes
+    // it (the two never run at once; the attach checked its kinds)
+    trunk_wide: Option<&mut Q8Wide>,
+) -> Result<(), GpuModelError> {
+    let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
+    let Mtp {
+        w,
+        kv_k,
+        kv_v,
+        tab,
+        bps,
+        zero_inj,
+        wide,
+        ..
+    } = m;
+    // e = fc_embedding(enorm(embed(tok))), one row per token -> d_mix
+    match embed {
+        Embed::Bf16(t) => e.embed_gather_bf16(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
+        Embed::Kq(t) => e.kquant_gather(t, &sc.d_tok, &mut sc.d_x, h, n)?,
+        Embed::Q8(t) => e.embed_gather_q8(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
+    }
+    for s in splice {
+        e.copy_region(&s.pic.embd, s.src * h, &mut sc.d_x, s.dst * h, s.len * h)?;
+    }
+    e.rmsnorm_batch(&sc.d_x, &w.enorm.buf, &mut sc.d_bi, h, eps, n)?;
+    w.eh_e.matmul(e, &sc.d_bi, &mut sc.d_mix, n, stage)?;
+    // h_s = fc_hidden(hnorm(stream)) over the four streams as plain rows,
+    // straight into the stream layout [n, hc, hidden] of d_h
+    // Qwen4 normalizes each stream on its own (llama.cpp's reading):
+    // measured greedy at draft depth 1, 80.1% accepted against 76.5% for
+    // the whole-row statistic Flash-Next's head keeps
+    if c.qwen4 {
+        e.q4x_group_norm_1p(
+            &sc.d_gate,
+            &w.hnorm_raw.buf,
+            &mut sc.d_xn,
+            None,
+            n,
+            hc,
+            h,
+            eps,
+        )?;
+    } else {
+        e.rmsnorm_batch(&sc.d_gate, &w.hnorm.buf, &mut sc.d_xn, hw, eps, n)?;
+    }
+    // the head's own state is f32 whatever the trunk's last walk kept
+    sc.h16 = false;
+    w.eh_h.matmul(e, &sc.d_xn, &mut sc.d_h, n * hc, stage)?;
+    // x_s = h_s + e: the combine at weight exactly 1
+    e.q4x_hc_combine(
+        crate::gpu::HcPlaneMut::F32(&mut sc.d_h),
+        &sc.d_mix,
+        zero_inj,
+        n,
+        hc,
+        h,
+    )?;
+
+    // the block - the trunk's own sub-passes, on the head's weights and KV.
+    // The stage flags are per walk; the head's planes are all Kq, which
+    // reads none of them, so they go to their inert values.
+    stage.f16_ok = false;
+    stage.lowm_ok = false;
+    stage.f16_max = usize::MAX;
+    stage.row_exact = false;
+    stage.prefill = false;
+    let l = &w.layer;
+    let MixerW::Attn(aw) = &l.mixer else {
+        return Err(GpuModelError::Unsupported(
+            "MTP head block is not an attention block".into(),
+        ));
+    };
+    let attn_inj = hc_mix_pass(e, c, &l.attn_hc, sc, stage, n, false, false, None)?;
+    attn_pass(
+        e, c, aw, sc, stage, kv_k, kv_v,
+        None, // the MTP head's attention is dense: it drafts, the model verifies
+        false, max_tokens, tab, *bps, n, phase, runs, 0, false,
+    )?;
+    let (mlp_pre, _, _) = combine(
+        e,
+        sc,
+        attn_inj,
+        Some(&l.mlp_hc.norm),
+        None,
+        None,
+        n,
+        hc,
+        h,
+        eps,
+        stage,
+    )?;
+    let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre, false, None)?;
+    let wide = match trunk_wide {
+        Some(tw) if n > wide.max_rows && n <= tw.max_rows => tw,
+        _ => wide,
+    };
+    moe_pass(e, c, &l.moe, sc, stage, n, false, n == 1, Some(wide))?;
+    let (_normed, _, _) = combine(
+        e,
+        sc,
+        mlp_inj,
+        draft.then_some(&w.head_mix.norm),
+        None,
+        None,
+        n,
+        hc,
+        h,
+        eps,
+        stage,
+    )?;
+    Ok(())
+}
+
+/// `n` values of the last walk's hc state from `src_off` into an f32 plane:
+/// a prompt walk (`h16`, the walk's `Scratch::h16`) kept them in f16, which
+/// widens exactly.
+fn h_rows_out(
+    e: &GpuExecutor,
+    sc: &Scratch,
+    h16: bool,
+    src_off: usize,
+    dst: &mut CudaSlice<f32>,
+    dst_off: usize,
+    n: usize,
+) -> Result<(), GpuModelError> {
+    match sc.d_h16.as_ref().filter(|_| h16) {
+        Some(p) => e.q4x_hc_widen_h16(p, src_off, dst, dst_off, n)?,
+        None => e.copy_region(&sc.d_h, src_off, dst, dst_off, n)?,
+    }
+    Ok(())
 }

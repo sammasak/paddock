@@ -721,6 +721,7 @@ extern "C" int pd_kumo_qgate(void*, const void*, const void*, const void*, const
 extern "C" int pd_kumo_rows_stats(void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_nvf4_moe_gu_swiglu_bs(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_gated_delta_recurrent_runs_slots(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_gated_delta_recurrent_runs_slots_hold(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_bf16_hc_perm_pad(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_moe_gu_swiglu(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_combine_norm(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*);
@@ -2161,6 +2162,73 @@ static const KernelTableV1 PD_KERNELS = {
     pd_inkling2_vis_embed,
     pd_inkling2_vis_qkv_rope,
     pd_inkling2_conv_capture,
+    pd_kolibri11_round_nvfp4,
+    pd_kolibri11_q_route,
+    pd_kolibri11_block_summary,
+    pd_kolibri11_index_scores,
+    pd_kolibri11_topk,
+    pd_kolibri11_sparse_attn,
+    pd_kolibri11_index_scores_rows,
+    pd_kolibri11_union,
+    pd_kolibri11_union_attn,
+    pd_face_resize,
+    pd_face_warp,
+    pd_face_similarity,
+    pd_face_conv,
+    pd_face_dwconv,
+    pd_face_stem,
+    pd_face_retina_decode,
+    pd_face_nms,
+    pd_face_l2norm,
+    pd_face_quality,
+    pd_video_nv12_rgb,
+    pd_face_se_gate,
+    pd_face_maxpool,
+    pd_face_resize_at,
+    pd_face_conv_groups,
+    pd_face_scale,
+    pd_face_pipnet,
+    pd_face_upsample,
+    pd_face_seg_argmax,
+    pd_face_conv_xs,
+    pd_face_dwconv_xs,
+    pd_face_layout,
+    pd_ctc_subset,
+    pd_vision_attn_x_f32,
+    pd_kv_append_nvf4_paged,
+    pd_q4x_qsa_attn_nvf4_paged,
+    pd_q8_0_moe_gate_up_xm,
+    pd_q8_0_moe_down_xm,
+    pd_conv_runs_silu,
+    pd_q8_0_moe_gate_up_pm,
+    pd_q8_0_moe_down_pm,
+    pd_q4x_qsa_attn_pair_paged,
+    pd_f8g_quant,
+    pd_f8g_moe_gate_up,
+    pd_f8g_moe_down,
+    pd_bf16_gemv_mrow_exact_f32,
+    pd_q4x_gdn_inpass,
+    pd_gated_delta_recurrent_seg_gp,
+    pd_q4x_group_norm_1p_h16,
+    pd_q4x_hc_inject_rn_h16,
+    pd_q4x_hc_combine_h16,
+    pd_q4x_hc_bcast_h16,
+    pd_q4x_hc_add_h16,
+    pd_q4x_combine_norm_h16,
+    pd_q4x_combine_norm_q8mmq_h16,
+    pd_q4x_combine_norm_q8mmq_ns_h16,
+    pd_q4x_combine_norm_q8mmq_nsi_h16,
+    pd_q8_0_gemm_mmq_pipe_hcmix_rn_h16,
+    pd_q4x_hc_widen_h16,
+    pd_q8_0_moe_down_pm_h16,
+    pd_moe_slot_combine_gated_h16,
+    pd_q4x_gdn_gated_norm_q8mmq,
+    pd_q4x_mul_sigmoid_q8mmq,
+    pd_q4x_gdn_inpass_runs,
+    pd_gated_delta_recurrent_seg_gp_runs,
+    pd_q8_0_gemv_dp4a_rows,
+    pd_gated_delta_recurrent_runs_slots_hold,
+    pd_q8_0_gemv_dp4a_sk,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {
@@ -2374,6 +2442,15 @@ PD_EXPORT const KernelTableV1* paddock_pack_kernels_v1(void) {
             t.f8d_gemm_mma_ks = NULL;
             t.f8_gemm_w8_o16 = NULL;
             t.f8r_gemm_mma_ks = NULL;
+            // block-scaled FP8 experts (1056-1058): e4m3 converts + e4m3
+            // mma.sync, bodies under PD_F8W8_OK. The engine then seats the
+            // checkpoint's experts as Q8_0.
+            t.f8g_quant = NULL;
+            t.f8g_moe_gate_up = NULL;
+            t.f8g_moe_down = NULL;
+            // QSA row pairs (1055): the raw-e4m3 widening is the sm_89 cvt;
+            // prefill keeps the per-row kernel
+            t.q4x_qsa_attn_pair_paged = NULL;
         }
         if (cma < 9) {
             // tile-linear f8 lane: bulk/mbarrier bodies are sm_90+ SASS
