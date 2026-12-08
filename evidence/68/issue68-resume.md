@@ -23,3 +23,7 @@ To resume, in this order, on the next power-on:
    so the runner phase is a no-op rebuild, and the disk phase is answered (refused, see the comment). The
    window needs: pack, gate, q4, q36, lane4, lane36 (`window.sh pack gate q4 q36 lane4 lane36`).
 4. Post the measured table and the adopt/retain/fix recommendation here.
+
+Owner answers in the asus session, 8 Dec about 20:05, verbatim: on accepting the GPU-window blocker as terminal,
+"Do not accept; keep goal open"; on a gh login on asus, "No, coordinator posts". So the goal stays open: the
+next session runs the window (window.sh pack gate q4 q36 lane4 lane36) and posts the measured recommendation.
