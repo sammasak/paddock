@@ -40,7 +40,7 @@ gate/up is not served under [moe_offload] yet"), and offload is required on 8 Gi
 | quant types of UD-Q4_K_M | supported for host-mapped offload, needs validation | kq_seat (load_gguf.rs 309-372): k-quant seats host-mapped under offload; i-quant (IQ4_XS) needs the pack's `kquant_iq` marker (slot 539); Q8_0 experts mixed with k-quant refused (the reason for not taking UD-Q4_K_XL) |
 | host-mapped experts + slot cache | supported, needs validation | the same seats, `KqSeat::Host` via `try_repack_kquant_host_mapped` |
 | lazy PLE | supported, needs validation | load_gguf.rs 678-722: `per_layer_token_embd.weight` stays a host mmap, IQ4_NL among the decoded types |
-| routed-expert disk tier (our T2 artifact) | missing for qwen4exp; refused cleanly | crates/paddock-runner/src/serving.rs:2918-2921 "[moe_offload] artifact: {arch} has no disk-backed expert path (qwen35 MoE files only)"; nothing in qwen4exp reads the artifact |
+| routed-expert disk tier (our T2 artifact) | missing for qwen4exp; refusal measured on asus | crates/paddock-runner/src/serving.rs:2918-2921 "[moe_offload] artifact: {arch} has no disk-backed expert path (qwen35 MoE files only)"; nothing in qwen4exp reads the artifact |
 | chat template, tool calls | supported upstream, needs validation | runner chat_template/qwen4.rs; parsers.rs:112 qwen4exp uses the QwenXml dialect, 377 notes `<tool_call>` are control tokens in Qwen4 |
 | GPU gates | exist upstream, owed | crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs (greedy continuation, `QWEN38FN_GGUF=<shard 1>`), gpu_qwen4exp_forward/chunked/paged_ab/spec, gpu_qwen4_verify_exact |
 
@@ -55,7 +55,10 @@ All in the sync worktree on asus, `CARGO_BUILD_JOBS=1` beside the live service, 
 | `devenv shell -- cargo test -p paddock-engine --lib qwen4 -- --test-threads=2` | 0 | | 2 passed, 0 failed (qwen4exp forward: moe_sorted_capacity_covers_every_group, multimodal layout_and_planes) |
 | `devenv shell -- cargo test -p paddock-runner --lib -- --test-threads=2 --skip engine_elected_env_names_have_live_readers` | 0 | 597 (both) | 840 passed, 0 failed, 1 ignored; includes the 8 chat_template::qwen4 tests (tools_ride_the_effort_turn_and_keep_their_edges, ids_match_the_reference_encoder, plain_turn_matches_the_template, ...) |
 
-Not run yet: the release build, the sm_86 pack of this tree (memory floor, see below) and every GPU gate.
+| `devenv shell -- cargo build --release -p paddock-runner` | 0 | 901 | target/release/paddock-runner of ea40d8e, built beside the service (1 job) |
+| that runner with `[moe_offload] artifact` on the Qwen4 UD-Q4_K_M shard 1, `CUDA_VISIBLE_DEVICES=-1`, loopback 11552 | 1 | under 1 | `server error error=engine startup: [moe_offload] artifact: qwen4exp has no disk-backed expert path (qwen35 MoE files only) - drop artifact to serve it host-mapped or resident`, logged after `loading model ... arch=qwen4exp`; no artifact file written; the card stayed at the service's 6903 MiB. The disk-tier row is answered: refused, fail-closed. |
+
+Not run yet: the sm_86 pack of this tree (memory floor, see below) and every GPU gate.
 
 ### Blocker: the GPU steps need an owner-approved maintenance window
 
@@ -75,8 +78,8 @@ PADDOCK_STRICT_GATES=1 PADDOCK_HEAVY_TESTS=1 PADDOCK_PACK=<pack> cargo test --re
 moe_offload on, no vision, no MTP: startup, 128- and 600-token greedy prompts, streaming, one tool-call round
 trip; (4) the matched A/B with the same runner build and harness on Qwen3.6 UD-Q4_K_XL (speed.py at 128 and
 600+ prompt tokens, 128 output tokens, 3 repeats each, cold and warm; TTFT, prefill and decode tok/s, VRAM and
-watts, cgroup peak); (5) the five local-lane tasks n01-n05 (lane5.py) on each model; (6) the disk tier: refused,
-recorded. Then the service restarts as it was.
+watts, cgroup peak); (5) the five local-lane tasks n01-n05 (lane5.py) on each model; (6) the disk tier: done
+above (refused). Then the service restarts as it was.
 
 Owner decision, 8 Dec 19:3x (asked in the asus session; answer verbatim): "Window next power-on (Recommended)".
 So the GPU steps wait for that window; this is not an accepted terminal blocker, and the criterion stays unmet.

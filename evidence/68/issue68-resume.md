@@ -19,6 +19,7 @@ To resume, in this order, on the next power-on:
    max_ctx 4096 for the bench, 16384 for the Pi lane tasks; vision and spec off). Each phase writes
    win/out/<phase>/ and a line to win/out/phases.txt. A phase can be run alone: `window.sh gate`.
    Dry check 8 Dec 19:48: it aborted with rc 2 because the service was active (as intended).
-   A release runner pre-build of the sync tree ran 19:49 to at most 20:40 beside the service (1 job);
-   cargo keeps its finished crates, so the window's runner phase starts from there.
+   The release runner of ea40d8e is already built (19:49 to 20:03, rc 0, ~/paddock-runs/w/t2/target/release),
+   so the runner phase is a no-op rebuild, and the disk phase is answered (refused, see the comment). The
+   window needs: pack, gate, q4, q36, lane4, lane36 (`window.sh pack gate q4 q36 lane4 lane36`).
 4. Post the measured table and the adopt/retain/fix recommendation here.

@@ -1,0 +1,5 @@
+2026-12-08T19:03:42.479682Z  INFO paddock_runner::startup: oom_score_adj left as configured value="200"
+2026-12-08T19:03:42.533780Z  INFO paddock_runner: [moe_offload] MoE experts served from disk (slot cache sized from what the serial lane leaves unless vram_gb caps it) artifact=/home/lukas/paddock-runs/w/q4/win/q4.experts
+2026-12-08T19:03:42.533796Z  INFO paddock_runner: qwen35 prefill chunk set by the config prefill_chunk_rows=1024
+2026-12-08T19:03:42.553519Z  INFO paddock_runner: loading model model=/home/lukas/paddock-runs/models/q4-35b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf device=cuda arch=qwen4exp
+2026-12-08T19:03:42.687858Z ERROR paddock_runner::startup: server error error=engine startup: [moe_offload] artifact: qwen4exp has no disk-backed expert path (qwen35 MoE files only) - drop artifact to serve it host-mapped or resident
