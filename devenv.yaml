@@ -1,0 +1,11 @@
+# Public inputs only, pinned as in flake.nix.
+inputs:
+  nixpkgs:
+    url: github:NixOS/nixpkgs/6774f7bc253789b113a4f39285dc0fa100abeacc
+  rust-overlay:
+    url: github:oxalica/rust-overlay/b88764907c1b2de6c0e206d8d9d9634d91c81334
+    overlays:
+      - default
+    inputs:
+      nixpkgs:
+        follows: nixpkgs
