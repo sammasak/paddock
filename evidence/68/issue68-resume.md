@@ -12,5 +12,13 @@ To resume, in this order, on the next power-on:
 1. Download: done (dl.log has both sha256 lines).
 2. Owner decision taken 8 Dec: "Window next power-on". The window: about 3 h with paddock.service stopped (by the owner or the
    monitor; this worker cannot and does not stop it), then restarted unchanged.
-3. In the window: the steps under "Window plan" in the comment above, one engine at a time, loopback only.
+3. In the window: `~/paddock-runs/w/q4/win/window.sh` on asus (copy in evidence/68/win/ on the fork branch
+   evidence/68-qwen4). It refuses to start while paddock.service is active or the card holds 1 GiB or more,
+   never stops or starts the service, and runs the phases pack, runner, gate, q4, q36, lane4, lane36, disk
+   (one engine at a time, loopback 127.0.0.1:11551, a 26G memory scope like the service, max_batch 1;
+   max_ctx 4096 for the bench, 16384 for the Pi lane tasks; vision and spec off). Each phase writes
+   win/out/<phase>/ and a line to win/out/phases.txt. A phase can be run alone: `window.sh gate`.
+   Dry check 8 Dec 19:48: it aborted with rc 2 because the service was active (as intended).
+   A release runner pre-build of the sync tree ran 19:49 to at most 20:40 beside the service (1 job);
+   cargo keeps its finished crates, so the window's runner phase starts from there.
 4. Post the measured table and the adopt/retain/fix recommendation here.
