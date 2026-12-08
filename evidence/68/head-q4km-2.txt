@@ -1,0 +1,5 @@
+version 3 tensors 1 kv 3
+KV split.no 1
+KV split.count 2
+KV split.tensors.count 912
+T per_layer_token_embd.weight IQ4_NL 1

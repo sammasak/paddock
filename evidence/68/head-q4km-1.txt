@@ -1,0 +1,126 @@
+version 3 tensors 911 kv 70
+KV general.architecture qwen4exp
+KV general.type model
+KV general.sampling.top_k 20
+KV general.sampling.top_p 0.949999988079071
+KV general.sampling.temp 1.0
+KV general.name Qwen4-35B-A3B
+KV general.size_label 256x23B
+KV general.license apache-2.0
+KV general.quantized_by Unsloth
+KV general.repo_url https://huggingface.co/unsloth
+KV general.tags ['unsloth']
+KV qwen4exp.block_count 41
+KV qwen4exp.context_length 1048576
+KV qwen4exp.embedding_length 2048
+KV qwen4exp.attention.head_count 16
+KV qwen4exp.attention.head_count_kv 2
+KV qwen4exp.rope.dimension_sections [11, 11, 10, 0]
+KV qwen4exp.rope.freq_base 10000000.0
+KV qwen4exp.attention.layer_norm_rms_epsilon 9.999999974752427e-07
+KV qwen4exp.expert_count 256
+KV qwen4exp.expert_used_count 8
+KV qwen4exp.attention.key_length 256
+KV qwen4exp.attention.value_length 256
+KV qwen4exp.expert_feed_forward_length 512
+KV qwen4exp.expert_shared_feed_forward_length 512
+KV qwen4exp.nextn_predict_layers 1
+KV qwen4exp.ssm.conv_kernel 4
+KV qwen4exp.ssm.state_size 128
+KV qwen4exp.ssm.group_count 16
+KV qwen4exp.ssm.time_step_rank 32
+KV qwen4exp.ssm.inner_size 4096
+KV qwen4exp.attention.recurrent_layers [True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, False]
+KV qwen4exp.full_attention_interval 4
+KV qwen4exp.rope.dimension_count 64
+KV qwen4exp.hyper_connection.count 4
+KV qwen4exp.hyper_connection.low_rank 256
+KV qwen4exp.attention.indexer.head_count 4
+KV qwen4exp.attention.indexer.key_length 128
+KV qwen4exp.attention.indexer.top_k 2048
+KV qwen4exp.attention.compress_ratios [0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 4]
+KV qwen4exp.ple.layers [1]
+KV qwen4exp.ple.ngram_size 3
+KV qwen4exp.ple.heads_per_ngram 8
+KV qwen4exp.ple.conv_kernel 4
+KV qwen4exp.ple.eos_token_id 248044
+KV qwen4exp.ple.image_token_id 248056
+KV qwen4exp.embedding_length_per_layer_input 128
+KV qwen4exp.ple.layer_multipliers [23703573157769, 20109073645365, 8052911324071]
+KV qwen4exp.ple.head_offsets [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747]
+KV qwen4exp.ple.head_vocab_sizes [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339]
+KV tokenizer.ggml.model gpt2
+KV tokenizer.ggml.pre qwen4
+KV general.quantization_version 2
+KV general.file_type 15
+KV quantize.imatrix.file Qwen4-35B-A3B-GGUF/imatrix_unsloth.gguf
+KV quantize.imatrix.dataset unsloth_calibration_Qwen4-35B-A3B.txt
+KV quantize.imatrix.entries_count 632
+KV quantize.imatrix.chunks_count 93
+KV split.no 0
+KV split.tensors.count 912
+KV split.count 2
+T blk.N.attn_k.weight Q5_K 1
+T blk.N.attn_k.weight Q8_0 10
+T blk.N.attn_k_norm.weight F32 11
+T blk.N.attn_output.weight Q5_K 1
+T blk.N.attn_output.weight Q8_0 10
+T blk.N.attn_q.weight Q5_K 1
+T blk.N.attn_q.weight Q8_0 10
+T blk.N.attn_q_norm.weight F32 11
+T blk.N.attn_qkv_gate.weight Q8_0 30
+T blk.N.attn_v.weight Q5_K 1
+T blk.N.attn_v.weight Q8_0 10
+T blk.N.ffn_down_exps.weight Q5_K 33
+T blk.N.ffn_down_exps.weight Q6_K 8
+T blk.N.ffn_down_shexp.weight Q5_K 1
+T blk.N.ffn_down_shexp.weight Q8_0 40
+T blk.N.ffn_gate_exps.weight IQ4_XS 8
+T blk.N.ffn_gate_exps.weight Q4_K 24
+T blk.N.ffn_gate_exps.weight Q5_K 9
+T blk.N.ffn_gate_inp.weight F32 41
+T blk.N.ffn_gate_inp_shexp.weight F32 41
+T blk.N.ffn_gate_shexp.weight Q5_K 1
+T blk.N.ffn_gate_shexp.weight Q8_0 40
+T blk.N.ffn_up_exps.weight IQ4_XS 8
+T blk.N.ffn_up_exps.weight Q4_K 24
+T blk.N.ffn_up_exps.weight Q5_K 9
+T blk.N.ffn_up_shexp.weight Q5_K 1
+T blk.N.ffn_up_shexp.weight Q8_0 40
+T blk.N.hc_attn_down_inject.weight Q5_K 1
+T blk.N.hc_attn_down_inject.weight Q8_0 40
+T blk.N.hc_attn_norm.weight F32 41
+T blk.N.hc_attn_up.weight Q5_K 1
+T blk.N.hc_attn_up.weight Q8_0 40
+T blk.N.hc_ffn_down_inject.weight Q5_K 1
+T blk.N.hc_ffn_down_inject.weight Q8_0 40
+T blk.N.hc_ffn_norm.weight F32 41
+T blk.N.hc_ffn_up.weight Q5_K 1
+T blk.N.hc_ffn_up.weight Q8_0 40
+T blk.N.indexer.k_norm.weight F32 11
+T blk.N.indexer.k_proj.weight BF16 11
+T blk.N.indexer.q_norm.weight F32 11
+T blk.N.indexer.q_proj.weight BF16 11
+T blk.N.nextn.eh_proj.weight Q5_K 1
+T blk.N.nextn.enorm.weight F32 1
+T blk.N.nextn.hc_head_down.weight Q5_K 1
+T blk.N.nextn.hc_head_norm.weight F32 1
+T blk.N.nextn.hc_head_up.weight Q5_K 1
+T blk.N.nextn.hnorm.weight F32 1
+T blk.N.ple_convNd.weight F16 1
+T blk.N.ple_key.weight BF16 1
+T blk.N.ple_norm_conv.weight F32 1
+T blk.N.ple_norm_key.weight F32 1
+T blk.N.ple_norm_query.weight F32 1
+T blk.N.ple_value.weight BF16 1
+T blk.N.ssm_a F32 30
+T blk.N.ssm_beta_alpha.weight Q8_0 30
+T blk.N.ssm_convNd.weight F32 30
+T blk.N.ssm_dt.bias F32 30
+T blk.N.ssm_norm.weight F32 30
+T blk.N.ssm_out.weight Q8_0 30
+T output.weight Q8_0 1
+T output_hc_down.weight Q8_0 1
+T output_hc_norm.weight F32 1
+T output_hc_up.weight Q8_0 1
+T token_embd.weight Q5_K 1
