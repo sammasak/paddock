@@ -2,7 +2,7 @@
 
 Window: the lenovo coordinator stopped paddock.service over the deploy user (its record: 07:45; this worker
 saw the unit inactive and the card at 9 MiB at 07:36:19) and started it again at 09:36; the answers in the
-asus session were the coordinator's, not the owner's. afterwards it matched the recorded state exactly (runner 824ngk5q, config m1069kjf, pack
+asus session were the coordinator's, not the owner's. Afterwards it matched the recorded state exactly (runner 824ngk5q, config m1069kjf, pack
 czsl7xaq, enabled, running) and answered: `/v1/models` lists Qwen3.6-35B-A3B-UD-Q4_K_XL, a chat request 200
 "Hello!" in 0.74 s, `/healthz` 200. One engine on the card at a time, loopback 127.0.0.1:11551, each runner in a
 `systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0` like the service, power limit 130 W unchanged.
