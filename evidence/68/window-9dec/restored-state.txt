@@ -1,0 +1,7 @@
+2026-12-09T09:37:26+01:00
+ActiveState=active
+SubState=running
+FragmentPath=/etc/systemd/system/paddock.service
+UnitFileState=enabled
+ActiveEnterTimestamp=Wed 2026-12-09 09:36:34 CET
+argv[]=/nix/store/824ngk5qg1dvh3rkcl33j0vrryw2xpmp-paddock-runner-0.1.21/bin/paddock-runner --config /nix/store/m1069kjfkqcx83611vfyfq6zxwpga68g-paddock.toml --kernel-pack /nix/store/czsl7xaq77xkkmwrvw0595ldwiq6ka4s-paddock-cuda-sm86-0.1.21/lib/paddock/pd-cuda-sm86.so 

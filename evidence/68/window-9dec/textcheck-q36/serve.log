@@ -1,0 +1,73 @@
+2026-12-09T08:09:48.632089Z  INFO paddock_runner::startup: oom_score_adj left as configured value="200"
+2026-12-09T08:09:48.686108Z  INFO paddock_runner: [moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)
+2026-12-09T08:09:48.686124Z  INFO paddock_runner: qwen35 prefill chunk set by the config prefill_chunk_rows=1024
+2026-12-09T08:09:48.705550Z  INFO paddock_runner: loading model model=/home/lukas/paddock-runs/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf device=cuda arch=qwen35moe
+2026-12-09T08:09:49.240349Z  INFO paddock_runner::serving: VRAM budget 7.3 GiB (config vram_budget) - load gate, pools and caches keep inside it
+2026-12-09T08:09:49.240540Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 MoE expert offload: routed-expert planes will be host-mapped (PADDOCK_MOE_HOST) host_gib=18.3203125
+2026-12-09T08:09:49.557573Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  input embeddings token_embd (Q8_0)      0.54 GB
+2026-12-09T08:09:49.557590Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  + first-use CUDA ctx / kernel modules    0.00 GB
+2026-12-09T08:09:50.020780Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 f8-ffn decode lane: gate check env_set=true has_f8d_kernel=true vram_headroom_gb=6 headroom_ok=false ffn_kind="moe"
+2026-12-09T08:09:50.020808Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 f8-ffn decode lane: result built=false f8row=false nvf4_src=false nvf4_wide_w4a4=true
+2026-12-09T08:09:50.020810Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 tcgen05 (f8t) FFN decode lane enabled=false built=false nvf4_src=false
+2026-12-09T08:09:50.020812Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 tcgen05 (f8t) mixer-projection decode lane layer=0 kind="deltanet" enabled=false built=false
+2026-12-09T08:09:50.575532Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 tcgen05 (f8t) mixer-projection decode lane layer=1 kind="deltanet" enabled=false built=false
+2026-12-09T08:10:08.942376Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  backbone weights (attn/deltanet/ffn)    1.68 GB
+2026-12-09T08:10:09.292522Z  INFO paddock_engine::gpu: VRAM residency split: pool live 2.68 GB · retained-not-live 0.07 GB (2.7% of live) · pool reserved 2.75 GB
+2026-12-09T08:10:09.292539Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  output head + norms + aux planes        0.54 GB
+2026-12-09T08:10:09.292541Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  = model resident total                  2.76 GB  (device free 5.22 GB)
+2026-12-09T08:10:09.292554Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  exact planes: backbone 1.60 GB/830 allocs · mtp 0.00/0 · head+norms 0.54/4 · embd 0.54
+2026-12-09T08:10:09.292557Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  derived lanes: f8-ffn 0.00 GB/0 allocs · proj w8/nv4/f8t 0.00/0 · fused gu|dn 0.00/0 · f8 head 0.00/0
+2026-12-09T08:10:09.292559Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  base 2.68 + derived 0.00 = 2.68 GB vs ledger-minus-ctx 2.76 GB -> allocator slack 0.08 GB across 835 allocations
+2026-12-09T08:10:09.292560Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  residency split: pool live 2.68 GB (audited 2.68 -> UNAUDITED 0.00) · pool retained-not-live 0.07 GB · ctx/modules/cuBLAS 0.01 GB · ledger 2.76 GB
+2026-12-09T08:10:09.292562Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35: k-quant weights resident (Q4_K/Q5_K/Q6_K/IQ4_XS mix) - W4A8 serving on every width: dp4a GEMV single-stream decode (PADDOCK_KQ_EXACT_GEMV=1 pins the exact-f32 oracle GEMV), int8 dp4a/K-split-MMA batch ladders, decode pipe on, spec/MTP on the same rungs (needs the file to ship the nextn block - unsloth UD exports strip it); MoE expert seats k-quant-resident too (token-batched decode + sorted kq-mma prefill classes)
+2026-12-09T08:10:09.356830Z  INFO paddock_engine::gpu_model::qwen35::forward: qwen35 VRAM  prefill scratch (cap=1025 rows)        0.64 GB
+2026-12-09T08:10:09.357632Z  INFO paddock_engine::kv_plan: KV plan family="qwen35" slots=1 max_ctx=4096 grant_gib=4.206674495711923 pool_gib=0.993804931640625 slot_state_gib=0.06226634979248047 pool_blocks=6513 token_capacity=104208 expert_cache_gib=1.6223577354103327 reserves=conv staging 0.50, checkpoint staging 0.18, draft state (spec) 0.00, prefill wave buffers 0.09, graph pools + headroom 0.75, kv-tier staging 0.00, vision tower pass 0.00, picture store 0.00
+2026-12-09T08:10:09.360283Z  INFO paddock_engine::gpu_model::qwen35::batch: qwen35 paged KV BUDGET POOL active (6513 blocks, 1.07 GB full-attn KV, blocks_per_slot=256)
+2026-12-09T08:10:09.360595Z  INFO paddock_engine::gpu_model::qwen35::batch: qwen35 paged zero-copy prefix cache active - checkpoints in pool pages pages_per_checkpoint=402 guaranteed=3 wanted=16
+2026-12-09T08:10:09.361994Z  INFO paddock_engine::gpu_model::qwen35::forward: qwen35 VRAM  prefill scratch (cap=65 rows)        0.23 GB
+2026-12-09T08:10:09.366201Z  INFO paddock_engine::gpu_model::qwen35: qwen35 MoE expert offload: VRAM slot cache seated (lower max_ctx / max_batch to grow it) slots=18 cache_gib=1.353515625 budget_gib=1.3723577354103327 pinned=false
+2026-12-09T08:10:09.366377Z  INFO paddock_engine::gpu_model::qwen35::batch: qwen35 VRAM plan audit: ledger vs plan after enable_batch expected_gib=7.055376639589667 ledger_gib=6.473463214933872 unplanned_mib=0.0 moe_cache_active=true
+2026-12-09T08:10:09.366551Z  INFO paddock_engine::service: paddock: single-user batched decode ON (decode pipe) - routing max_batch=1 through the batched loop.
+2026-12-09T08:10:09.366579Z  INFO paddock_engine::service: speculation policy: off
+[dnc-vl] ENGAGED (varlen chunked-GDN)
+[widenth-ws] mode=auto fixed=256 nsm=46
+[norm-acc] df (double-float, width-stable)
+[pf7rp-vl] ENGAGED (repacked packed varlen)
+2026-12-09T08:10:11.204301Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1836 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1836 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+[res-hoist] engaged (per-layer residual folded into next pre-norm)
+[fp8-mma] sm_86 has no e4m3 mma - the QK8/P8 krs arms stay unelected (they would store zeros)
+2026-12-09T08:10:11.470120Z  INFO paddock_engine::service: engine: batched warm wave done (1 prompts, 2104 ms)
+2026-12-09T08:10:11.470328Z  INFO paddock_engine::service: warm-up allocated 0.00 GiB beyond the planned serving state
+2026-12-09T08:10:11.470351Z  INFO paddock_engine::service: system memory once warm: 9.5 of 31.3 GiB free
+2026-12-09T08:10:11.470357Z  INFO paddock_engine::service: speculation policy: off
+2026-12-09T08:10:11.470473Z  INFO paddock_engine::tick_calibration: scheduler calibration: starting from the last run's step times path=/home/lukas/paddock/calibration/steps-061e6ad1ac49c5ac.txt pacer_ticks=14 spec_cells=0
+2026-12-09T08:10:11.472430Z  INFO paddock_runner: model ready model=local-q36
+2026-12-09T08:10:11.473127Z  INFO paddock_runner: PDF processing ready max_pages=20 long_edge=1568 rasterization=true
+2026-12-09T08:10:11.473135Z  INFO paddock_runner: default sampling for requests that send none temperature=1.0 top_k=20 top_p=0.949999988079071 min_p=0.0 source="this model's published defaults" cite="Qwen3.5/Qwen3.6 model cards, Best Practices (thinking + non-thinking general-task rows); Qwen3.6-27B and Qwen3.6-35B-A3B generation_config.json carry the thinking row verbatim"
+2026-12-09T08:10:11.473351Z DEBUG paddock_runner: paddock runner listening addr=127.0.0.1:11551 model_dirs=["/home/lukas/paddock/models"]
+
+  █▀▄ ▄▀▄ █▀▄ █▀▄ ▄▀▄ ▄▀▀ █▄▀   v0.1.23 (gea40d8e1)
+  █▀▀ █▀█ █ █ █ █ █ █ █   █▀▄   Copyright (c) 2026 Truespar. MIT OR Apache-2.0.
+  ▀   ▀ ▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀
+
+  API         http://127.0.0.1:11551  (OpenAI + Anthropic)
+  Bind        127.0.0.1:11551  (this machine only)
+  Device      cuda
+  Model       Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf
+  Models dir  /home/lukas/paddock/models
+  Config      loaded /home/lukas/paddock-runs/w/q4/win/q36.toml
+  Auth        none (loopback bind)
+  Studio      open Studio in the Paddock app or manager; this runner serves the API
+  Admin       /run/user/1000/paddock/runner-11551.sock (local, OS-identity auth)
+
+  Docs        https://truespar.com/paddock/docs
+
+  Press Ctrl+C to stop the server
+  Run with --help for all options
+
+2026-12-09T08:10:11.473448Z  INFO paddock_admin::server: admin surface listening (unix socket, 0700 dir) socket=/run/user/1000/paddock/runner-11551.sock
+2026-12-09T08:10:13.845568Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 951 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 951 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:10:19.389743Z  INFO paddock_runner: shutdown: draining engine and freeing device memory
+2026-12-09T08:10:19.624795Z  INFO paddock_engine::service::idle: engine: shutdown requested - leaving the scheduler (0 live)
+2026-12-09T08:10:21.153480Z  INFO paddock_engine::service: engine: generator dropped - device memory freed
+2026-12-09T08:10:21.153517Z  INFO paddock_runner: shutdown: device memory freed - exiting

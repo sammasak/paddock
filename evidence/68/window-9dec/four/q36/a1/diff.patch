@@ -1,0 +1,18 @@
+diff --git a/slug.py b/slug.py
+index 0ee77eb..a39b007 100644
+--- a/slug.py
++++ b/slug.py
+@@ -2,8 +2,11 @@ def slugify(title):
+     """Lower-case, words joined by single hyphens, only a-z and 0-9 kept."""
+     out = []
+     for ch in title.lower():
+-        if ch.isalnum():
++        if 'a' <= ch <= 'z' or '0' <= ch <= '9':
+             out.append(ch)
+         else:
+             out.append("-")
+-    return "".join(out)
++    result = "".join(out).strip("-")
++    # Collapse runs of hyphens into one
++    parts = result.split("-")
++    return "-".join(p for p in parts if p)

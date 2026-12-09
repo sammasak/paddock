@@ -1,0 +1,148 @@
+# HELP target_info Target metadata (OTel resource)
+# TYPE target_info gauge
+target_info{service_name="paddock-runner",service_version="0.1.23",service_instance_id="f20095bb-9f73-4bd5-82c7-c04bea9282e8"} 1
+# HELP paddock_build_info Build identity: semver + the commit that produced these bytes
+# TYPE paddock_build_info gauge
+paddock_build_info{version="0.1.23",commit="ea40d8e1"} 1
+# HELP process_start_time_seconds Unix time the runner process started (counter-reset detection)
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1796804194
+# HELP gen_ai_server_request_duration_seconds End-to-end request duration (arrival to response body complete)
+# TYPE gen_ai_server_request_duration_seconds histogram
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.01"} 0
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.02"} 0
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.04"} 0
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.08"} 0
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.16"} 0
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.32"} 0
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.64"} 0
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="1.28"} 1
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="2.56"} 1
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="5.12"} 1
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="10.24"} 3
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="20.48"} 10
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="40.96"} 15
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="81.92"} 21
+gen_ai_server_request_duration_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="+Inf"} 23
+gen_ai_server_request_duration_seconds_sum{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live"} 776.4810600950002
+gen_ai_server_request_duration_seconds_count{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live"} 23
+# HELP gen_ai_server_time_to_first_token_seconds Time from request arrival to the first generated token (tokenize, queue and prefill; not the first response byte), by prompt kind (fresh | resumed from the prefix cache)
+# TYPE gen_ai_server_time_to_first_token_seconds histogram
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="0.01"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="0.02"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="0.04"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="0.08"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="0.16"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="0.32"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="0.64"} 1
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="1.28"} 1
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="2.56"} 1
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="5.12"} 1
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="10.24"} 1
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="20.48"} 2
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="40.96"} 2
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="81.92"} 2
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh",le="+Inf"} 2
+gen_ai_server_time_to_first_token_seconds_sum{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh"} 12.730422455000001
+gen_ai_server_time_to_first_token_seconds_count{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="fresh"} 2
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="0.01"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="0.02"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="0.04"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="0.08"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="0.16"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="0.32"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="0.64"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="1.28"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="2.56"} 0
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="5.12"} 1
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="10.24"} 4
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="20.48"} 12
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="40.96"} 16
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="81.92"} 21
+gen_ai_server_time_to_first_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed",le="+Inf"} 21
+gen_ai_server_time_to_first_token_seconds_sum{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed"} 563.35470377
+gen_ai_server_time_to_first_token_seconds_count{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",prompt="resumed"} 21
+# HELP gen_ai_server_time_per_output_token_seconds Engine decode wall clock per output token
+# TYPE gen_ai_server_time_per_output_token_seconds histogram
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.01"} 0
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.02"} 0
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.04"} 1
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.08"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.16"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.32"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="0.64"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="1.28"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="2.56"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="5.12"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="10.24"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="20.48"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="40.96"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="81.92"} 23
+gen_ai_server_time_per_output_token_seconds_bucket{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live",le="+Inf"} 23
+gen_ai_server_time_per_output_token_seconds_sum{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live"} 1.0310877844363362
+gen_ai_server_time_per_output_token_seconds_count{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live"} 23
+# HELP paddock_prompt_tokens_total Prompt tokens processed
+# TYPE paddock_prompt_tokens_total counter
+paddock_prompt_tokens_total{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live"} 87238
+# HELP paddock_prompt_cached_tokens_total Prompt tokens served from the prefix cache (usage.cached_tokens)
+# TYPE paddock_prompt_cached_tokens_total counter
+paddock_prompt_cached_tokens_total{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live"} 77152
+# HELP paddock_generation_tokens_total Output tokens generated
+# TYPE paddock_generation_tokens_total counter
+paddock_generation_tokens_total{gen_ai_operation_name="chat",gen_ai_provider_name="paddock",gen_ai_request_model="Qwen3.6-35B-A3B-UD-Q4_K_XL",origin="live"} 4357
+# HELP paddock_request_failure_total Requests that did not complete normally, by class (4xx | 5xx | disconnect - a client that vanished mid-stream is not a success)
+# TYPE paddock_request_failure_total counter
+# HELP paddock_request_refused_total Requests refused at the edge before any prefill or queue admission, by reason (context_length: the prompt is longer than max_ctx)
+# TYPE paddock_request_refused_total counter
+paddock_request_refused_total{reason="context_length"} 0
+# HELP paddock_web_search_requests_total Server-executed web searches, by provider (the honest floor - every provider supports this even when it reports no cost)
+# TYPE paddock_web_search_requests_total counter
+# HELP paddock_web_search_credits_total Provider credits spent on web search (Tavily, Firecrawl - not comparable across providers, and not one per search)
+# TYPE paddock_web_search_credits_total counter
+# HELP paddock_web_search_cost_microdollars_total Web-search spend in millionths of a dollar, as the provider priced it (Exa; integer to keep money off floating point)
+# TYPE paddock_web_search_cost_microdollars_total counter
+# HELP paddock_spec_decode_draft_tokens_total Speculative tokens drafted
+# TYPE paddock_spec_decode_draft_tokens_total counter
+paddock_spec_decode_draft_tokens_total 0
+# HELP paddock_spec_decode_accepted_tokens_total Speculative tokens accepted by verification
+# TYPE paddock_spec_decode_accepted_tokens_total counter
+paddock_spec_decode_accepted_tokens_total 0
+# HELP paddock_num_requests_in_flight HTTP inference requests currently held (streaming bodies included)
+# TYPE paddock_num_requests_in_flight gauge
+paddock_num_requests_in_flight 0
+# HELP paddock_num_requests_running Sequences holding an engine slot right now (batch width)
+# TYPE paddock_num_requests_running gauge
+paddock_num_requests_running 0
+# HELP paddock_num_requests_waiting Requests submitted and not yet admitted to a slot (queue depth; preempted sequences excluded)
+# TYPE paddock_num_requests_waiting gauge
+paddock_num_requests_waiting 0
+# HELP paddock_kv_cache_usage_perc Paged-KV pool utilization, 0..1 (0 when no pool)
+# TYPE paddock_kv_cache_usage_perc gauge
+paddock_kv_cache_usage_perc 0.049264408152247266
+# HELP paddock_kv_pages_free Free paged-KV pages (page-granular, because the pool is)
+# TYPE paddock_kv_pages_free gauge
+paddock_kv_pages_free 7044
+# HELP paddock_kv_pages_used Paged-KV pages in use (the free gauge's complement - exposed directly so a consumer never reconstructs it from a ratio)
+# TYPE paddock_kv_pages_used gauge
+paddock_kv_pages_used 365
+# HELP paddock_prefix_cache_queries_total Prompt tokens prefilled (user-facing prefills), cumulative
+# TYPE paddock_prefix_cache_queries_total counter
+paddock_prefix_cache_queries_total 87494
+# HELP paddock_prefix_cache_hits_total Prompt tokens served from the prefix cache, cumulative
+# TYPE paddock_prefix_cache_hits_total counter
+paddock_prefix_cache_hits_total 77152
+# HELP paddock_prefix_state_writes_total Recurrent-state checkpoints written into the prefix cache
+# TYPE paddock_prefix_state_writes_total counter
+paddock_prefix_state_writes_total 328
+# HELP paddock_prefix_state_steals_total Checkpoints evicted (LRU) to seat a newer one
+# TYPE paddock_prefix_state_steals_total counter
+paddock_prefix_state_steals_total 72
+# HELP paddock_prefix_state_refused_total Checkpoint admissions the cache policy refused
+# TYPE paddock_prefix_state_refused_total counter
+paddock_prefix_state_refused_total 0
+# HELP paddock_moe_expert_slot_hits_total Routed MoE rows served from a resident expert slot (rows minus slot loads)
+# TYPE paddock_moe_expert_slot_hits_total counter
+paddock_moe_expert_slot_hits_total 542261
+# HELP paddock_moe_expert_slot_misses_total Experts loaded into a slot on a miss (pinned-mirror fills, or disk reads plus host-tier copies)
+# TYPE paddock_moe_expert_slot_misses_total counter
+paddock_moe_expert_slot_misses_total 846859

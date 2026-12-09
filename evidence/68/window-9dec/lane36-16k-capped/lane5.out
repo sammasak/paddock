@@ -1,0 +1,193 @@
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 56056)
+Traceback (most recent call last):
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 500, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 488, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 50, in do_POST
+    self._fwd(body, entry)
+    ~~~~~~~~~^^^^^^^^^^^^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 21, in _fwd
+    self.wfile.write(chunk); self.wfile.flush()
+    ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 845, in write
+    self._sock.sendall(b)
+    ~~~~~~~~~~~~~~~~~~^^^
+BrokenPipeError: [Errno 32] Broken pipe
+----------------------------------------
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 39640)
+Traceback (most recent call last):
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 500, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 488, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 50, in do_POST
+    self._fwd(body, entry)
+    ~~~~~~~~~^^^^^^^^^^^^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 12, in _fwd
+    with urllib.request.urlopen(req, timeout=3600) as r:
+         ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 493, in open
+    response = meth(req, response)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 602, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 531, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 611, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 400: Bad Request
+----------------------------------------
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 39648)
+Traceback (most recent call last):
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 500, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 488, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 50, in do_POST
+    self._fwd(body, entry)
+    ~~~~~~~~~^^^^^^^^^^^^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 12, in _fwd
+    with urllib.request.urlopen(req, timeout=3600) as r:
+         ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 493, in open
+    response = meth(req, response)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 602, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 531, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 611, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 400: Bad Request
+----------------------------------------
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 39308)
+Traceback (most recent call last):
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 500, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 488, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 50, in do_POST
+    self._fwd(body, entry)
+    ~~~~~~~~~^^^^^^^^^^^^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 12, in _fwd
+    with urllib.request.urlopen(req, timeout=3600) as r:
+         ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 493, in open
+    response = meth(req, response)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 602, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 531, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 611, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 400: Bad Request
+----------------------------------------
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 39314)
+Traceback (most recent call last):
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 500, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 488, in handle_one_request
+    method()
+    ~~~~~~^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 50, in do_POST
+    self._fwd(body, entry)
+    ~~~~~~~~~^^^^^^^^^^^^^
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 12, in _fwd
+    with urllib.request.urlopen(req, timeout=3600) as r:
+         ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 493, in open
+    response = meth(req, response)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 602, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 531, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 611, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 400: Bad Request
+----------------------------------------

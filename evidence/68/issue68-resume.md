@@ -27,3 +27,7 @@ To resume, in this order, on the next power-on:
 Owner answers in the asus session, 8 Dec about 20:05, verbatim: on accepting the GPU-window blocker as terminal,
 "Do not accept; keep goal open"; on a gh login on asus, "No, coordinator posts". So the goal stays open: the
 next session runs the window (window.sh pack gate q4 q36 lane4 lane36) and posts the measured recommendation.
+
+9 Dec: the window ran 07:36 to 09:36 (service stopped and started by the owner, restored and verified). The
+measured result and recommendation are in issue68-comment-2.md (retain Qwen3.6; Qwen4 fix path). Nothing left
+for a GPU window on this issue unless the fix path (dense_host for qwen4exp) is taken.

@@ -1,0 +1,68 @@
+diff --git a/geometry.py b/geometry.py
+index e02d1a6..c5d7eef 100644
+--- a/geometry.py
++++ b/geometry.py
+@@ -2,23 +2,23 @@
+ import math
+ 
+ 
++def _check_positive(name, value):
++    if not isinstance(value, (int, float)) or value <= 0:
++        raise ValueError(f"{name} must be a positive number, got {value!r}")
++
++
+ def rectangle_area(width, height):
+-    if not isinstance(width, (int, float)) or width <= 0:
+-        raise ValueError(f"width must be a positive number, got {width!r}")
+-    if not isinstance(height, (int, float)) or height <= 0:
+-        raise ValueError(f"height must be a positive number, got {height!r}")
++    _check_positive("width", width)
++    _check_positive("height", height)
+     return width * height
+ 
+ 
+ def circle_area(radius):
+-    if not isinstance(radius, (int, float)) or radius <= 0:
+-        raise ValueError(f"radius must be a positive number, got {radius!r}")
++    _check_positive("radius", radius)
+     return math.pi * radius * radius
+ 
+ 
+ def triangle_area(base, height):
+-    if not isinstance(base, (int, float)) or base <= 0:
+-        raise ValueError(f"base must be a positive number, got {base!r}")
+-    if not isinstance(height, (int, float)) or height <= 0:
+-        raise ValueError(f"height must be a positive number, got {height!r}")
++    _check_positive("base", base)
++    _check_positive("height", height)
+     return base * height / 2
+diff --git a/test_geometry.py b/test_geometry.py
+index 3ad7cf4..92e5dd9 100644
+--- a/test_geometry.py
++++ b/test_geometry.py
+@@ -1,7 +1,7 @@
+ import math
+ import unittest
+ 
+-from geometry import circle_area, rectangle_area, triangle_area
++from geometry import _check_positive, circle_area, rectangle_area, triangle_area
+ 
+ 
+ class T(unittest.TestCase):
+@@ -17,5 +17,16 @@ class T(unittest.TestCase):
+             circle_area("x")
+ 
+ 
++    def test_check_positive(self):
++        self.assertIsNone(_check_positive("width", 1))
++        self.assertIsNone(_check_positive("width", 2.5))
++        with self.assertRaisesRegex(ValueError, "width must be a positive number, got 0"):
++            _check_positive("width", 0)
++        with self.assertRaisesRegex(ValueError, "width must be a positive number, got -1"):
++            _check_positive("width", -1)
++        with self.assertRaisesRegex(ValueError, "width must be a positive number, got 'x'"):
++            _check_positive("width", "x")
++
++
+ if __name__ == "__main__":
+     unittest.main()

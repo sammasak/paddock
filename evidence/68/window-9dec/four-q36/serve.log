@@ -1,0 +1,174 @@
+2026-12-09T08:16:12.519377Z  INFO paddock_runner::startup: oom_score_adj left as configured value="200"
+2026-12-09T08:16:12.570510Z  INFO paddock_runner: [moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)
+2026-12-09T08:16:12.570528Z  INFO paddock_runner: qwen35 prefill chunk set by the config prefill_chunk_rows=1024
+2026-12-09T08:16:12.589796Z  INFO paddock_runner: loading model model=/home/lukas/paddock-runs/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf device=cuda arch=qwen35moe
+2026-12-09T08:16:13.122828Z  INFO paddock_runner::serving: VRAM budget 7.3 GiB (config vram_budget) - load gate, pools and caches keep inside it
+2026-12-09T08:16:13.123141Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 MoE expert offload: routed-expert planes will be host-mapped (PADDOCK_MOE_HOST) host_gib=18.3203125
+2026-12-09T08:16:13.443058Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  input embeddings token_embd (Q8_0)      0.54 GB
+2026-12-09T08:16:13.443070Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  + first-use CUDA ctx / kernel modules    0.00 GB
+2026-12-09T08:16:13.907370Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 f8-ffn decode lane: gate check env_set=true has_f8d_kernel=true vram_headroom_gb=6 headroom_ok=false ffn_kind="moe"
+2026-12-09T08:16:13.907405Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 f8-ffn decode lane: result built=false f8row=false nvf4_src=false nvf4_wide_w4a4=true
+2026-12-09T08:16:13.907407Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 tcgen05 (f8t) FFN decode lane enabled=false built=false nvf4_src=false
+2026-12-09T08:16:13.907409Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 tcgen05 (f8t) mixer-projection decode lane layer=0 kind="deltanet" enabled=false built=false
+2026-12-09T08:16:14.457278Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 tcgen05 (f8t) mixer-projection decode lane layer=1 kind="deltanet" enabled=false built=false
+2026-12-09T08:16:32.059353Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  backbone weights (attn/deltanet/ffn)    1.68 GB
+2026-12-09T08:16:32.509467Z  INFO paddock_engine::gpu: VRAM residency split: pool live 2.68 GB · retained-not-live 0.07 GB (2.7% of live) · pool reserved 2.75 GB
+2026-12-09T08:16:32.509485Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  output head + norms + aux planes        0.54 GB
+2026-12-09T08:16:32.509487Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM  = model resident total                  2.76 GB  (device free 5.22 GB)
+2026-12-09T08:16:32.509609Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  exact planes: backbone 1.60 GB/830 allocs · mtp 0.00/0 · head+norms 0.54/4 · embd 0.54
+2026-12-09T08:16:32.509613Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  derived lanes: f8-ffn 0.00 GB/0 allocs · proj w8/nv4/f8t 0.00/0 · fused gu|dn 0.00/0 · f8 head 0.00/0
+2026-12-09T08:16:32.509614Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  base 2.68 + derived 0.00 = 2.68 GB vs ledger-minus-ctx 2.76 GB -> allocator slack 0.08 GB across 835 allocations
+2026-12-09T08:16:32.509616Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35 VRAM audit  residency split: pool live 2.68 GB (audited 2.68 -> UNAUDITED 0.00) · pool retained-not-live 0.07 GB · ctx/modules/cuBLAS 0.01 GB · ledger 2.76 GB
+2026-12-09T08:16:32.509618Z  INFO paddock_engine::gpu_model::qwen35::load: qwen35: k-quant weights resident (Q4_K/Q5_K/Q6_K/IQ4_XS mix) - W4A8 serving on every width: dp4a GEMV single-stream decode (PADDOCK_KQ_EXACT_GEMV=1 pins the exact-f32 oracle GEMV), int8 dp4a/K-split-MMA batch ladders, decode pipe on, spec/MTP on the same rungs (needs the file to ship the nextn block - unsloth UD exports strip it); MoE expert seats k-quant-resident too (token-batched decode + sorted kq-mma prefill classes)
+2026-12-09T08:16:32.579231Z  INFO paddock_engine::gpu_model::qwen35::forward: qwen35 VRAM  prefill scratch (cap=1025 rows)        0.64 GB
+2026-12-09T08:16:32.579915Z  INFO paddock_engine::kv_plan: KV plan family="qwen35" slots=1 max_ctx=32768 grant_gib=4.206674495711923 pool_gib=1.130523681640625 slot_state_gib=0.06227302551269531 pool_blocks=7409 token_capacity=118544 expert_cache_gib=1.4856323096901178 reserves=conv staging 0.50, checkpoint staging 0.18, draft state (spec) 0.00, prefill wave buffers 0.09, graph pools + headroom 0.75, kv-tier staging 0.00, vision tower pass 0.00, picture store 0.00
+2026-12-09T08:16:32.581630Z  INFO paddock_engine::gpu_model::qwen35::batch: qwen35 paged KV BUDGET POOL active (7409 blocks, 1.21 GB full-attn KV, blocks_per_slot=2048)
+2026-12-09T08:16:32.582118Z  INFO paddock_engine::gpu_model::qwen35::batch: qwen35 paged zero-copy prefix cache active - checkpoints in pool pages pages_per_checkpoint=402 guaranteed=3 wanted=16
+2026-12-09T08:16:32.583602Z  INFO paddock_engine::gpu_model::qwen35::forward: qwen35 VRAM  prefill scratch (cap=65 rows)        0.23 GB
+2026-12-09T08:16:32.588832Z  INFO paddock_engine::gpu_model::qwen35: qwen35 MoE expert offload: VRAM slot cache seated (lower max_ctx / max_batch to grow it) slots=16 cache_gib=1.203125 budget_gib=1.2356323096901178 pinned=false
+2026-12-09T08:16:32.589015Z  INFO paddock_engine::gpu_model::qwen35::batch: qwen35 VRAM plan audit: ledger vs plan after enable_batch expected_gib=7.041711440309882 ledger_gib=6.459795482456684 unplanned_mib=0.0 moe_cache_active=true
+2026-12-09T08:16:32.589190Z  INFO paddock_engine::service: paddock: single-user batched decode ON (decode pipe) - routing max_batch=1 through the batched loop.
+2026-12-09T08:16:32.589212Z  INFO paddock_engine::service: speculation policy: off
+[dnc-vl] ENGAGED (varlen chunked-GDN)
+[widenth-ws] mode=auto fixed=256 nsm=46
+[norm-acc] df (double-float, width-stable)
+[pf7rp-vl] ENGAGED (repacked packed varlen)
+2026-12-09T08:16:34.426200Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1836 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1836 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+[res-hoist] engaged (per-layer residual folded into next pre-norm)
+[fp8-mma] sm_86 has no e4m3 mma - the QK8/P8 krs arms stay unelected (they would store zeros)
+2026-12-09T08:16:34.699955Z  INFO paddock_engine::service: engine: batched warm wave done (1 prompts, 2111 ms)
+2026-12-09T08:16:34.700320Z  INFO paddock_engine::service: warm-up allocated 0.00 GiB beyond the planned serving state
+2026-12-09T08:16:34.700343Z  INFO paddock_engine::service: system memory once warm: 9.6 of 31.3 GiB free
+2026-12-09T08:16:34.700406Z  INFO paddock_engine::service: speculation policy: off
+2026-12-09T08:16:34.700532Z  INFO paddock_engine::tick_calibration: scheduler calibration: starting from the last run's step times path=/home/lukas/paddock/calibration/steps-4b07680c174f1deb.txt pacer_ticks=97 spec_cells=0
+2026-12-09T08:16:34.702491Z  INFO paddock_runner: model ready model=Qwen3.6-35B-A3B-UD-Q4_K_XL
+2026-12-09T08:16:34.703283Z  INFO paddock_runner: PDF processing ready max_pages=20 long_edge=1568 rasterization=true
+2026-12-09T08:16:34.703539Z  INFO paddock_runner: default sampling for requests that send none temperature=1.0 top_k=20 top_p=0.949999988079071 min_p=0.0 source="this model's published defaults" cite="Qwen3.5/Qwen3.6 model cards, Best Practices (thinking + non-thinking general-task rows); Qwen3.6-27B and Qwen3.6-35B-A3B generation_config.json carry the thinking row verbatim"
+2026-12-09T08:16:34.703984Z DEBUG paddock_runner: paddock runner listening addr=127.0.0.1:11551 model_dirs=["/home/lukas/paddock/models"]
+
+  █▀▄ ▄▀▄ █▀▄ █▀▄ ▄▀▄ ▄▀▀ █▄▀   v0.1.23 (gea40d8e1)
+  █▀▀ █▀█ █ █ █ █ █ █ █   █▀▄   Copyright (c) 2026 Truespar. MIT OR Apache-2.0.
+  ▀   ▀ ▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀
+
+  API         http://127.0.0.1:11551  (OpenAI + Anthropic)
+  Bind        127.0.0.1:11551  (this machine only)
+  Device      cuda
+  Model       Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf
+  Models dir  /home/lukas/paddock/models
+  Config      loaded /home/lukas/paddock-runs/w/q4/win/q36-32k-four.toml
+  Auth        none (loopback bind)
+  Studio      open Studio in the Paddock app or manager; this runner serves the API
+  Admin       /run/user/1000/paddock/runner-11551.sock (local, OS-identity auth)
+
+  Docs        https://truespar.com/paddock/docs
+
+  Press Ctrl+C to stop the server
+  Run with --help for all options
+
+2026-12-09T08:16:34.705502Z  INFO paddock_admin::server: admin surface listening (unix socket, 0700 dir) socket=/run/user/1000/paddock/runner-11551.sock
+2026-12-09T08:16:42.746197Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 4182 ms wall (live 1, chunking 1): admit 0 prefill 0 mixed 4182 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:16:47.034798Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 4289 ms wall (live 1, chunking 1): admit 0 prefill 0 mixed 4288 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:16:50.553575Z DEBUG paddock_engine::gpu_model::qwen35::prefix: qwen35 anchor: user-turn checkpoint at 2784 (prompt 2786)
+2026-12-09T08:16:50.554329Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 3520 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 3519 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:16:57.204174Z DEBUG paddock_engine::gpu_model::qwen35::prefix: qwen35 anchor: user-turn checkpoint at 2864 (prompt 2873)
+2026-12-09T08:16:57.205107Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2524 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2523 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:17:03.835815Z DEBUG paddock_engine::gpu_model::qwen35::prefix: qwen35 anchor: user-turn checkpoint at 2816 (prompt 2827)
+2026-12-09T08:17:03.836751Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2156 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2156 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:17:09.887925Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 224 tok, idle 6297 ticks, recurred false, free idx 1, free pages 338
+2026-12-09T08:17:09.889117Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2052 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2052 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:17:10.298203Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 240 tok, idle 6475 ticks, recurred false, free idx 1, free pages 338
+2026-12-09T08:17:11.052391Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2768 tok, idle 6320 ticks, recurred true, free idx 1, free pages 352
+2026-12-09T08:17:11.707629Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2800 tok, idle 5991 ticks, recurred true, free idx 1, free pages 351
+2026-12-09T08:17:14.170310Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2528 tok, idle 5643 ticks, recurred true, free idx 1, free pages 338
+2026-12-09T08:17:14.170527Z DEBUG paddock_engine::gpu_model::qwen35::prefix: qwen35 anchor: user-turn checkpoint at 2800 (prompt 2802)
+2026-12-09T08:17:14.171508Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2114 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2114 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:17:14.839727Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2848 tok, idle 5476 ticks, recurred false, free idx 1, free pages 338
+2026-12-09T08:17:15.493226Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2880 tok, idle 5113 ticks, recurred false, free idx 1, free pages 337
+2026-12-09T08:17:17.890219Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2800 tok, idle 4426 ticks, recurred false, free idx 1, free pages 328
+2026-12-09T08:17:17.891367Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2044 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2044 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:17:18.428569Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2832 tok, idle 4097 ticks, recurred false, free idx 1, free pages 328
+2026-12-09T08:17:19.136961Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2912 tok, idle 3395 ticks, recurred false, free idx 1, free pages 327
+2026-12-09T08:17:26.250756Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2880 tok, idle 5036 ticks, recurred true, free idx 1, free pages 289
+2026-12-09T08:17:26.250966Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3072 tok, idle 5052 ticks, recurred false, free idx 1, free pages 289
+2026-12-09T08:17:26.252052Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 3010 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 3010 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:17:26.534550Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3088 tok, idle 5067 ticks, recurred false, free idx 1, free pages 289
+2026-12-09T08:17:27.204752Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3104 tok, idle 4889 ticks, recurred false, free idx 1, free pages 288
+2026-12-09T08:17:28.691783Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3136 tok, idle 4919 ticks, recurred false, free idx 1, free pages 286
+2026-12-09T08:17:54.574073Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2608 tok, idle 11954 ticks, recurred true, free idx 1, free pages 216
+2026-12-09T08:17:54.574278Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2784 tok, idle 12001 ticks, recurred false, free idx 1, free pages 216
+2026-12-09T08:17:54.575397Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 3644 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 3644 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:17:54.925967Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2832 tok, idle 11517 ticks, recurred false, free idx 1, free pages 216
+2026-12-09T08:17:55.568772Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2976 tok, idle 11553 ticks, recurred true, free idx 1, free pages 217
+2026-12-09T08:18:01.896149Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3200 tok, idle 13404 ticks, recurred false, free idx 1, free pages 208
+2026-12-09T08:18:15.518863Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3216 tok, idle 17845 ticks, recurred false, free idx 1, free pages 195
+2026-12-09T08:18:15.519067Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3328 tok, idle 16396 ticks, recurred false, free idx 1, free pages 195
+2026-12-09T08:18:15.520154Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2360 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2359 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:18:15.804641Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3072 tok, idle 16214 ticks, recurred false, free idx 1, free pages 224
+2026-12-09T08:18:16.498196Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3312 tok, idle 16201 ticks, recurred false, free idx 1, free pages 223
+2026-12-09T08:18:37.522705Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3328 tok, idle 21618 ticks, recurred false, free idx 1, free pages 137
+2026-12-09T08:18:37.522916Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3360 tok, idle 21231 ticks, recurred false, free idx 1, free pages 137
+2026-12-09T08:18:37.524050Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 4285 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 4285 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:18:37.922227Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3840 tok, idle 14678 ticks, recurred false, free idx 1, free pages 137
+2026-12-09T08:18:38.586978Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3280 tok, idle 14518 ticks, recurred false, free idx 1, free pages 200
+2026-12-09T08:18:42.808079Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3520 tok, idle 15776 ticks, recurred false, free idx 1, free pages 194
+2026-12-09T08:18:59.553963Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 4354 ms wall (live 1, chunking 1): admit 0 prefill 0 mixed 4354 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:00.817009Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3536 tok, idle 20587 ticks, recurred false, free idx 1, free pages 110
+2026-12-09T08:19:00.817248Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3680 tok, idle 18567 ticks, recurred false, free idx 1, free pages 110
+2026-12-09T08:19:00.818416Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1264 ms wall (live 1, chunking 0): admit 1 prefill 0 mixed 1264 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:01.229104Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3968 tok, idle 14482 ticks, recurred false, free idx 1, free pages 110
+2026-12-09T08:19:02.017455Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2832 tok, idle 14373 ticks, recurred false, free idx 1, free pages 183
+2026-12-09T08:19:23.676416Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 4290 ms wall (live 1, chunking 1): admit 0 prefill 0 mixed 4289 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:25.833158Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3072 tok, idle 21019 ticks, recurred false, free idx 1, free pages 83
+2026-12-09T08:19:25.833397Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3088 tok, idle 21076 ticks, recurred false, free idx 1, free pages 83
+2026-12-09T08:19:25.834517Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2158 ms wall (live 1, chunking 0): admit 1 prefill 0 mixed 2157 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:26.074525Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3488 tok, idle 15959 ticks, recurred false, free idx 1, free pages 83
+2026-12-09T08:19:26.812249Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3600 tok, idle 15805 ticks, recurred false, free idx 1, free pages 125
+2026-12-09T08:19:28.884087Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3840 tok, idle 16873 ticks, recurred true, free idx 1, free pages 120
+2026-12-09T08:19:28.885298Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1275 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1275 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:29.475371Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3856 tok, idle 16900 ticks, recurred true, free idx 1, free pages 120
+2026-12-09T08:19:30.258529Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3952 tok, idle 15456 ticks, recurred true, free idx 1, free pages 119
+2026-12-09T08:19:40.089357Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3632 tok, idle 14826 ticks, recurred true, free idx 1, free pages 104
+2026-12-09T08:19:40.090549Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1154 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1154 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:40.149618Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3872 tok, idle 14854 ticks, recurred true, free idx 1, free pages 104
+2026-12-09T08:19:40.878169Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3888 tok, idle 14882 ticks, recurred true, free idx 1, free pages 103
+2026-12-09T08:19:41.623760Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3744 tok, idle 8077 ticks, recurred false, free idx 1, free pages 102
+2026-12-09T08:19:44.279429Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3984 tok, idle 9146 ticks, recurred true, free idx 1, free pages 95
+2026-12-09T08:19:44.280597Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1592 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1592 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:44.787158Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4000 tok, idle 9154 ticks, recurred true, free idx 1, free pages 95
+2026-12-09T08:19:45.487434Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4240 tok, idle 8139 ticks, recurred true, free idx 1, free pages 94
+2026-12-09T08:19:51.030052Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4272 tok, idle 10570 ticks, recurred true, free idx 1, free pages 85
+2026-12-09T08:19:51.031245Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1215 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1215 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:19:51.176446Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4288 tok, idle 10586 ticks, recurred true, free idx 1, free pages 85
+2026-12-09T08:19:51.925244Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4288 tok, idle 6464 ticks, recurred true, free idx 1, free pages 84
+2026-12-09T08:19:52.694742Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4304 tok, idle 6481 ticks, recurred false, free idx 1, free pages 83
+2026-12-09T08:20:11.592926Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4320 tok, idle 13630 ticks, recurred true, free idx 1, free pages 46
+2026-12-09T08:20:11.594125Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2273 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2273 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:20:12.140948Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4336 tok, idle 13378 ticks, recurred true, free idx 1, free pages 46
+2026-12-09T08:20:12.900297Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4048 tok, idle 12593 ticks, recurred true, free idx 1, free pages 45
+2026-12-09T08:20:13.680421Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4112 tok, idle 12627 ticks, recurred false, free idx 1, free pages 44
+2026-12-09T08:20:31.590486Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4128 tok, idle 19662 ticks, recurred false, free idx 1, free pages 20
+2026-12-09T08:20:31.591671Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1209 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1209 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:20:32.043302Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4256 tok, idle 17608 ticks, recurred false, free idx 1, free pages 20
+2026-12-09T08:20:32.814768Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4512 tok, idle 17638 ticks, recurred true, free idx 1, free pages 111
+2026-12-09T08:20:35.569816Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4528 tok, idle 19242 ticks, recurred true, free idx 1, free pages 105
+2026-12-09T08:20:35.571002Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1205 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1205 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:20:36.248791Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4544 tok, idle 19273 ticks, recurred true, free idx 1, free pages 105
+2026-12-09T08:20:37.043741Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4560 tok, idle 19020 ticks, recurred true, free idx 1, free pages 104
+2026-12-09T08:20:38.924145Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4384 tok, idle 13478 ticks, recurred true, free idx 1, free pages 100
+2026-12-09T08:20:38.925347Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 967 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 967 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:20:39.383256Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4608 tok, idle 13507 ticks, recurred true, free idx 1, free pages 100
+2026-12-09T08:20:40.081501Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4624 tok, idle 13536 ticks, recurred true, free idx 1, free pages 99
+2026-12-09T08:20:40.843722Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4640 tok, idle 13276 ticks, recurred true, free idx 1, free pages 98
+2026-12-09T08:20:44.929157Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4928 tok, idle 8567 ticks, recurred true, free idx 1, free pages 89
+2026-12-09T08:20:44.930347Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1522 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1522 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:20:45.592359Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4960 tok, idle 8580 ticks, recurred true, free idx 1, free pages 89
+2026-12-09T08:20:46.279119Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4976 tok, idle 8593 ticks, recurred true, free idx 1, free pages 88
+2026-12-09T08:20:53.997314Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4992 tok, idle 10028 ticks, recurred true, free idx 1, free pages 51
+2026-12-09T08:20:53.997544Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 5024 tok, idle 10067 ticks, recurred true, free idx 1, free pages 51
+2026-12-09T08:20:53.998644Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2968 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2968 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:20:54.378537Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 5040 tok, idle 10105 ticks, recurred true, free idx 1, free pages 51
+2026-12-09T08:20:55.070518Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 5040 tok, idle 8875 ticks, recurred true, free idx 1, free pages 50
+2026-12-09T08:21:03.448301Z  INFO paddock_runner: shutdown: draining engine and freeing device memory
+2026-12-09T08:21:03.484727Z  INFO paddock_engine::service::idle: engine: shutdown requested - leaving the scheduler (0 live)
+2026-12-09T08:21:05.015040Z  INFO paddock_engine::service: engine: generator dropped - device memory freed
+2026-12-09T08:21:05.015079Z  INFO paddock_runner: shutdown: device memory freed - exiting

@@ -1,0 +1,1 @@
+{"sha": "215d76ad24cd1109", "delta_keys": ["content", "role"], "usage": {"prompt_tokens": 37, "completion_tokens": 128, "total_tokens": 165, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 37}}, "text": "1. 2\n2. 3\n3. 5\n4. 7\n5. 11\n6. 13\n7. 17\n8. 19\n9. 23\n10. 29\n11. 31\n12. 37\n13. 41\n14. 43\n15. 47\n16. 53\n17. 59\n18. 61\n19. 67\n20. 71\n2"}

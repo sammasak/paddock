@@ -1,0 +1,26 @@
+diff --git a/slug.py b/slug.py
+index 0ee77eb..3136b89 100644
+--- a/slug.py
++++ b/slug.py
+@@ -1,9 +1,17 @@
++import string
++
++_ALLOWED = set(string.ascii_lowercase + string.digits)
++
++
+ def slugify(title):
+     """Lower-case, words joined by single hyphens, only a-z and 0-9 kept."""
+     out = []
+     for ch in title.lower():
+-        if ch.isalnum():
++        if ch in _ALLOWED:
+             out.append(ch)
+         else:
+-            out.append("-")
+-    return "".join(out)
++            if out and out[-1] != "-":
++                out.append("-")
++    while out and out[-1] == "-":
++        out.pop()
++    return "".join(out)
+\ No newline at end of file

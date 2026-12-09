@@ -1,0 +1,5 @@
+2026-12-09T08:30:59+01:00 start lane4
+2026-12-09T08:48:29+01:00 end lane4 rc=0 wall_s=1050
+2026-12-09T08:48:29+01:00 start lane36
+2026-12-09T09:08:49+01:00 end lane36 rc=0 wall_s=1220
+2026-12-09T09:08:49+01:00 window script done; paddock.service is NOT restarted by this script

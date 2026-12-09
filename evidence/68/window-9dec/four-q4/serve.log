@@ -1,0 +1,207 @@
+2026-12-09T08:10:49.735115Z  INFO paddock_runner::startup: oom_score_adj left as configured value="200"
+2026-12-09T08:10:49.792313Z  INFO paddock_runner: [moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)
+2026-12-09T08:10:49.792329Z  INFO paddock_runner: qwen35 prefill chunk set by the config prefill_chunk_rows=1024
+2026-12-09T08:10:49.812132Z  INFO paddock_runner: loading model model=/home/lukas/paddock-runs/models/q4-35b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf device=cuda arch=qwen4exp
+2026-12-09T08:10:50.357189Z  INFO paddock_runner::serving: VRAM budget 7.3 GiB (config vram_budget) - load gate, pools and caches keep inside it
+2026-12-09T08:10:50.377064Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 0 (Gdn)
+2026-12-09T08:10:50.851160Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 1 (Gdn)
+2026-12-09T08:10:51.353469Z  INFO paddock_engine::gpu_model::qwen4exp::forward: qwen4exp: PLE n-gram table stays in the GGUF mmap (host lane)
+2026-12-09T08:10:51.353481Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 2 (Gdn)
+2026-12-09T08:10:51.826247Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 3 (Attention)
+2026-12-09T08:10:52.304652Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 4 (Gdn)
+2026-12-09T08:10:52.773518Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 5 (Gdn)
+2026-12-09T08:10:53.236201Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 6 (Gdn)
+2026-12-09T08:10:53.704990Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 7 (Attention)
+2026-12-09T08:10:54.165911Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 8 (Gdn)
+2026-12-09T08:10:54.647478Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 9 (Gdn)
+2026-12-09T08:10:55.123913Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 10 (Gdn)
+2026-12-09T08:10:55.598953Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 11 (Attention)
+2026-12-09T08:10:56.069867Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 12 (Gdn)
+2026-12-09T08:10:56.550933Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 13 (Gdn)
+2026-12-09T08:10:57.034362Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 14 (Gdn)
+2026-12-09T08:10:57.509520Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 15 (Attention)
+2026-12-09T08:10:57.991773Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 16 (Gdn)
+2026-12-09T08:10:58.469207Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 17 (Gdn)
+2026-12-09T08:10:58.957368Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 18 (Gdn)
+2026-12-09T08:10:59.445719Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 19 (Attention)
+2026-12-09T08:10:59.932651Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 20 (Gdn)
+2026-12-09T08:11:00.427144Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 21 (Gdn)
+2026-12-09T08:11:00.913224Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 22 (Gdn)
+2026-12-09T08:11:01.400449Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 23 (Attention)
+2026-12-09T08:11:01.893411Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 24 (Gdn)
+2026-12-09T08:11:02.375782Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 25 (Gdn)
+2026-12-09T08:11:02.899246Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 26 (Gdn)
+2026-12-09T08:11:03.717529Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 27 (Attention)
+2026-12-09T08:11:04.215518Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 28 (Gdn)
+2026-12-09T08:11:04.713898Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 29 (Gdn)
+2026-12-09T08:11:05.208413Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 30 (Gdn)
+2026-12-09T08:11:05.715835Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 31 (Attention)
+2026-12-09T08:11:06.221661Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 32 (Gdn)
+2026-12-09T08:11:06.815638Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 33 (Gdn)
+2026-12-09T08:11:07.410539Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 34 (Gdn)
+2026-12-09T08:11:08.034905Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 35 (Attention)
+2026-12-09T08:11:08.644751Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 36 (Gdn)
+2026-12-09T08:11:09.238820Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 37 (Gdn)
+2026-12-09T08:11:09.871770Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 38 (Gdn)
+2026-12-09T08:11:10.561513Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp gguf: layer 39 (Attention)
+2026-12-09T08:11:11.806852Z  INFO paddock_engine::gpu: VRAM residency split: pool live 3.01 GB · retained-not-live 0.11 GB (3.5% of live) · pool reserved 3.12 GB
+2026-12-09T08:11:11.807086Z DEBUG paddock_engine::gpu_model::qwen4exp::forward: qwen4exp: low-M cluster arm absent (pack entry true, k-quant dense planes true) - arm off
+2026-12-09T08:11:11.814210Z  INFO paddock_engine::kv_plan: KV plan family="qwen4exp" slots=1 max_ctx=32768 grant_gib=1.6332156620919704 pool_gib=0.6981086730957031 slot_state_gib=0.0 pool_blocks=4306 token_capacity=68896 expert_cache_gib=9.989365935325623e-5 reserves=graph pools + headroom 0.75, the pool's spare block 0.00, checkpoint staging 0.18
+2026-12-09T08:11:11.816627Z  INFO paddock_engine::gpu_model::qwen4exp::prefix: qwen4exp prefix cache: zero-copy radix over the KV pool; a checkpoint is 63 MB over 381 pool pages
+2026-12-09T08:11:11.848147Z  INFO paddock_engine::gpu: VRAM residency split: pool live 7.06 GB · retained-not-live 0.02 GB (0.3% of live) · pool reserved 7.08 GB
+2026-12-09T08:11:12.406569Z  INFO paddock_engine::gpu: VRAM residency split: pool live 7.27 GB · retained-not-live 0.05 GB (0.7% of live) · pool reserved 7.31 GB
+2026-12-09T08:11:12.406587Z  INFO paddock_engine::gpu_model::qwen4exp::forward::mtp: qwen4exp MTP head attached source=/home/lukas/paddock-runs/models/q4-35b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf resident_gib=0.19201207533478737 head_kv_gib=0.03125
+[q4x-mtp] head attached (/home/lukas/paddock-runs/models/q4-35b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf): 0.19 GiB resident incl. 0.03 GiB head KV
+2026-12-09T08:11:12.406621Z  WARN paddock_engine::gpu_model::qwen4exp::forward: qwen4exp MoE expert offload: no room for a slot cache - experts serve zero-copy over PCIe (slow); lower max_ctx or max_batch slots=0 budget_gib=0.05782175809144974
+[q4x-moe] 19.8 GiB of experts host-mapped; slot cache on 0 layers from 0.56 GiB headroom
+2026-12-09T08:11:12.406872Z  INFO paddock_engine::service: paddock: single-user batched decode ON (spec/drafter) - routing max_batch=1 through the batched loop.
+2026-12-09T08:11:12.408083Z  INFO paddock_engine::service: speculation policy: off
+2026-12-09T08:11:12.409896Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 256, true, true)]
+2026-12-09T08:11:12.433275Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=4096 threads=4 ms=23.047976000000002
+[widenth-ws] mode=auto fixed=256 nsm=46
+[norm-acc] df (double-float, width-stable)
+[pf7rp] ENGAGED (repacked-pane hd256 fp8)
+2026-12-09T08:11:14.263108Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1854 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1853 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:11:14.750933Z  INFO paddock_engine::service: engine: batched warm wave done (1 prompts, 2343 ms)
+2026-12-09T08:11:14.751172Z  INFO paddock_engine::service: warm-up allocated 0.00 GiB beyond the planned serving state
+2026-12-09T08:11:14.751194Z  INFO paddock_engine::service: system memory once warm: 8.3 of 31.3 GiB free
+2026-12-09T08:11:14.751257Z  INFO paddock_engine::service: speculation policy: off
+2026-12-09T08:11:14.751448Z  INFO paddock_engine::tick_calibration: scheduler calibration: starting from the last run's step times path=/home/lukas/paddock/calibration/steps-3ab47feb1ec1fdce.txt pacer_ticks=65 spec_cells=0
+2026-12-09T08:11:14.753172Z  INFO paddock_runner: model ready model=Qwen3.6-35B-A3B-UD-Q4_K_XL
+2026-12-09T08:11:14.754164Z  INFO paddock_runner: PDF processing ready max_pages=20 long_edge=1568 rasterization=true
+2026-12-09T08:11:14.754711Z  INFO paddock_runner: default sampling for requests that send none temperature=1.0 top_k=20 top_p=0.949999988079071 min_p=0.0 source="this model's published defaults" cite="Qwen4-35B-A3B model card, Best Practices (thinking + non-thinking rows); generation_config.json carries the thinking row verbatim"
+2026-12-09T08:11:14.755104Z DEBUG paddock_runner: paddock runner listening addr=127.0.0.1:11551 model_dirs=["/home/lukas/paddock/models"]
+
+  █▀▄ ▄▀▄ █▀▄ █▀▄ ▄▀▄ ▄▀▀ █▄▀   v0.1.23 (gea40d8e1)
+  █▀▀ █▀█ █ █ █ █ █ █ █   █▀▄   Copyright (c) 2026 Truespar. MIT OR Apache-2.0.
+  ▀   ▀ ▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀
+
+  API         http://127.0.0.1:11551  (OpenAI + Anthropic)
+  Bind        127.0.0.1:11551  (this machine only)
+  Device      cuda
+  Model       Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+  Models dir  /home/lukas/paddock/models
+  Config      loaded /home/lukas/paddock-runs/w/q4/win/q4-32k-four.toml
+  Auth        none (loopback bind)
+  Studio      open Studio in the Paddock app or manager; this runner serves the API
+  Admin       /run/user/1000/paddock/runner-11551.sock (local, OS-identity auth)
+
+  Docs        https://truespar.com/paddock/docs
+
+  Press Ctrl+C to stop the server
+  Run with --help for all options
+
+2026-12-09T08:11:14.756443Z  INFO paddock_admin::server: admin surface listening (unix socket, 0700 dir) socket=/run/user/1000/paddock/runner-11551.sock
+2026-12-09T08:11:15.822196Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 30, true, false)]
+2026-12-09T08:11:15.825610Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=480 threads=1 ms=3.364919
+2026-12-09T08:11:17.452466Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1630 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1630 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:11:19.009523Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 2687, true, true)]
+2026-12-09T08:11:19.158427Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=42992 threads=8 ms=148.514772
+2026-12-09T08:11:31.402034Z DEBUG paddock_engine::gpu_model::qwen4exp::pages: qwen4exp anchor: user-turn checkpoint at 2672 (prompt 2687)
+2026-12-09T08:11:31.403326Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 12394 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 12394 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:11:36.562020Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2416, 2774, true, true)]
+2026-12-09T08:11:36.573045Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=5728 threads=5 ms=10.950895000000001
+2026-12-09T08:11:39.425824Z DEBUG paddock_engine::gpu_model::qwen4exp::pages: qwen4exp anchor: user-turn checkpoint at 2768 (prompt 2774)
+2026-12-09T08:11:39.426813Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2865 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2865 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:11:41.171659Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 224 tok, idle 1718 ticks, recurred false, free idx 1, free pages 285
+2026-12-09T08:11:43.542320Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2512, 2728, true, true)]
+2026-12-09T08:11:43.542338Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 240 tok, idle 2238 ticks, recurred false, free idx 1, free pages 296
+2026-12-09T08:11:43.548127Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=3456 threads=3 ms=5.737773
+2026-12-09T08:11:45.757510Z DEBUG paddock_engine::gpu_model::qwen4exp::pages: qwen4exp anchor: user-turn checkpoint at 2720 (prompt 2728)
+2026-12-09T08:11:45.758454Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2216 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2216 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:11:46.244989Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2656 tok, idle 2411 ticks, recurred false, free idx 1, free pages 297
+2026-12-09T08:11:47.359094Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2672 tok, idle 2583 ticks, recurred false, free idx 1, free pages 296
+2026-12-09T08:11:47.984936Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2752, 2973, true, true)]
+2026-12-09T08:11:47.984949Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2416 tok, idle 1737 ticks, recurred true, free idx 1, free pages 303
+2026-12-09T08:11:47.999753Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=3536 threads=3 ms=14.763605
+2026-12-09T08:11:50.169168Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2184 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2184 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:11:50.309117Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2752 tok, idle 1935 ticks, recurred false, free idx 1, free pages 289
+2026-12-09T08:11:51.425883Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2832 tok, idle 1416 ticks, recurred false, free idx 1, free pages 288
+2026-12-09T08:11:58.121133Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2512 tok, idle 2400 ticks, recurred true, free idx 1, free pages 286
+2026-12-09T08:12:08.217210Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 2703, true, true)]
+2026-12-09T08:12:08.217230Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2704 tok, idle 4185 ticks, recurred false, free idx 1, free pages 277
+2026-12-09T08:12:08.217236Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2752 tok, idle 3839 ticks, recurred false, free idx 1, free pages 277
+2026-12-09T08:12:08.229608Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=43248 threads=8 ms=12.018577
+2026-12-09T08:12:20.549585Z DEBUG paddock_engine::gpu_model::qwen4exp::pages: qwen4exp anchor: user-turn checkpoint at 2688 (prompt 2703)
+2026-12-09T08:12:20.550371Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 12333 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 12333 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:12:20.550469Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2768 tok, idle 5567 ticks, recurred false, free idx 1, free pages 110
+2026-12-09T08:12:21.662353Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2752 tok, idle 4177 ticks, recurred true, free idx 1, free pages 118
+2026-12-09T08:12:22.775592Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2432, 3382, true, true)]
+2026-12-09T08:12:22.775617Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2944 tok, idle 4157 ticks, recurred false, free idx 1, free pages 282
+2026-12-09T08:12:22.775622Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2960 tok, idle 4156 ticks, recurred false, free idx 1, free pages 282
+2026-12-09T08:12:22.806225Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=15200 threads=8 ms=30.464591
+2026-12-09T08:12:28.272541Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 5497 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 5497 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:12:28.898998Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3056 tok, idle 3445 ticks, recurred false, free idx 1, free pages 222
+2026-12-09T08:12:30.012403Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3232 tok, idle 1481 ticks, recurred false, free idx 1, free pages 221
+2026-12-09T08:13:07.471956Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2720, 3179, true, true)]
+2026-12-09T08:13:07.471983Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2672 tok, idle 8942 ticks, recurred false, free idx 1, free pages 238
+2026-12-09T08:13:07.471990Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2720 tok, idle 8600 ticks, recurred false, free idx 1, free pages 238
+2026-12-09T08:13:07.488998Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=7344 threads=7 ms=16.935035000000003
+2026-12-09T08:13:10.894120Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 3422 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 3422 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:13:11.172074Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2432 tok, idle 8835 ticks, recurred true, free idx 1, free pages 211
+2026-12-09T08:13:12.284139Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3120 tok, idle 8824 ticks, recurred false, free idx 1, free pages 210
+2026-12-09T08:13:24.880180Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 3264, true, true)]
+2026-12-09T08:13:24.880203Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3360 tok, idle 11265 ticks, recurred false, free idx 1, free pages 199
+2026-12-09T08:13:24.880210Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3376 tok, idle 11264 ticks, recurred false, free idx 1, free pages 199
+2026-12-09T08:13:24.880217Z DEBUG paddock_engine::paged_radix: ckpt steal (live context needs pages): boundary 3936 tok, idle 3214 ticks, recurred false, free idx 1, free pages 0
+2026-12-09T08:13:24.892386Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=52224 threads=8 ms=11.748995
+2026-12-09T08:13:39.539269Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 14659 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 14659 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:13:41.695630Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2912 tok, idle 3463 ticks, recurred false, free idx 1, free pages 75
+2026-12-09T08:13:42.738671Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2688, 2755, true, true)]
+2026-12-09T08:13:42.738700Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3152 tok, idle 3632 ticks, recurred false, free idx 1, free pages 239
+2026-12-09T08:13:42.739977Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=1072 threads=1 ms=1.25549
+2026-12-09T08:13:43.901667Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1163 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1163 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:13:44.735685Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3168 tok, idle 3978 ticks, recurred false, free idx 1, free pages 234
+2026-12-09T08:13:45.569807Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 4007, true, true)]
+2026-12-09T08:13:45.569823Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3376 tok, idle 1465 ticks, recurred false, free idx 1, free pages 234
+2026-12-09T08:13:45.569833Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2992 tok, idle 1096 ticks, recurred false, free idx 1, free pages 275
+2026-12-09T08:13:45.569838Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3232 tok, idle 1095 ticks, recurred false, free idx 1, free pages 275
+2026-12-09T08:13:45.584898Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=64112 threads=8 ms=14.544683
+2026-12-09T08:14:03.260925Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 17691 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 17691 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:14:03.816902Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3248 tok, idle 1598 ticks, recurred false, free idx 1, free pages 24
+2026-12-09T08:14:04.930013Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3296 tok, idle 1438 ticks, recurred false, free idx 1, free pages 23
+2026-12-09T08:14:05.764929Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2720, 3412, true, true)]
+2026-12-09T08:14:05.764955Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2736 tok, idle 1268 ticks, recurred false, free idx 1, free pages 229
+2026-12-09T08:14:05.764961Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2752 tok, idle 1267 ticks, recurred false, free idx 1, free pages 229
+2026-12-09T08:14:05.767522Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=11072 threads=8 ms=2.46088
+2026-12-09T08:14:10.152219Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 4388 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 4387 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:14:10.916602Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2768 tok, idle 1523 ticks, recurred false, free idx 1, free pages 185
+2026-12-09T08:14:12.029784Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3744 tok, idle 1324 ticks, recurred false, free idx 1, free pages 189
+2026-12-09T08:14:28.378438Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 3343, true, true)]
+2026-12-09T08:14:28.378464Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3984 tok, idle 4617 ticks, recurred false, free idx 1, free pages 175
+2026-12-09T08:14:28.378471Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4000 tok, idle 4616 ticks, recurred false, free idx 1, free pages 175
+2026-12-09T08:14:28.378478Z DEBUG paddock_engine::paged_radix: ckpt steal (live context needs pages): boundary 4032 tok, idle 4111 ticks, recurred false, free idx 1, free pages 0
+2026-12-09T08:14:28.392048Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=53488 threads=8 ms=13.124538
+2026-12-09T08:14:43.361835Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 14984 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 14983 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:14:44.478490Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3152 tok, idle 4357 ticks, recurred false, free idx 1, free pages 53
+2026-12-09T08:14:52.848719Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2688, 3033, true, true)]
+2026-12-09T08:14:52.848741Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3392 tok, idle 6031 ticks, recurred false, free idx 1, free pages 210
+2026-12-09T08:14:52.848748Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3408 tok, idle 6030 ticks, recurred false, free idx 1, free pages 210
+2026-12-09T08:14:52.863950Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=5520 threads=5 ms=15.134954
+2026-12-09T08:14:55.621228Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 2773 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 2773 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:14:56.039961Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3664 tok, idle 2852 ticks, recurred false, free idx 1, free pages 188
+2026-12-09T08:14:57.155568Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3072 tok, idle 2671 ticks, recurred false, free idx 1, free pages 246
+2026-12-09T08:15:19.604196Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 0, 4076, true, true)]
+2026-12-09T08:15:19.604222Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3312 tok, idle 6885 ticks, recurred false, free idx 1, free pages 226
+2026-12-09T08:15:19.604233Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3328 tok, idle 6884 ticks, recurred false, free idx 1, free pages 226
+2026-12-09T08:15:19.604244Z DEBUG paddock_engine::paged_radix: ckpt steal (live context needs pages): boundary 3472 tok, idle 4958 ticks, recurred false, free idx 1, free pages 0
+2026-12-09T08:15:19.618817Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=65216 threads=8 ms=13.985993
+2026-12-09T08:15:37.572906Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 17969 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 17969 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:15:38.897959Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 2768 tok, idle 5368 ticks, recurred false, free idx 1, free pages 23
+2026-12-09T08:15:44.686366Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 2720, 3712, true, true)]
+2026-12-09T08:15:44.686386Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3008 tok, idle 6839 ticks, recurred false, free idx 1, free pages 182
+2026-12-09T08:15:44.686392Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3024 tok, idle 6838 ticks, recurred false, free idx 1, free pages 182
+2026-12-09T08:15:44.690076Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=15872 threads=8 ms=3.548054
+2026-12-09T08:15:50.317807Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 5632 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 5631 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:15:51.359957Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3376 tok, idle 2873 ticks, recurred false, free idx 1, free pages 119
+2026-12-09T08:15:52.472992Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 3808 tok, idle 2689 ticks, recurred false, free idx 1, free pages 161
+2026-12-09T08:15:52.876454Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::chunked: qwen4exp mixed tick nd=0 room=4096 spans=[(0, 3744, 3820, true, true)]
+2026-12-09T08:15:52.876474Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4048 tok, idle 2924 ticks, recurred false, free idx 1, free pages 161
+2026-12-09T08:15:52.879380Z DEBUG paddock_engine::gpu_model::qwen4exp::forward::ple: qwen4exp PLE gather rows=1216 threads=1 ms=2.880905
+2026-12-09T08:15:54.120969Z DEBUG paddock_engine::service: tick-stall (prefill only, nobody waiting): 1245 ms wall (live 1, chunking 0): admit 0 prefill 0 mixed 1245 spec 0 decode 0 sample+emit 0 ms early_exit_phase=Some("mixed")
+2026-12-09T08:15:54.330838Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4064 tok, idle 3402 ticks, recurred false, free idx 1, free pages 156
+2026-12-09T08:15:55.445359Z DEBUG paddock_engine::paged_radix: ckpt steal (checkpoint alloc): boundary 4176 tok, idle 1830 ticks, recurred false, free idx 1, free pages 155
+2026-12-09T08:16:04.495371Z  INFO paddock_runner: shutdown: draining engine and freeing device memory
+2026-12-09T08:16:04.647035Z  INFO paddock_engine::service::idle: engine: shutdown requested - leaving the scheduler (0 live)
+2026-12-09T08:16:06.424415Z  INFO paddock_engine::service: engine: generator dropped - device memory freed
+2026-12-09T08:16:06.424457Z  INFO paddock_runner: shutdown: device memory freed - exiting

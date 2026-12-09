@@ -1,0 +1,75 @@
+Traceback (most recent call last):
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 52, in <module>
+    http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 457, in __init__
+    self.server_bind()
+    ~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 148, in server_bind
+    socketserver.TCPServer.server_bind(self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 478, in server_bind
+    self.socket.bind(self.server_address)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 98] Address already in use
+{"task": "n01", "attempt": 1, "pi_rc": 0, "seconds": 204.0, "model_calls": 15, "served_by": "127.0.0.1:11551 direct", "prompt_tokens": 201448, "cached_tokens": 188048, "completion_tokens": 1781, "service_prompt_delta": 201448.0, "service_generation_delta": 1781.0, "lengths": 0, "own_check_on_head": true, "diff": [" 1 file changed, 1 insertion(+), 2 deletions(-)"], "uncommitted": "", "gate": {"head": "d1dc9e82e12d3b46bc846464e7cdd549c6a406a0", "lines": 3, "result": "passed", "failed": "none"}}
+Traceback (most recent call last):
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 52, in <module>
+    http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 457, in __init__
+    self.server_bind()
+    ~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 148, in server_bind
+    socketserver.TCPServer.server_bind(self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 478, in server_bind
+    self.socket.bind(self.server_address)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 98] Address already in use
+{"task": "n02", "attempt": 1, "pi_rc": 0, "seconds": 131.7, "model_calls": 0, "served_by": "error", "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "service_prompt_delta": 112616.0, "service_generation_delta": 975.0, "lengths": 0, "own_check_on_head": true, "diff": [" 1 file changed, 1 insertion(+), 2 deletions(-)"], "uncommitted": "", "gate": {"head": "fa189e6256cd2befe3b1bad893e20f3b22f02194", "lines": 3, "result": "passed", "failed": "none"}}
+Traceback (most recent call last):
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 52, in <module>
+    http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 457, in __init__
+    self.server_bind()
+    ~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 148, in server_bind
+    socketserver.TCPServer.server_bind(self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 478, in server_bind
+    self.socket.bind(self.server_address)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 98] Address already in use
+{"task": "n03", "attempt": 1, "pi_rc": 0, "seconds": 224.5, "model_calls": 0, "served_by": "error", "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "service_prompt_delta": 232712.0, "service_generation_delta": 2042.0, "lengths": 0, "own_check_on_head": true, "diff": [" 1 file changed, 1 insertion(+), 2 deletions(-)"], "uncommitted": "", "gate": {"head": "3520c14c23ce0cba8a9fa27ef2a18b02f35ee3cc", "lines": 3, "result": "passed", "failed": "none"}}
+Traceback (most recent call last):
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 52, in <module>
+    http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 457, in __init__
+    self.server_bind()
+    ~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 148, in server_bind
+    socketserver.TCPServer.server_bind(self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 478, in server_bind
+    self.socket.bind(self.server_address)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 98] Address already in use
+{"task": "n04", "attempt": 1, "pi_rc": 0, "seconds": 245.7, "model_calls": 0, "served_by": "error", "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "service_prompt_delta": 246958.0, "service_generation_delta": 2174.0, "lengths": 0, "own_check_on_head": true, "diff": [" 1 file changed, 1 insertion(+), 2 deletions(-)"], "uncommitted": "", "gate": {"head": "977e33945d38ee3630852e9eb941afa4094b0c57", "lines": 3, "result": "passed", "failed": "none"}}
+Traceback (most recent call last):
+  File "/home/lukas/paddock-runs/w/four/proxy4.py", line 52, in <module>
+    http.server.ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 457, in __init__
+    self.server_bind()
+    ~~~~~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/server.py", line 148, in server_bind
+    socketserver.TCPServer.server_bind(self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socketserver.py", line 478, in server_bind
+    self.socket.bind(self.server_address)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 98] Address already in use
+{"task": "n05", "attempt": 1, "pi_rc": 0, "seconds": 201.9, "model_calls": 0, "served_by": "error", "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "service_prompt_delta": 198435.0, "service_generation_delta": 1594.0, "lengths": 0, "own_check_on_head": true, "diff": [" 1 file changed, 1 insertion(+), 2 deletions(-)"], "uncommitted": "", "gate": {"head": "c151b6301b7fdaad8e5c2822b098e97f31d9035e", "lines": 3, "result": "passed", "failed": "none"}}

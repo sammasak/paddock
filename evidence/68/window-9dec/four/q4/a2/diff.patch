@@ -1,0 +1,68 @@
+diff --git a/tests/test_store.py b/tests/test_store.py
+index a0b2223..df81fe1 100644
+--- a/tests/test_store.py
++++ b/tests/test_store.py
+@@ -19,5 +19,17 @@ class StoreTest(unittest.TestCase):
+         self.assertEqual(run(s, ["list"]), "2 b")
+ 
+ 
++    def test_priority_sorting(self):
++        s = Store()
++        run(s, ["add", "low"])
++        run(s, ["add", "--priority", "2", "call", "bank"])
++        run(s, ["add", "--priority", "2", "urgent"])
++        run(s, ["add", "--priority", "1", "medium"])
++        self.assertEqual(
++            run(s, ["list"]),
++            "2 call bank\n3 urgent\n4 medium\n1 low",
++        )
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/todo/cli.py b/todo/cli.py
+index a252ae8..ea33b67 100644
+--- a/todo/cli.py
++++ b/todo/cli.py
+@@ -7,7 +7,11 @@ from todo.store import Store
+ def run(store, argv):
+     cmd, args = argv[0], argv[1:]
+     if cmd == "add":
+-        item = store.add(" ".join(args))
++        priority = 0
++        if args and args[0] == "--priority":
++            priority = int(args[1])
++            args = args[2:]
++        item = store.add(" ".join(args), priority=priority)
+         return f"added {item.id}: {item.title}"
+     if cmd == "done":
+         item = store.complete(int(args[0]))
+diff --git a/todo/store.py b/todo/store.py
+index 4991d1f..49b6ac6 100644
+--- a/todo/store.py
++++ b/todo/store.py
+@@ -7,14 +7,15 @@ class Item:
+     id: int
+     title: str
+     done: bool = False
++    priority: int = 0
+ 
+ 
+ @dataclass
+ class Store:
+     items: list = field(default_factory=list)
+ 
+-    def add(self, title):
+-        item = Item(id=len(self.items) + 1, title=title)
++    def add(self, title, priority=0):
++        item = Item(id=len(self.items) + 1, title=title, priority=priority)
+         self.items.append(item)
+         return item
+ 
+@@ -26,4 +27,5 @@ class Store:
+         raise KeyError(item_id)
+ 
+     def pending(self):
+-        return [i for i in self.items if not i.done]
++        return sorted((i for i in self.items if not i.done),
++                      key=lambda i: (-i.priority, i.id))

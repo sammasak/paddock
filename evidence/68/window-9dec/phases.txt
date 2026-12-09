@@ -16,3 +16,13 @@
 2026-12-09T08:04:56+01:00 start q4
 2026-12-09T08:06:57+01:00 end q4 rc=0 wall_s=121
 2026-12-09T08:06:57+01:00 start lane4
+2026-12-09T08:29:05+01:00 end lane4 rc=0 wall_s=1328
+2026-12-09T08:29:05+01:00 window script done; paddock.service is NOT restarted by this script
+2026-12-09T08:29:16+01:00 start lane36
+2026-12-09T08:30:55+01:00 stopped lane36 16k by hand: Pi caps the first call at 1 token at contextWindow 16384 (prompt 11.9k), same as lane4; rerun both at 32k
+2026-12-09T08:30:59+01:00 start lane4
+2026-12-09T08:48:29+01:00 end lane4 rc=0 wall_s=1050
+2026-12-09T08:48:29+01:00 start lane36
+2026-12-09T09:08:49+01:00 end lane36 rc=0 wall_s=1220
+2026-12-09T09:08:49+01:00 window script done; paddock.service is NOT restarted by this script
+2026-12-09T09:37:32+01:00 service restored by the owner, verified: unit matches found state, /v1/models, chat 200, healthz
