@@ -10,7 +10,7 @@ State when asus went down:
 
 To resume, in this order, on the next power-on:
 1. Download: done (dl.log has both sha256 lines).
-2. Owner decision taken 8 Dec: "Window next power-on". The window: about 3 h with paddock.service stopped (by the owner or the
+2. Decision taken 8 Dec in the asus session (answer "Window next power-on"; the session did not say whose answer it was). The window: about 3 h with paddock.service stopped (by the coordinator or the
    monitor; this worker cannot and does not stop it), then restarted unchanged.
 3. In the window: `~/paddock-runs/w/q4/win/window.sh` on asus (copy in evidence/68/win/ on the fork branch
    evidence/68-qwen4). It refuses to start while paddock.service is active or the card holds 1 GiB or more,
@@ -24,10 +24,10 @@ To resume, in this order, on the next power-on:
    window needs: pack, gate, q4, q36, lane4, lane36 (`window.sh pack gate q4 q36 lane4 lane36`).
 4. Post the measured table and the adopt/retain/fix recommendation here.
 
-Owner answers in the asus session, 8 Dec about 20:05, verbatim: on accepting the GPU-window blocker as terminal,
+Answers in the asus session, 8 Dec about 20:05, verbatim (the session did not say they were the owner's): on accepting the GPU-window blocker as terminal,
 "Do not accept; keep goal open"; on a gh login on asus, "No, coordinator posts". So the goal stays open: the
 next session runs the window (window.sh pack gate q4 q36 lane4 lane36) and posts the measured recommendation.
 
-9 Dec: the window ran 07:36 to 09:36 (service stopped and started by the owner, restored and verified). The
+9 Dec: the window ran 07:36 to 09:36 (service stopped and started by the lenovo coordinator over the deploy user, restored and verified). The
 measured result and recommendation are in issue68-comment-2.md (retain Qwen3.6; Qwen4 fix path). Nothing left
 for a GPU window on this issue unless the fix path (dense_host for qwen4exp) is taken.

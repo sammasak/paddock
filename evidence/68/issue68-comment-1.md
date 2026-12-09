@@ -81,7 +81,7 @@ trip; (4) the matched A/B with the same runner build and harness on Qwen3.6 UD-Q
 watts, cgroup peak); (5) the five local-lane tasks n01-n05 (lane5.py) on each model; (6) the disk tier: done
 above (refused). Then the service restarts as it was.
 
-Owner decision, 8 Dec 19:3x (asked in the asus session; answer verbatim): "Window next power-on (Recommended)".
+Decision, 8 Dec 19:3x (asked in the asus session, which did not say whose answer it was; verbatim): "Window next power-on (Recommended)".
 So the GPU steps wait for that window; this is not an accepted terminal blocker, and the criterion stays unmet.
 
 Recommendation today: none measured yet. Retain Qwen3.6 until the window runs.
