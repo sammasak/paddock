@@ -1,0 +1,6 @@
+2026-12-09T06:52:06.583662Z  INFO paddock_runner::startup: oom_score_adj left as configured value="200"
+2026-12-09T06:52:06.638080Z  INFO paddock_runner: [moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)
+2026-12-09T06:52:06.638095Z  INFO paddock_runner: qwen35 prefill chunk set by the config prefill_chunk_rows=1024
+2026-12-09T06:52:06.657971Z  INFO paddock_runner: loading model model=/home/lukas/paddock-runs/models/q4-35b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf device=cuda arch=qwen4exp
+2026-12-09T06:52:07.116837Z  INFO paddock_runner::serving: VRAM budget 7.3 GiB (config vram_budget) - load gate, pools and caches keep inside it
+2026-12-09T06:52:07.123984Z ERROR paddock_runner::startup: server error error=engine startup: kernel pack has no qwen4exp family (slots 506-516) - rebuild packs/cuda

@@ -1,0 +1,8 @@
+2026-12-09T07:04:56.621420Z  INFO paddock_runner: [moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)
+2026-12-09T07:04:57.147494Z  INFO paddock_runner::serving: VRAM budget 7.3 GiB (config vram_budget) - load gate, pools and caches keep inside it
+2026-12-09T07:05:17.687270Z  INFO paddock_engine::gpu: VRAM residency split: pool live 3.01 GB · retained-not-live 0.11 GB (3.5% of live) · pool reserved 3.12 GB
+2026-12-09T07:05:17.694701Z  INFO paddock_engine::kv_plan: KV plan family="qwen4exp" slots=1 max_ctx=4096 grant_gib=1.6800906620919704 pool_gib=0.7449626922607422 slot_state_gib=0.0 pool_blocks=4595 token_capacity=73520 expert_cache_gib=0.00012087449431419373 reserves=graph pools + headroom 0.75, th
+2026-12-09T07:05:17.721113Z  INFO paddock_engine::gpu: VRAM residency split: pool live 7.06 GB · retained-not-live 0.02 GB (0.3% of live) · pool reserved 7.08 GB
+2026-12-09T07:05:18.281355Z  INFO paddock_engine::gpu: VRAM residency split: pool live 7.24 GB · retained-not-live 0.08 GB (1.1% of live) · pool reserved 7.31 GB
+2026-12-09T07:05:18.281464Z  WARN paddock_engine::gpu_model::qwen4exp::forward: qwen4exp MoE expert offload: no room for a slot cache - experts serve zero-copy over PCIe (slow); lower max_ctx or max_batch slots=1 budget_gib=0.08519984036684036
+2026-12-09T07:05:20.627872Z  INFO paddock_engine::service: warm-up allocated 0.00 GiB beyond the planned serving state

@@ -1,0 +1,58 @@
+• Running devenv:files:cleanup
+✓ Running devenv:files:cleanup in 11.2ms
+• Running devenv:enterShell
+✓ Running devenv:enterShell in 7.14ms
+   Compiling paddock-models v0.1.23 (/home/lukas/paddock-runs/w/wt/sync123/crates/paddock-models)
+   Compiling paddock-kernels v0.1.23 (/home/lukas/paddock-runs/w/wt/sync123/crates/paddock-kernels)
+   Compiling paddock-admin v0.1.23 (/home/lukas/paddock-runs/w/wt/sync123/crates/paddock-admin)
+   Compiling paddock-tokenizer v0.1.23 (/home/lukas/paddock-runs/w/wt/sync123/crates/paddock-tokenizer)
+   Compiling paddock-engine v0.1.23 (/home/lukas/paddock-runs/w/wt/sync123/crates/paddock-engine)
+    Finished `release` profile [optimized] target(s) in 51.20s
+     Running tests/gpu_qwen4exp_gguf.rs (/home/lukas/paddock-runs/w/t2/target/release/deps/gpu_qwen4exp_gguf-e21fef4c83ccb140)
+
+running 9 tests
+test gguf_dump_prefill ... ok
+test gguf_greedy_continuation ... 
+thread 'gguf_greedy_continuation' (6098) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:53:74:
+load gguf: Unsupported("kernel pack has no qwen4exp family (slots 506-516) - rebuild packs/cuda")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test gguf_incremental_matches_prefill ... 
+thread 'gguf_incremental_matches_prefill' (6107) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:147:74:
+load gguf: Unsupported("kernel pack has no qwen4exp family (slots 506-516) - rebuild packs/cuda")
+FAILED
+test gguf_kq_dense_lanes_match ... 
+thread 'gguf_kq_dense_lanes_match' (6108) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:339:13:
+blk.0.ssm_out.weight: not k-quant
+FAILED
+test gguf_kq_dense_tile_matches_dp4a ... 
+thread 'gguf_kq_dense_tile_matches_dp4a' (6109) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:585:13:
+blk.0.ssm_out.weight: not k-quant
+FAILED
+test gguf_l0_outproj_check ... ok
+test gguf_prefix_cache_resumes_and_matches_cold ... 
+thread 'gguf_prefix_cache_resumes_and_matches_cold' (6111) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:719:78:
+load gguf: Unsupported("kernel pack has no qwen4exp family (slots 506-516) - rebuild packs/cuda")
+FAILED
+test gguf_q8_dense_lanes_match ... blk.0.hc_attn_up.weight [256->8192] b=5: gemv 9.92e-8  mt 9.89e-8  plain 9.92e-8  (vs f64 ref)
+blk.0.ffn_down_shexp.weight [512->2048] b=5: gemv 1.02e-7  mt 1.02e-7  plain 1.02e-7  (vs f64 ref)
+
+thread 'gguf_q8_dense_lanes_match' (6112) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:215:50:
+tensor: NoSuchTensor("blk.0.hc_attn_down.weight")
+FAILED
+test gguf_teacher_forced_agreement ... SKIP: QWEN38FN_GGUF_TOP10 not set
+ok
+
+failures:
+
+failures:
+    gguf_greedy_continuation
+    gguf_incremental_matches_prefill
+    gguf_kq_dense_lanes_match
+    gguf_kq_dense_tile_matches_dp4a
+    gguf_prefix_cache_resumes_and_matches_cold
+    gguf_q8_dense_lanes_match
+
+test result: FAILED. 3 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.96s
+
+error: test failed, to rerun pass `-p paddock-engine --test gpu_qwen4exp_gguf`

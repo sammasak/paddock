@@ -1,0 +1,60 @@
+• Running devenv:files:cleanup
+✓ Running devenv:files:cleanup in 5.93ms
+• Running devenv:enterShell
+✓ Running devenv:enterShell in 5.19ms
+   Compiling paddock-admin v0.1.23 (/home/lukas/paddock-runs/w/wt/sync123/crates/paddock-admin)
+   Compiling paddock-engine v0.1.23 (/home/lukas/paddock-runs/w/wt/sync123/crates/paddock-engine)
+    Finished `release` profile [optimized] target(s) in 48.39s
+     Running tests/gpu_qwen4exp_gguf.rs (/home/lukas/paddock-runs/w/t2/target/release/deps/gpu_qwen4exp_gguf-e21fef4c83ccb140)
+
+running 9 tests
+test gguf_dump_prefill ... ok
+test gguf_greedy_continuation ... load 24.2s, 19.8 GiB experts host-mapped, cache on 0 layers (0.75 GiB headroom)
+[widenth-ws] mode=auto fixed=256 nsm=46
+[norm-acc] df (double-float, width-stable)
+prompt ids [760, 6511, 314, 9338, 369]
+greedy ids [11751, 13, 561, 6511, 314, 17163, 369, 23327, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561, 6511, 314, 14898, 369, 21047, 13, 561, 6511, 314, 279, 3516, 14634, 369, 6924, 13]
+greedy text " Paris. The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of the United Kingdom is London."
+32 tokens in 2.52s = 12.7 tok/s (prefill included)
+decode-only: 64 tokens in 4.38s = 14.6 tok/s
+graph active: true | slot cache: 0 rows resolved, 0 misses, hit rate 100.0%
+ok
+test gguf_incremental_matches_prefill ... prompt "The capital of France is" -> [760, 6511, 314, 9338, 369]
+prefill top 11751 " Paris" | incremental top 11751 " Paris"
+prefill top5 [(11751, 17.1876), (3750, 16.199282), (31586, 15.758938), (1259, 15.685692), (7201, 15.55321)]
+incremental top5 [(11751, 17.147383), (3750, 16.066288), (31586, 15.7202015), (1259, 15.602912), (7201, 15.441964)]
+ok
+test gguf_kq_dense_lanes_match ... 
+thread 'gguf_kq_dense_lanes_match' (14764) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:339:13:
+blk.0.ssm_out.weight: not k-quant
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test gguf_kq_dense_tile_matches_dp4a ... 
+thread 'gguf_kq_dense_tile_matches_dp4a' (14765) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:585:13:
+blk.0.ssm_out.weight: not k-quant
+FAILED
+test gguf_l0_outproj_check ... ok
+test gguf_prefix_cache_resumes_and_matches_cold ... 
+thread 'gguf_prefix_cache_resumes_and_matches_cold' (14767) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:742:74:
+load gguf: WontFit("qwen4exp cannot serve max_ctx 4096 x max_batch 2: needs 0.53 GiB of KV (0.37 GiB of it the live turns' resume checkpoints), only 0.06 GiB fits. Raise vram_budget, or free VRAM on this card. Budget: grant 1.18 GiB - graph pools + headroom 0.75 - the pool's spare block 0.00 - checkpoint staging 0.37 => 0.06 GiB for KV at 0.32 MiB/block (182 of 1688 blocks, 2912 tokens shared across all sequences). PADDOCK_KV_OVERSUBSCRIBE=1 serves a shared paged KV budget instead (requests beyond it queue or preempt).")
+FAILED
+test gguf_q8_dense_lanes_match ... blk.0.hc_attn_up.weight [256->8192] b=5: gemv 9.92e-8  mt 9.89e-8  plain 9.92e-8  (vs f64 ref)
+blk.0.ffn_down_shexp.weight [512->2048] b=5: gemv 1.02e-7  mt 1.02e-7  plain 1.02e-7  (vs f64 ref)
+
+thread 'gguf_q8_dense_lanes_match' (14826) panicked at crates/paddock-engine/tests/gpu_qwen4exp_gguf.rs:215:50:
+tensor: NoSuchTensor("blk.0.hc_attn_down.weight")
+FAILED
+test gguf_teacher_forced_agreement ... SKIP: QWEN38FN_GGUF_TOP10 not set
+ok
+
+failures:
+
+failures:
+    gguf_kq_dense_lanes_match
+    gguf_kq_dense_tile_matches_dp4a
+    gguf_prefix_cache_resumes_and_matches_cold
+    gguf_q8_dense_lanes_match
+
+test result: FAILED. 5 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 109.71s
+
+error: test failed, to rerun pass `-p paddock-engine --test gpu_qwen4exp_gguf`

@@ -1,0 +1,1 @@
+{"status": 200, "finish": "stop", "prompt_tokens": 19, "completion_tokens": 3, "ttft_s": 0.644, "decode_tps": 24.56, "e2e_tps": 4.14, "text_head": "Hello!", "count_tokens": 19}

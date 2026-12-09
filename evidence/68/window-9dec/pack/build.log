@@ -1,0 +1,128 @@
+this derivation will be built:
+  /nix/store/9v556mqgqmbqb1ah5fbyfmfvjksnghfd-paddock-cuda-pack-0.1.23.drv
+building '/nix/store/9v556mqgqmbqb1ah5fbyfmfvjksnghfd-paddock-cuda-pack-0.1.23.drv'...
+paddock-cuda-pack> Sourcing setup-cuda-hook
+paddock-cuda-pack> source: sourcing removeStubsFromRunpathHook.bash (hostOffset=0) (targetOffset=1)
+paddock-cuda-pack> source: added removeStubsFromRunpathHookRegistration to prePhases
+paddock-cuda-pack> Sourcing fix-elf-files.sh
+paddock-cuda-pack> Running phase: removeStubsFromRunpathHookRegistration
+paddock-cuda-pack> removeStubsFromRunpathHookRegistration: added removeStubsFromRunpath to postFixupHooks
+paddock-cuda-pack> Running phase: unpackPhase
+paddock-cuda-pack> unpacking source archive /nix/store/cvrgbhzhcl657267minmaf00mli4756z-paddock-source
+paddock-cuda-pack> source root is paddock-source
+paddock-cuda-pack> Running phase: patchPhase
+paddock-cuda-pack> Running phase: updateAutotoolsGnuConfigScriptsPhase
+paddock-cuda-pack> Running phase: configurePhase
+paddock-cuda-pack> Executing setupCUDAToolkitCompilers
+paddock-cuda-pack> no configure script, doing nothing
+paddock-cuda-pack> Running phase: buildPhase
+paddock-cuda-pack> building fatbin: -gencode=arch=compute_86,code=sm_86  --shared --threads 1
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/part_scratch.cuh(30): warning #550-D: variable "retired" was set but never used
+paddock-cuda-pack>       static float* retired[64] = {};
+paddock-cuda-pack>                     ^
+paddock-cuda-pack> 
+paddock-cuda-pack> Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/gemm/bf16_dense.cuh(1154): warning #128-D: loop is not reachable
+paddock-cuda-pack>           for (uint32_t i = tid; i < BN * H8PR; i += NTH) {
+paddock-cuda-pack>           ^
+paddock-cuda-pack>           detected during:
+paddock-cuda-pack>             instantiation of "void pd_bf16_gemm_mma_kernel<BM,BN,NWARP,ST,KT,RG,CG,QKV,KS,KSF,HCMIX,RAST,XB>(const __nv_bfloat16 *, const float *, const float *, float *, uint32_t, uint32_t, uint32_t, float *, float *, uint32_t, uint32_t) [with BM=128U, BN=256U, NWARP=8U, ST=3U, KT=32U, RG=4U, CG=8U, QKV=false, KS=false, KSF=false, HCMIX=false, RAST=true, XB=true]" at line 1877
+paddock-cuda-pack>             instantiation of "int pd_bf16_pf_cfg<BM,BN,NW,ST,KT,RG,CG,QKV,XB>(const __nv_bfloat16 *, const void *, const float *, float *, float *, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, cudaStream_t) [with BM=128U, BN=256U, NW=8U, ST=3U, KT=32U, RG=4U, CG=8U, QKV=false, XB=true]" at line 2405
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/gemm/bf16_dense.cuh(1154): warning #128-D: loop is not reachable
+paddock-cuda-pack>           for (uint32_t i = tid; i < BN * H8PR; i += NTH) {
+paddock-cuda-pack>           ^
+paddock-cuda-pack>           detected during:
+paddock-cuda-pack>             instantiation of "void pd_bf16_gemm_mma_kernel<BM,BN,NWARP,ST,KT,RG,CG,QKV,KS,KSF,HCMIX,RAST,XB>(const __nv_bfloat16 *, const float *, const float *, float *, uint32_t, uint32_t, uint32_t, float *, float *, uint32_t, uint32_t) [with BM=128U, BN=128U, NWARP=8U, ST=2U, KT=64U, RG=4U, CG=4U, QKV=false, KS=false, KSF=false, HCMIX=false, RAST=true, XB=true]" at line 1877
+paddock-cuda-pack>             instantiation of "int pd_bf16_pf_cfg<BM,BN,NW,ST,KT,RG,CG,QKV,XB>(const __nv_bfloat16 *, const void *, const float *, float *, float *, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, cudaStream_t) [with BM=128U, BN=128U, NW=8U, ST=2U, KT=64U, RG=4U, CG=4U, QKV=false, XB=true]" at line 2407
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/gemm/bf16_dense.cuh(1154): warning #128-D: loop is not reachable
+paddock-cuda-pack>           for (uint32_t i = tid; i < BN * H8PR; i += NTH) {
+paddock-cuda-pack>           ^
+paddock-cuda-pack>           detected during:
+paddock-cuda-pack>             instantiation of "void pd_bf16_gemm_mma_kernel<BM,BN,NWARP,ST,KT,RG,CG,QKV,KS,KSF,HCMIX,RAST,XB>(const __nv_bfloat16 *, const float *, const float *, float *, uint32_t, uint32_t, uint32_t, float *, float *, uint32_t, uint32_t) [with BM=128U, BN=256U, NWARP=8U, ST=3U, KT=32U, RG=4U, CG=8U, QKV=true, KS=false, KSF=false, HCMIX=false, RAST=true, XB=true]" at line 1877
+paddock-cuda-pack>             instantiation of "int pd_bf16_pf_cfg<BM,BN,NW,ST,KT,RG,CG,QKV,XB>(const __nv_bfloat16 *, const void *, const float *, float *, float *, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, cudaStream_t) [with BM=128U, BN=256U, NW=8U, ST=3U, KT=32U, RG=4U, CG=8U, QKV=true, XB=true]" at line 2424
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/gemm/bf16_dense.cuh(1154): warning #128-D: loop is not reachable
+paddock-cuda-pack>           for (uint32_t i = tid; i < BN * H8PR; i += NTH) {
+paddock-cuda-pack>           ^
+paddock-cuda-pack>           detected during:
+paddock-cuda-pack>             instantiation of "void pd_bf16_gemm_mma_kernel<BM,BN,NWARP,ST,KT,RG,CG,QKV,KS,KSF,HCMIX,RAST,XB>(const __nv_bfloat16 *, const float *, const float *, float *, uint32_t, uint32_t, uint32_t, float *, float *, uint32_t, uint32_t) [with BM=128U, BN=128U, NWARP=8U, ST=2U, KT=64U, RG=4U, CG=4U, QKV=true, KS=false, KSF=false, HCMIX=false, RAST=true, XB=true]" at line 1877
+paddock-cuda-pack>             instantiation of "int pd_bf16_pf_cfg<BM,BN,NW,ST,KT,RG,CG,QKV,XB>(const __nv_bfloat16 *, const void *, const float *, float *, float *, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, cudaStream_t) [with BM=128U, BN=128U, NW=8U, ST=2U, KT=64U, RG=4U, CG=4U, QKV=true, XB=true]" at line 2426
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/quant/kquant_w4a8_sb.cuh(161): warning #186-D: pointless comparison of unsigned integer with zero
+paddock-cuda-pack>               for (uint32_t i = 0; i < NH; ++i) {
+paddock-cuda-pack>                                      ^
+paddock-cuda-pack>           detected during instantiation of "void pd_kquant_sb_kernel<DT,CS,MINB>(const uint8_t *, const uint8_t *, const int8_t *, const float *, const float *, float *, uint32_t, uint32_t, uint32_t) [with DT=2U, CS=1U, MINB=1U]" at line 344
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/quant/kquant_w4a8_sb.cuh(161): warning #186-D: pointless comparison of unsigned integer with zero
+paddock-cuda-pack>               for (uint32_t i = 0; i < NH; ++i) {
+paddock-cuda-pack>                                      ^
+paddock-cuda-pack>           detected during instantiation of "void pd_kquant_sb_kernel<DT,CS,MINB>(const uint8_t *, const uint8_t *, const int8_t *, const float *, const float *, float *, uint32_t, uint32_t, uint32_t) [with DT=12U, CS=1U, MINB=1U]" at line 344
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/quant/kquant_w4a8_sb.cuh(161): warning #186-D: pointless comparison of unsigned integer with zero
+paddock-cuda-pack>               for (uint32_t i = 0; i < NH; ++i) {
+paddock-cuda-pack>                                      ^
+paddock-cuda-pack>           detected during instantiation of "void pd_kquant_sb_kernel<DT,CS,MINB>(const uint8_t *, const uint8_t *, const int8_t *, const float *, const float *, float *, uint32_t, uint32_t, uint32_t) [with DT=23U, CS=1U, MINB=1U]" at line 344
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/diar_bf16.cuh(162): warning #128-D: loop is not reachable
+paddock-cuda-pack>       for (uint32_t rg = 0; rg < RG; ++rg)
+paddock-cuda-pack>       ^
+paddock-cuda-pack>           detected during:
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_kernel<BM,BN,NW,RG,CG,EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t) [with BM=128U, BN=128U, NW=8U, RG=4U, CG=4U, EPI=3U]" at line 196
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_go<BM,BN,NW,RG,CG,EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t, cudaStream_t) [with BM=128U, BN=128U, NW=8U, RG=4U, CG=4U, EPI=3U]" at line 222
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_elect<EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t, cudaStream_t) [with EPI=3U]" at line 256
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/diar_bf16.cuh(162): warning #128-D: loop is not reachable
+paddock-cuda-pack>       for (uint32_t rg = 0; rg < RG; ++rg)
+paddock-cuda-pack>       ^
+paddock-cuda-pack>           detected during:
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_kernel<BM,BN,NW,RG,CG,EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t) [with BM=64U, BN=64U, NW=4U, RG=4U, CG=2U, EPI=3U]" at line 196
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_go<BM,BN,NW,RG,CG,EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t, cudaStream_t) [with BM=64U, BN=64U, NW=4U, RG=4U, CG=2U, EPI=3U]" at line 224
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_elect<EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t, cudaStream_t) [with EPI=3U]" at line 256
+paddock-cuda-pack> 
+paddock-cuda-pack> /build/paddock-source/packs/cuda/src/diar_bf16.cuh(162): warning #128-D: loop is not reachable
+paddock-cuda-pack>       for (uint32_t rg = 0; rg < RG; ++rg)
+paddock-cuda-pack>       ^
+paddock-cuda-pack>           detected during:
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_kernel<BM,BN,NW,RG,CG,EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t) [with BM=64U, BN=32U, NW=2U, RG=4U, CG=2U, EPI=3U]" at line 196
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_go<BM,BN,NW,RG,CG,EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t, cudaStream_t) [with BM=64U, BN=32U, NW=2U, RG=4U, CG=2U, EPI=3U]" at line 226
+paddock-cuda-pack>             instantiation of "void pd_diar_b16_elect<EPI>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, float *, const float *, const float2 *, uint32_t, uint32_t, uint32_t, cudaStream_t) [with EPI=3U]" at line 256
+paddock-cuda-pack> 
+paddock-cuda-pack> built (multi-arch): /build/paddock-source/packs/cuda/build/pd-cuda-sm120.so
+paddock-cuda-pack> buildPhase completed in 13 minutes 14 seconds
+paddock-cuda-pack> Running phase: installPhase
+paddock-cuda-pack> Running phase: fixupPhase
+paddock-cuda-pack> shrinking RPATHs of ELF executables and libraries in /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23
+paddock-cuda-pack> shrinking /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23/lib/paddock/pd-cuda-sm86.so
+paddock-cuda-pack> checking for references to /build/ in /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23...
+paddock-cuda-pack> patching script interpreter paths in /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23
+paddock-cuda-pack> stripping (with command strip and flags -S -p) in /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23/lib
+paddock-cuda-pack> shrinking RPATHs of ELF executables and libraries in /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23
+paddock-cuda-pack> shrinking /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23/lib/paddock/pd-cuda-sm86.so
+paddock-cuda-pack> autoFixElfFiles: using removeStubsFromRunpath to fix /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23/lib/paddock/pd-cuda-sm86.so
+paddock-cuda-pack> Running phase: installCheckPhase
+paddock-cuda-pack> ELF Header:
+paddock-cuda-pack>   Magic:   7f 45 4c 46 02 01 01 03 00 00 00 00 00 00 00 00
+paddock-cuda-pack>   Class:                             ELF64
+paddock-cuda-pack>   Data:                              2's complement, little endian
+paddock-cuda-pack>   Version:                           1 (current)
+paddock-cuda-pack>   OS/ABI:                            UNIX - GNU
+paddock-cuda-pack>   ABI Version:                       0
+paddock-cuda-pack>   Type:                              DYN (Shared object file)
+paddock-cuda-pack>   Machine:                           Advanced Micro Devices X86-64
+paddock-cuda-pack>   Version:                           0x1
+paddock-cuda-pack>   Entry point address:               0x0
+paddock-cuda-pack>   Start of program headers:          64 (bytes into file)
+paddock-cuda-pack>   Start of section headers:          19073136 (bytes into file)
+paddock-cuda-pack>   Flags:                             0x0
+paddock-cuda-pack>   Size of this header:               64 (bytes)
+paddock-cuda-pack>   Size of program headers:           56 (bytes)
+paddock-cuda-pack>   Number of program headers:         9
+paddock-cuda-pack>   Size of section headers:           64 (bytes)
+paddock-cuda-pack>   Number of section headers:         32
+paddock-cuda-pack>   Section header string table index: 31
+paddock-cuda-pack> ELF file    1: pd-cuda-sm86.1.sm_86.cubin
+paddock-cuda-pack> ELF file    2: pd-cuda-sm86.2.sm_86.cubin
+/nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23

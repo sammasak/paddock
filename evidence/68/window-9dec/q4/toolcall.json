@@ -1,0 +1,1 @@
+{"step1": {"status": 200, "finish": "tool_calls", "calls": [{"id": "call_c9f950a0df3d48c986e760d567a8cf3c", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Stockholm\"}"}}]}, "step2": {"status": 200, "finish": "stop", "answer": "The current weather in Stockholm is **-3\u00b0C** with **snow**."}, "pass": true}

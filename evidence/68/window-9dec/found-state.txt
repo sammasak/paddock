@@ -1,0 +1,21 @@
+2026-12-09T07:35:44+01:00
+ActiveState=active
+SubState=running
+FragmentPath=/etc/systemd/system/paddock.service
+UnitFileState=enabled
+ActiveEnterTimestamp=Wed 2026-12-09 07:30:28 CET
+MainPID=2173
+argv[]=/nix/store/824ngk5qg1dvh3rkcl33j0vrryw2xpmp-paddock-runner-0.1.21/bin/paddock-runner --config /nix/store/m1069kjfkqcx83611vfyfq6zxwpga68g-paddock.toml --kernel-pack /nix/store/czsl7xaq77xkkmwrvw0595ldwiq6ka4s-paddock-cuda-sm86-0.1.21/lib/paddock/pd-cuda-sm86.so 
+--config /nix/store/m1069kjfkqcx83611vfyfq6zxwpga68g-paddock.toml
+6903 MiB
+host = "192.168.10.113"
+max_batch = 1
+max_ctx = 32768
+model = "/var/lib/paddock-models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+no_auth = true
+port = 11540
+prefill_chunk_rows = 1024
+vram_budget = 7500
+
+[moe_offload]
+enabled = true

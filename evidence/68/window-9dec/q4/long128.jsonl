@@ -1,0 +1,1 @@
+{"status": 200, "finish": "stop", "prompt_tokens": 128, "completion_tokens": 36, "ttft_s": 1.57, "decode_tps": 14.63, "e2e_tps": 9.08, "text_head": "The archive meticulously documents each shipment's harbour, date, cargo, and wei", "delta": 0, "filler_words": 84, "counted": 128}

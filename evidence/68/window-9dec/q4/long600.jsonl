@@ -1,0 +1,1 @@
+{"status": 200, "finish": "stop", "prompt_tokens": 600, "completion_tokens": 35, "ttft_s": 2.991, "decode_tps": 14.51, "e2e_tps": 6.56, "text_head": "The archive documents every shipment's harbour, date, cargo, and weight, with a ", "delta": 0, "filler_words": 499, "counted": 600}
