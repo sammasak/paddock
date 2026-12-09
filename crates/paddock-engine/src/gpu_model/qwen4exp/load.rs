@@ -844,6 +844,12 @@ pub fn load_layer_named(
             down: q8("down_proj", h, c.moe_ff)?,
         }
     } else {
+        if !exec.has_q4x_moe_gu_swiglu() {
+            return Err(GpuModelError::Unsupported(
+                "NVFP4 experts need the pack's q4x_moe_gu_swiglu (slot 516, built with PD_BS_HOST)"
+                    .into(),
+            ));
+        }
         let (gate, up, down) = (
             moe_plane(exec, st, c, p, "gate_proj", c.moe_ff, h)?,
             moe_plane(exec, st, c, p, "up_proj", c.moe_ff, h)?,

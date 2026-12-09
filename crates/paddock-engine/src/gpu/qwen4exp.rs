@@ -89,7 +89,6 @@ impl GpuExecutor {
             && self.kernels.q4x_gdn_gated_norm.is_some()
             && self.kernels.q4x_gdn_split_widen.is_some()
             && self.kernels.q4x_add_gated_row.is_some()
-            && self.kernels.q4x_moe_gu_swiglu.is_some()
             && self.kernels.q4x_combine_norm.is_some()
     }
 
