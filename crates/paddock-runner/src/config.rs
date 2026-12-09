@@ -35,6 +35,60 @@ pub struct KvOffload {
 pub struct MoeOffload {
     pub enabled: bool,
     pub vram_gb: Option<f64>,
+    /// Serve the experts from this expert artifact on disk (written from the
+    /// GGUF when missing) instead of host RAM.
+    pub artifact: Option<PathBuf>,
+    /// With `artifact`: GiB of plain (pageable, not pinned) host RAM that keeps
+    /// every expert record read from the artifact, least recently read out
+    /// first. The disk lane does not page-lock the experts (host-mapped
+    /// serving does), so the tier is its main host memory; under one record,
+    /// or within 4 GiB of the memory limit (the cgroup's memory.max, else
+    /// MemTotal), is refused at load.
+    pub host_ram_gb: Option<f64>,
+}
+
+/// `[moe_offload]` resolved ([`Config::expert_offload`]): where a MoE model's
+/// routed experts are served from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExpertBacking {
+    /// In VRAM with the rest of the model (`enabled = false`).
+    Resident,
+    /// In device-mapped host memory behind the VRAM slot cache, capped at
+    /// `vram_gb` when set.
+    HostMapped { vram_gb: Option<f64> },
+    /// In the expert artifact at `artifact` behind the VRAM slot cache,
+    /// capped at `vram_gb` when set, with `host_ram_gb` of hot records in
+    /// host RAM.
+    Disk {
+        artifact: PathBuf,
+        vram_gb: Option<f64>,
+        host_ram_gb: Option<f64>,
+    },
+}
+
+impl ExpertBacking {
+    /// The engine's value for `gpu::set_moe_offload`.
+    pub fn engine_cfg(&self) -> paddock_engine::gpu::MoeOffloadCfg {
+        use paddock_engine::gpu::OffloadBacking;
+        let bytes = |g: &Option<f64>| g.map(|g| (g * (1u64 << 30) as f64) as u64);
+        paddock_engine::gpu::MoeOffloadCfg {
+            backing: match self {
+                ExpertBacking::Resident => OffloadBacking::Off,
+                ExpertBacking::HostMapped { vram_gb } => OffloadBacking::HostMapped {
+                    vram_bytes: bytes(vram_gb),
+                },
+                ExpertBacking::Disk {
+                    artifact,
+                    vram_gb,
+                    host_ram_gb,
+                } => OffloadBacking::Disk {
+                    vram_bytes: bytes(vram_gb),
+                    artifact: artifact.clone(),
+                    host_bytes: bytes(host_ram_gb),
+                },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -531,6 +585,76 @@ impl Config {
         }
     }
 
+    /// `[moe_offload]` resolved, or the startup error naming the key that is
+    /// ignored or contradicts another.
+    pub fn expert_offload(&self) -> Result<ExpertBacking, String> {
+        let mo = &self.moe_offload;
+        // at least one byte once `engine_cfg` converts it
+        let sized = |g: f64| g.is_finite() && g * (1u64 << 30) as f64 >= 1.0;
+        if let Some(g) = mo.vram_gb
+            && !sized(g)
+        {
+            return Err(format!(
+                "[moe_offload] vram_gb = {g} is not a positive number of GiB: set it above 0, or \
+                 drop it to let the slot cache take what the KV plan leaves"
+            ));
+        }
+        if let Some(g) = mo.host_ram_gb {
+            if !sized(g) {
+                return Err(format!(
+                    "[moe_offload] host_ram_gb = {g} is not a positive number of GiB: set it \
+                     above 0, or drop it to read every expert miss from the artifact"
+                ));
+            }
+            if mo.artifact.is_none() {
+                return Err(
+                    "[moe_offload] host_ram_gb keeps disk-backed expert records in host \
+                     RAM, but artifact is not set. Set artifact, or drop host_ram_gb"
+                        .into(),
+                );
+            }
+        }
+        if mo
+            .artifact
+            .as_ref()
+            .is_some_and(|a| a.as_os_str().to_str().is_some_and(|a| a.trim().is_empty()))
+        {
+            return Err(
+                "[moe_offload] artifact is empty: set it to the expert artifact's path, or drop it"
+                    .into(),
+            );
+        }
+        match (mo.enabled, mo.vram_gb) {
+            (true, _) if self.device == "metal" => {
+                Err("[moe_offload] enabled: Metal MoE expert offload is not implemented".into())
+            }
+            (true, _) if mo.artifact.is_some() && self.max_batch > 1 => Err(format!(
+                "[moe_offload] artifact: disk-backed experts serve one sequence at a time, and \
+                 max_batch = {}. Set max_batch = 1, or drop artifact to serve them from host RAM",
+                self.max_batch
+            )),
+            (true, vram_gb) => Ok(match &mo.artifact {
+                Some(artifact) => ExpertBacking::Disk {
+                    artifact: artifact.clone(),
+                    vram_gb,
+                    host_ram_gb: mo.host_ram_gb,
+                },
+                None => ExpertBacking::HostMapped { vram_gb },
+            }),
+            (false, _) if mo.artifact.is_some() => Err(
+                "[moe_offload] artifact is set but enabled = false: experts stay VRAM-resident. \
+                 Set enabled = true, or drop artifact"
+                    .into(),
+            ),
+            (false, Some(_)) => Err(
+                "[moe_offload] vram_gb is set but enabled = false: experts stay VRAM-resident \
+                 and a model that does not fit will be refused. Set enabled = true, or drop vram_gb"
+                    .into(),
+            ),
+            (false, None) => Ok(ExpertBacking::Resident),
+        }
+    }
+
     /// The resolved web-search provider config, if a usable provider + key are
     /// declared. Unknown provider names are a loud None with a warning - a
     /// typo'd provider must not silently disable a declared capability.
@@ -860,6 +984,131 @@ fn bad_env(name: &'static str, value: &str) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn moe(toml: &str) -> Result<ExpertBacking, String> {
+        toml::from_str::<Config>(toml)
+            .expect("parse")
+            .expert_offload()
+    }
+
+    #[test]
+    fn expert_offload_parses_each_backing() {
+        assert_eq!(moe(""), Ok(ExpertBacking::Resident));
+        assert_eq!(
+            moe("[moe_offload]\nenabled = true\n"),
+            Ok(ExpertBacking::HostMapped { vram_gb: None })
+        );
+        assert_eq!(
+            moe("[moe_offload]\nenabled = true\nvram_gb = 4.0\n"),
+            Ok(ExpertBacking::HostMapped { vram_gb: Some(4.0) })
+        );
+        let cfg = ExpertBacking::HostMapped { vram_gb: Some(4.0) }.engine_cfg();
+        assert_eq!(cfg.vram_bytes(), Some(4 << 30));
+        assert!(!ExpertBacking::Resident.engine_cfg().host_mapped());
+    }
+
+    #[test]
+    fn a_disk_artifact_serves_one_sequence_and_needs_enabled() {
+        let disk = "[moe_offload]\nenabled = true\nartifact = \"/x.experts\"\n";
+        assert_eq!(
+            moe(&format!("max_batch = 1\n{disk}")),
+            Ok(ExpertBacking::Disk {
+                artifact: "/x.experts".into(),
+                vram_gb: None,
+                host_ram_gb: None
+            })
+        );
+        let cfg = moe(&format!("max_batch = 1\n{disk}vram_gb = 2.0\n"))
+            .expect("disk")
+            .engine_cfg();
+        assert_eq!(
+            cfg.disk_artifact(),
+            Some(std::path::Path::new("/x.experts"))
+        );
+        assert_eq!(cfg.vram_bytes(), Some(2 << 30));
+        let e = moe(disk).unwrap_err();
+        assert!(
+            e.contains("[moe_offload] artifact") && e.contains("max_batch = 32"),
+            "{e}"
+        );
+        let e = moe("max_batch = 1\n[moe_offload]\nartifact = \"/x.experts\"\n").unwrap_err();
+        assert!(
+            e.contains("artifact") && e.contains("enabled = false"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_host_tier_needs_an_artifact_and_a_positive_size() {
+        let disk = "max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"/x.experts\"\n";
+        let cfg = moe(&format!("{disk}host_ram_gb = 16.0\n"))
+            .expect("disk with a host tier")
+            .engine_cfg();
+        assert_eq!(cfg.disk_host_bytes(), 16 << 30);
+        let e = moe(&format!("{disk}host_ram_gb = 0.0\n")).unwrap_err();
+        assert!(e.contains("host_ram_gb = 0"), "{e}");
+        let e = moe("[moe_offload]\nenabled = true\nhost_ram_gb = 4.0\n").unwrap_err();
+        assert!(e.contains("host_ram_gb") && e.contains("artifact"), "{e}");
+    }
+
+    #[test]
+    fn a_cap_without_offload_is_refused_naming_the_keys() {
+        let e = moe("[moe_offload]\nvram_gb = 4.0\n").unwrap_err();
+        assert!(
+            e.contains("vram_gb") && e.contains("enabled = false"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_cap_that_is_not_a_positive_size_is_refused() {
+        for v in ["0.0", "-1.0", "nan", "inf"] {
+            let e = moe(&format!("[moe_offload]\nenabled = true\nvram_gb = {v}\n")).unwrap_err();
+            assert!(e.contains("vram_gb"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn expert_offload_on_metal_is_refused() {
+        let e = moe("device = \"metal\"\n[moe_offload]\nenabled = true\n").unwrap_err();
+        assert!(
+            e.contains("[moe_offload] enabled") && e.contains("Metal"),
+            "{e}"
+        );
+        assert_eq!(moe("device = \"metal\"\n"), Ok(ExpertBacking::Resident));
+    }
+
+    #[test]
+    fn moe_offload_input_shapes() {
+        assert_eq!(moe("[moe_offload]\n"), Ok(ExpertBacking::Resident));
+        assert!(toml::from_str::<Config>("[moe_offload]\nvram_gb = \"4\"\n").is_err());
+        assert!(toml::from_str::<Config>("[moe_offload]\nartifact = 1\n").is_err());
+        for a in ["", " \\t"] {
+            let e = moe(&format!(
+                "max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"{a}\"\n"
+            ))
+            .unwrap_err();
+            assert!(
+                e.contains("[moe_offload] artifact") && e.contains("empty"),
+                "{a:?}: {e}"
+            );
+        }
+        let e = moe("[moe_offload]\nenabled = true\nvram_gb = 5e-324\n").unwrap_err();
+        assert!(e.contains("vram_gb"), "{e}");
+        let disk = "max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"/x\"\n";
+        let e = moe(&format!("{disk}host_ram_gb = 1e-10\n")).unwrap_err();
+        assert!(e.contains("host_ram_gb"), "{e}");
+        let one = moe("[moe_offload]\nenabled = true\nvram_gb = 9.313225746154785e-10\n");
+        assert_eq!(one.expect("one byte").engine_cfg().vram_bytes(), Some(1));
+        let huge = moe("[moe_offload]\nenabled = true\nvram_gb = 1.7976931348623157e308\n");
+        assert_eq!(
+            huge.expect("huge").engine_cfg().vram_bytes(),
+            Some(u64::MAX)
+        );
+        let nl = moe("max_batch = 1\n[moe_offload]\nenabled = true\nartifact = \"/a\\nb\"\n");
+        let cfg = nl.expect("newline path").engine_cfg();
+        assert_eq!(cfg.disk_artifact(), Some(std::path::Path::new("/a\nb")));
+    }
 
     #[test]
     fn a_vram_budget_written_in_gib_is_refused_with_the_mib_reading() {

@@ -239,7 +239,7 @@ fn kq_seat(
             info.ggml_type
         )));
     }
-    let seat = if crate::gpu::moe_offload().enabled {
+    let seat = if crate::gpu::moe_offload().host_mapped() {
         if info.ggml_type == GgmlType::Q8_0 {
             return Err(unsupported(format!(
                 "{name}: a Q8_0 expert plane mixed with k-quant gate/up is not served under \

@@ -65,6 +65,12 @@ impl GpuQwen35 {
     /// slot i. Returns the enabled capacity.
     pub fn enable_batch(&mut self, max_batch: usize) -> Result<usize, GpuModelError> {
         assert!(max_batch >= 1);
+        if self.moe_disk.is_some() {
+            // not a config error: the service then serves the serial loop,
+            // the one lane the disk miss path runs on
+            let why = crate::gpu::MoeDiskRefusal::Mode("the batched serving lane");
+            return Err(GpuModelError::Unsupported(why.to_string()));
+        }
         let r = self.enable_batch_sized(max_batch);
         if r.is_err() {
             // A failed attempt leaves what it already seated (BatchState with

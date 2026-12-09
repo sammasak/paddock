@@ -1602,8 +1602,9 @@ pub(super) fn moe_ffn(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(128);
-    let seats_q8 =
-        w.gate_exps.q8().is_some() && w.up_exps.q8().is_some() && w.down_exps.q8().is_some();
+    let seats_q8 = w.experts.gate().q8().is_some()
+        && w.experts.up().q8().is_some()
+        && w.experts.down().q8().is_some();
     // k-quant seats ride their own sorted mma pair (20_kquant_moe's ks-ring
     // kernels over the same moe_align layout). That pair kernel is
     // single-dtype, so a file that ever mixes gate/up types keeps the layer
@@ -1618,14 +1619,15 @@ pub(super) fn moe_ffn(
         && exec.compute_capability().0 >= 8
         && paddock_models::dev_var_os!("PADDOCK_NO_QMOE_MMA").is_none();
     let kq_sorted_ok = seats_q8 || {
-        let pair_ok = match (w.gate_exps.kq(), w.up_exps.kq()) {
+        let pair_ok = match (w.experts.gate().kq(), w.experts.up().kq()) {
             (Some(g), Some(u)) => g.ty == u.ty,
             _ => true,
         };
-        let all_kq =
-            w.gate_exps.q8().is_none() && w.up_exps.q8().is_none() && w.down_exps.q8().is_none();
+        let all_kq = w.experts.gate().q8().is_none()
+            && w.experts.up().q8().is_none()
+            && w.experts.down().q8().is_none();
         // i-quant seats have no mma lane: they stay token-batched at every width
-        let any_iq = [&w.gate_exps, &w.up_exps, &w.down_exps]
+        let any_iq = [w.experts.gate(), w.experts.up(), w.experts.down()]
             .iter()
             .any(|e| e.kq().is_some_and(|k| crate::gpu::kq_is_iq(k.ty)));
         exec.has_kquant_moe_mma()
@@ -1650,7 +1652,22 @@ pub(super) fn moe_ffn(
         && kq_sorted_ok
         && batch * dims.n_active >= sorted_min.max(kq_floor)
         && paddock_models::dev_var_os!("PADDOCK_NO_SORTED_QMOE").is_none();
-    if sorted {
+    if let Some(disk) = w.experts.disk() {
+        moe_routed_disk(
+            exec,
+            disk,
+            dims,
+            embd,
+            batch,
+            sorted,
+            (xq, xs, ssums),
+            (idx, topk_w),
+            (fused, fq, fs),
+            (srow, sslot, bexp),
+            part,
+            proj,
+        )?;
+    } else if sorted {
         // b2: fp4 W4A8 grouped MoE (mmq, BM=32) - routed-expert weights at ~half
         // the Q8_0 DRAM, the lever for this weight-bandwidth-bound MoE. Engages
         // only when planes are loaded (PADDOCK_QWEN35_MOE_FP4) and the batch is
@@ -1866,7 +1883,7 @@ pub(super) fn moe_ffn(
                     max_blocks,
                 )?;
             }
-            match (w.gate_exps.kq(), w.up_exps.kq()) {
+            match (w.experts.gate().kq(), w.experts.up().kq()) {
                 (Some(g), Some(u)) => {
                     let needs = crate::gpu::kq_needs_sums(g.ty);
                     if needs {
@@ -1886,8 +1903,12 @@ pub(super) fn moe_ffn(
                     )?;
                 }
                 _ => {
-                    let g8 = w.gate_exps.q8().expect("loader pairs gate/up residency");
-                    let u8_ = w.up_exps.q8().expect("loader pairs gate/up residency");
+                    let g8 = w
+                        .experts
+                        .gate()
+                        .q8()
+                        .expect("loader pairs gate/up residency");
+                    let u8_ = w.experts.up().q8().expect("loader pairs gate/up residency");
                     if mma {
                         exec.q8_0_moe_gate_up_mma(
                             g8, u8_, srow, bexp, xq, xs, fq, fs, max_blocks, bm,
@@ -1901,7 +1922,7 @@ pub(super) fn moe_ffn(
                     }
                 }
             }
-            match w.down_exps.kq() {
+            match w.experts.down().kq() {
                 Some(d) => {
                     let needs = crate::gpu::kq_needs_sums(d.ty);
                     if needs {
@@ -1924,7 +1945,8 @@ pub(super) fn moe_ffn(
                 }
                 None => {
                     let d8 = w
-                        .down_exps
+                        .experts
+                        .down()
                         .q8()
                         .expect("an expert seat is Q8 when not k-quant");
                     if mma {
@@ -1989,8 +2011,8 @@ pub(super) fn moe_ffn(
         // serve directly (zero-copy).
         let rows = batch * dims.n_active;
         let cache = w
-            .cache
-            .as_ref()
+            .experts
+            .cache()
             .filter(|c| rows <= c.slots && rows <= c.max_rows);
         if let Some(c) = cache {
             exec.moe_cache_resolve(c, idx, rows)?;
@@ -1999,7 +2021,11 @@ pub(super) fn moe_ffn(
         let idx: &CudaSlice<u32> = cache.map_or(idx, |c| c.idx_slot());
         let seats = match cache {
             Some(c) => (Some(&c.gate), Some(&c.up), Some(&c.down)),
-            None => (w.gate_exps.kq(), w.up_exps.kq(), w.down_exps.kq()),
+            None => (
+                w.experts.gate().kq(),
+                w.experts.up().kq(),
+                w.experts.down().kq(),
+            ),
         };
         match (seats.0, seats.1) {
             (Some(g), Some(u)) => {
@@ -2020,8 +2046,12 @@ pub(super) fn moe_ffn(
                 )?;
             }
             _ => {
-                let g8 = w.gate_exps.q8().expect("loader pairs gate/up residency");
-                let u8_ = w.up_exps.q8().expect("loader pairs gate/up residency");
+                let g8 = w
+                    .experts
+                    .gate()
+                    .q8()
+                    .expect("loader pairs gate/up residency");
+                let u8_ = w.experts.up().q8().expect("loader pairs gate/up residency");
                 exec.q8_0_moe_gate_up(g8, u8_, idx, xq, xs, fused, dims.n_active, batch)?;
             }
         }
@@ -2046,7 +2076,8 @@ pub(super) fn moe_ffn(
             }
             None => {
                 let d = w
-                    .down_exps
+                    .experts
+                    .down()
                     .q8()
                     .expect("an expert seat is Q8 when not k-quant");
                 exec.q8_0_moe_down(d, idx, topk_w, fq, fs, proj, dims.n_active, batch)?;
@@ -3184,4 +3215,118 @@ pub(super) fn prefill_ffn_f8w(
         exec.f8_gemm_w8(&d8.0, 0, xq, xs, proj, d8.1, d8.2, r)?;
         Ok(false)
     }
+}
+
+/// The routed experts of a disk-backed layer over its slot cache, in the
+/// class the host-mapped path picks for the launch:
+/// - `sorted` (prefill): per wave of at most `slots` experts, fill them,
+///   upload the wave's `pd_moe_align` layout over the slots and run the
+///   k-quant sorted pair, which writes each pair's partial once; the slot
+///   combine then folds them in pair order, as on the host-mapped path, so
+///   the result is the same bit for bit;
+/// - else, when the launch's experts fit the slots (decode), the
+///   token-batched pair once, as on the host-mapped cache;
+/// - else expert-major over the LIST gate_up per wave, with each pair's down
+///   term written once into `part` and the slot combine folding them in slot
+///   order, the host-mapped token-batched pair's sum bit for bit.
+#[allow(clippy::too_many_arguments)]
+fn moe_routed_disk(
+    exec: &GpuExecutor,
+    (backing, layer, cache): (
+        &crate::gpu::MoeDiskBacking,
+        usize,
+        Option<&crate::gpu::ExpertCache>,
+    ),
+    dims: MoeDims,
+    embd: usize,
+    batch: usize,
+    sorted: bool,
+    (xq, xs, ssums): (&CudaSlice<i8>, &CudaSlice<f32>, &mut CudaSlice<f32>),
+    (idx, topk_w): (&CudaSlice<u32>, &CudaSlice<f32>),
+    (fused, fq, fs): (&mut CudaSlice<f32>, &mut CudaSlice<i8>, &mut CudaSlice<f32>),
+    (srow, sslot, bexp): (
+        &mut CudaSlice<u32>,
+        &mut CudaSlice<u32>,
+        &mut CudaSlice<u32>,
+    ),
+    part: &mut CudaSlice<f32>,
+    proj: &mut CudaSlice<f32>,
+) -> Result<(), GpuModelError> {
+    let c = cache.ok_or_else(|| {
+        GpuModelError::Unsupported(crate::gpu::MoeDiskRefusal::NoCache.to_string())
+    })?;
+    let (na, ff) = (dims.n_active, dims.moe_ff);
+    let rows = batch * na;
+    let plan = backing.plan(exec, c, layer, idx, rows, na)?;
+    let (g, u, d) = (&c.gate, &c.up, &c.down);
+    let sums = crate::gpu::kq_needs_sums;
+    // the host-mapped path's k-quant sorted pair, under its own conditions
+    let iq = [g, u, d].iter().any(|p| crate::gpu::kq_is_iq(p.ty));
+    if sorted && g.ty == u.ty && !iq && exec.has_kquant_moe_mma() {
+        for wave in 0..plan.n_waves() {
+            let layout = (&mut *srow, &mut *sslot, &mut *bexp);
+            let blocks = backing.fill_wave_sorted(exec, &plan, wave, layout)?;
+            // ssums holds the down sums after a wave: the input's again
+            if sums(g.ty) {
+                exec.q8_sums_strided(xq, ssums, embd, batch)?;
+            }
+            let gs = sums(g.ty).then_some(&*ssums);
+            exec.kquant_moe_gate_up_mma(g, u, srow, bexp, xq, xs, gs, fq, fs, blocks)?;
+            if sums(d.ty) {
+                // the sorted pair's blocks hold 32 rows
+                exec.q8_sums_strided(fq, ssums, ff, blocks * 32)?;
+            }
+            let ds = sums(d.ty).then_some(&*ssums);
+            exec.kquant_moe_down_mma(d, srow, sslot, bexp, topk_w, fq, fs, ds, part, na, blocks)?;
+        }
+        exec.stream
+            .memset_zeros(proj)
+            .map_err(|e| GpuError::Driver(e.to_string()))?;
+        exec.moe_slot_combine(part, proj, embd, na, batch)?;
+        return Ok(());
+    }
+    let gu_sums = sums(g.ty) || sums(u.ty);
+    if plan.n_waves() == 1 {
+        let r = backing.fill_wave(exec, &plan, 0)?;
+        if gu_sums {
+            exec.q8_sums_strided(xq, ssums, embd, batch)?;
+        }
+        let gs = gu_sums.then_some(&*ssums);
+        exec.kquant_moe_gate_up(g, u, &r.slots, xq, xs, gs, fused, na, batch)?;
+        exec.quantize_q8(fused, fq, fs, rows * ff)?;
+        if sums(d.ty) {
+            exec.q8_sums_strided(fq, ssums, ff, rows)?;
+        }
+        let ds = sums(d.ty).then_some(&*ssums);
+        exec.kquant_moe_down(d, &r.slots, topk_w, fq, fs, ds, proj, na, batch)?;
+        return Ok(());
+    }
+    // Bit-identical to the token-batched pair the host-mapped path runs here:
+    // each wave writes its pairs' down terms (a pair as its own token, the same
+    // kernel and per-pair math), every pair lands in `part` once, and the
+    // slot combine folds each token's terms in slot order as that kernel does.
+    exec.zero_region(part, 0, rows * embd)?;
+    let mut terms = exec.alloc(rows * embd)?;
+    for wave in 0..plan.n_waves() {
+        let r = backing.fill_wave(exec, &plan, wave)?;
+        // ssums holds the down sums after a wave: the input's again
+        if gu_sums {
+            exec.q8_sums_strided(xq, ssums, embd, batch)?;
+        }
+        let gs = gu_sums.then_some(&*ssums);
+        let (pairs, n_pairs) = (&r.pairs, &r.n_pairs);
+        exec.kquant_moe_gate_up_list(g, u, &r.slots, xq, xs, gs, fused, na, batch, pairs, n_pairs)?;
+        // the rows of out-of-wave pairs hold stale values; down skips them
+        exec.quantize_q8(fused, fq, fs, rows * ff)?;
+        if sums(d.ty) {
+            exec.q8_sums_strided(fq, ssums, ff, rows)?;
+        }
+        let ds = sums(d.ty).then_some(&*ssums);
+        // out-of-wave pairs write zero, so adding the plane keeps every term
+        exec.kquant_moe_down(d, &r.slots, topk_w, fq, fs, ds, &mut terms, 1, rows)?;
+        exec.moe_slot_combine(&terms, part, embd, 1, rows)?;
+    }
+    exec.zero_region(proj, 0, batch * embd)?;
+    exec.moe_slot_combine(part, proj, embd, na, batch)?;
+    Ok(())
 }

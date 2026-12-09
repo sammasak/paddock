@@ -3060,6 +3060,13 @@ fn build_generator(
     vram_budget: Option<u64>,
     max_image_tokens: Option<u32>,
 ) -> Result<Box<dyn Generator>, String> {
+    let disk = paddock_engine::gpu::moe_offload().disk_artifact().is_some();
+    if disk && !matches!(arch, "qwen35" | "qwen35moe") {
+        return Err(format!(
+            "[moe_offload] artifact: {arch} has no disk-backed expert path (qwen35 MoE files \
+             only) - drop artifact to serve it host-mapped or resident"
+        ));
+    }
     // Only the CUDA gemma4 tower takes the endpoint image budget today.
     // Warn before Metal's early return too: accepting the config must not
     // imply that a backend silently applied a budget it does not support.
@@ -3632,6 +3639,21 @@ fn build_generator(
 projection floors restored (W8_MIN=64, F8_DEC_MIN=8) - planes resident"
                     );
                 }
+                if disk && mtp.is_some() {
+                    return Err(
+                        "[moe_offload] artifact: disk-backed experts serve no speculative \
+                         decoding - drop the drafter companion (mtp)"
+                            .into(),
+                    );
+                }
+                if let (true, Some(mp)) = (disk, mmproj) {
+                    return Err(format!(
+                        "[moe_offload] artifact: disk-backed experts serve no vision projector \
+                         ({}) - set vision = false (or drop mmproj) to serve text only, or drop \
+                         artifact",
+                        mp.display()
+                    ));
+                }
                 let exec = make_exec(pack)?;
                 let mut model = paddock_engine::gpu_model::qwen35::GpuQwen35::load_with(
                     exec, &map, max_ctx, fp8_native,
@@ -3666,6 +3688,14 @@ projection floors restored (W8_MIN=64, F8_DEC_MIN=8) - planes resident"
                              speculates from its in-file MTP head or a \"dflash\" drafter"
                         ));
                     }
+                }
+                // disk-backed experts: seat the slot cache now, from what the
+                // serial lane leaves (enable_batch refuses such a model)
+                if model.moe_disk_stats().is_some() {
+                    let slots = model
+                        .enable_moe_cache(u64::MAX)
+                        .map_err(|e| e.to_string())?;
+                    tracing::info!(slots, "[moe_offload] disk-backed slot cache seated");
                 }
                 Ok(Box::new(model))
             }
