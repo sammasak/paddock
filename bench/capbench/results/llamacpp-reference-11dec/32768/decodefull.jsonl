@@ -1,0 +1,2 @@
+{"tokens": 32568, "kind": "first", "prompt_tokens": 32256, "cached_tokens": 13, "completion_tokens": 128, "ttft_s": 74.86, "decode_tps": 24.18, "wall_s": 80.11}
+{"tokens": 32568, "kind": "repeat", "prompt_tokens": 32256, "cached_tokens": 32252, "completion_tokens": 128, "ttft_s": 0.17, "decode_tps": 24.15, "wall_s": 5.43}

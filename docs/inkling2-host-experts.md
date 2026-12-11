@@ -263,3 +263,30 @@ L2 serve (unit or user process as above):
 L3 probe (`ink/probe.py`), then ctxladder at N = 32768 and up the same ladder (KV for the 11 attention layers in q8_0
    stays on the card; for sizes past the card, one run with `--no-kv-offload`, KV in RAM); 10-40 min a size.
 L4 capbench once at the best workable size (`--think off`): 30-45 min.
+
+## Reference only: llama.cpp with the experts on the CPU (11 Dec 19:19-21:22, stopped at the owner's request)
+
+The owner's decision (relayed 19:58): Paddock, not llama.cpp; this arm was stopped and is not a candidate. Kept as a
+measured reference for where Paddock can improve on this card. llama.cpp master 3118aeab (CUDA sm_86, built on acer),
+the same Qwen 4 GGUF, `--n-cpu-moe 41 -fa on -ctk q8_0 -ctv q8_0 -np 1 -t 10`, same probe, ctxladder and decodefull.
+(nixpkgs' llama.cpp v0.6.0 could not load this GGUF: unknown pre-tokenizer `qwen4`, and its qwen4exp expects the
+Flash Next tensor `blk.0.hc_attn_down.weight`.) Raw rows: bench/capbench/results/llamacpp-reference-11dec/.
+
+| size | VRAM | decode short / at full fill | prefill tok/s | TTFT 25 / 50 / 100 percent | recall | follow-up questions, exact repeat |
+|---|---|---|---|---|---|---|
+| 32768 | 3585 MiB | 24.2 / 24.2 | 411-425 | 20 / 38 / 77 s | 5/5 | resumed (1.5 s), repeat 0.17 s |
+| 65536 | 4019 MiB | 24.2 / 23.9 | 408-425 | 38 / 77 / 160 s | 5/5 | resumed (1.6 s), repeat 0.18 s |
+| 131072 | 4939 MiB | 23.6 / 22.3 | 400-424 | 77 / 155 / 327 s | 5/5 | resumed (1.7 s), repeat 0.20 s |
+| 262144 | 6927 MiB | 24.5 / 21.5 | 384-421 | 155 / 322 / 683 s | 5/5 | resumed (1.8 s), repeat 0.25 s |
+| 524288, KV in host RAM | 4709 MiB | 3.3 / 1.3 | 262-315 | 416 / 898 / 2004 s | 5/5 | resumed (3.6 s) |
+
+Against Paddock on the same card and GGUF (this file's ladder): decode 13.5 / 10.8 at 58k, prefill ~220 tok/s,
+largest window 58368, prefix reuse resumes once and never on an exact repeat. Leads for Paddock, not yet worked:
+1. Expert compute: reading 19.8 GiB of experts over PCIe 3.0 (~0.66 GB a token) caps decode near 13 tok/s; the
+   CPU computing the routed experts from DDR4 reached 24 tok/s here. A CPU expert path in Paddock's MoE layer is the
+   largest single gain on this host.
+2. VRAM: llama.cpp held the model plus 32k of KV in 3.6 GiB; Paddock uses about 7.3 GiB at 32k (resident planes,
+   graph pools 0.75 GiB, checkpoint staging, the MTP head) and so caps the window at 58368. Halving the resident
+   footprint is what lifts the window past 128k with the KV on the card.
+3. Prefix cache for the hybrid recurrent layers: keep a recurrent-state checkpoint where a prompt can branch (not only
+   at the end of the latest request), so follow-up questions and exact repeats resume.
