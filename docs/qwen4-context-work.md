@@ -56,4 +56,19 @@ sibling's new cuts. Not proven; item 2 gives the pool slack, and a stats run at 
   ctxladder + decodefull (decode at full fill within 20 percent of 13.5, recall 5/5, TTFT at 25/50/100 percent),
   with `PADDOCK_PREFIX_STATS=1` on one size for the sibling question.
 
+### Item 2 status at 23:10, 11 Dec (asus powered off by the owner; resume here)
+
+- Head 1e95bc6 is green on acer: fmt, cargo check engine+runner all targets, clippy -D warnings, test qwen4exp::pages.
+- Runner from 1e95bc6 (acer build, doCheck off) is in the asus store:
+  /nix/store/ccg8n19fz7hn17w0rb0fd38sakw88z6y-paddock-runner-0.1.23/bin/paddock-runner. Live pack unchanged (no kernel change).
+- A/B test binary: ~/paddock-runs/w/t2/target/debug/deps/gpu_qwen4exp_paged_ab-6d02aba0c961d83b (built from 1e95bc6;
+  rebuild with `CARGO_TARGET_DIR=~/paddock-runs/w/t2/target devenv shell -- cargo test -p paddock-engine --test
+  gpu_qwen4exp_paged_ab --no-run` in a 2G+swap scope if missing).
+- A nix runner build beside the service does NOT fit any more (MemAvailable reached 6.2 GiB at the engine's release
+  compile); build runners on acer.
+- Next: ask the coordinator for a window, then run `~/paddock-runs/w/ctx/window-hostkv.sh <runner>` (88 min: A/B dev vs
+  host, then 65536 with repeat, 262144 and 131072 without, PADDOCK_PREFIX_STATS=1; configs q4-<N>-hostkv.toml,
+  bench copy with a 7200 s client timeout in ~/paddock-runs/w/ctx/bench; output ~/paddock-runs/w/ctx/out-hostkv).
+  No GPU run of host K/V has happened yet.
+
 ## Item 3 (held): nixos-config vram_budget 7800 + contextLength 57344 + gateway context_window + Pi contextWindow.
