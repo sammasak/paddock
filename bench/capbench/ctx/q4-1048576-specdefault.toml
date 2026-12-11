@@ -1,0 +1,11 @@
+host = "192.168.10.113"
+port = 11540
+model = "/var/lib/paddock-models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+no_auth = true
+max_batch = 1
+max_ctx = 1048576
+prefill_chunk_rows = 1024
+vram_budget = 7500
+
+[moe_offload]
+enabled = true
