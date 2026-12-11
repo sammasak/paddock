@@ -12,7 +12,7 @@ Dimensions (fixtures.json beside this file, made by make_fixtures.py, proven by 
   code    20 Python functions with hidden tests, pass@1; the model's code runs in bubblewrap (no network, read-only
           root, 10 s).
   if      10 prompts with checkable format constraints, all checks must hold.
---think off: chat_template_kwargs enable_thinking false and reasoning_effort 0.0 (each template reads its own key);
+--think off: chat_template_kwargs enable_thinking false and reasoning_effort "off" (the runner's effort names);
 default: no kwargs. Scoring reads the answer (`content`) only; reasoning is recorded. --gate waits before each
 request until the server reports no running or waiting request (shares a live service with Pi runs).
 Writes DIR/raw.jsonl (one line a request) and DIR/summary.json; prints one table a dimension."""
@@ -47,7 +47,7 @@ def chat(a, messages, max_tokens, tools=None):
     body = {"model": "default", "messages": messages, "max_tokens": max_tokens, "temperature": 0, "seed": SEED,
             "stream": True, "stream_options": {"include_usage": True}}
     if a.think == "off":
-        body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": 0.0}
+        body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
     if tools:
         body["tools"] = tools
     t0 = time.time(); ts = []; content = []; reasoning = []; calls = {}; usage = None; finish = None
