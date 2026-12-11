@@ -15,16 +15,39 @@ use paddock_models::ggml_type::GgmlType;
 use super::error::check;
 use super::{GpuError, GpuExecutor, QuantTensor};
 
+/// One expert bank as the kernels read it: in VRAM, or host-mapped under
+/// `[moe_offload]` (read over PCIe, the same addressing either way).
+pub enum ExpertBank {
+    Dev(CudaSlice<u8>),
+    Host(super::HostMappedBytes),
+}
+
+impl From<CudaSlice<u8>> for ExpertBank {
+    fn from(s: CudaSlice<u8>) -> Self {
+        Self::Dev(s)
+    }
+}
+
+impl std::ops::Deref for ExpertBank {
+    type Target = CudaSlice<u8>;
+    fn deref(&self) -> &CudaSlice<u8> {
+        match self {
+            Self::Dev(s) => s,
+            Self::Host(h) => h,
+        }
+    }
+}
+
 /// A layer's routed experts as shipped: gate|up rows interleaved
 /// (`[E][2 ff][..]`), down `[E][hidden][..]`. `fmt` 0 = NVFP4 (codes two a
 /// byte, e4m3 per 16, a per-expert factor), 1 = MXFP8 (e4m3, ue8m0 per 32).
 pub struct Inkling2Experts {
     pub fmt: u32,
-    pub w13: CudaSlice<u8>,
-    pub s13: CudaSlice<u8>,
+    pub w13: ExpertBank,
+    pub s13: ExpertBank,
     pub f13: Option<CudaSlice<f32>>,
-    pub w2: CudaSlice<u8>,
-    pub s2: CudaSlice<u8>,
+    pub w2: ExpertBank,
+    pub s2: ExpertBank,
     pub f2: Option<CudaSlice<f32>>,
     pub n_expert: usize,
     pub hidden: usize,

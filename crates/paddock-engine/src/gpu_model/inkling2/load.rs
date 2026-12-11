@@ -11,7 +11,7 @@ use paddock_models::inkling2 as ik;
 use paddock_models::safetensors::{ShardedSafetensors, StDtype};
 
 use super::{Controller, DYN, GpuInkling2, KV, Layer, Scratch, kv};
-use crate::gpu::{GpuExecutor, Inkling2Experts, QuantTensor};
+use crate::gpu::{ExpertBank, GpuExecutor, Inkling2Experts, QuantTensor};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::st_load::{bf16_concat_plane, bf16_plane, f32_tensor};
 
@@ -66,6 +66,19 @@ fn experts(
     let (e, h, ff) = (ik::EXPERTS, ik::WIDTH, ik::FF);
     let p = format!("model.llm.layers.{i}.mlp.experts");
     let fp8 = [StDtype::F8E4m3, StDtype::U8];
+    // under [moe_offload] the banks stay in host-mapped memory (14.6 GiB of
+    // them would not fit an 8 GiB card); the kernels read them over PCIe
+    let host = crate::gpu::moe_offload().host_mapped();
+    let bank = |b: &[u8], what: &str| -> Result<ExpertBank, GpuModelError> {
+        Ok(if host {
+            ExpertBank::Host(
+                exec.host_mapped_bytes(b, what)
+                    .map_err(GpuModelError::from)?,
+            )
+        } else {
+            ExpertBank::Dev(dev_u8(exec, b)?)
+        })
+    };
     if i < ik::MXFP8_FROM {
         let w13 = raw(st, &format!("{p}.w13_weight"), &fp8, &[e, 2 * ff, h / 2])?;
         let s13 = raw(
@@ -83,11 +96,11 @@ fn experts(
         };
         Ok(Inkling2Experts {
             fmt: 0,
-            w13: dev_u8(exec, w13)?,
-            s13: dev_u8(exec, s13)?,
+            w13: bank(w13, "inkling2 w13")?,
+            s13: bank(s13, "inkling2 s13")?,
             f13: Some(dev_f32(exec, &fac("w13")?)?),
-            w2: dev_u8(exec, w2)?,
-            s2: dev_u8(exec, s2)?,
+            w2: bank(w2, "inkling2 w2")?,
+            s2: bank(s2, "inkling2 s2")?,
             f2: Some(dev_f32(exec, &fac("w2")?)?),
             n_expert: e,
             hidden: h,
@@ -110,11 +123,11 @@ fn experts(
         )?;
         Ok(Inkling2Experts {
             fmt: 1,
-            w13: dev_u8(exec, w13)?,
-            s13: dev_u8(exec, s13)?,
+            w13: bank(w13, "inkling2 w13")?,
+            s13: bank(s13, "inkling2 s13")?,
             f13: None,
-            w2: dev_u8(exec, w2)?,
-            s2: dev_u8(exec, s2)?,
+            w2: bank(w2, "inkling2 w2")?,
+            s2: bank(s2, "inkling2 s2")?,
             f2: None,
             n_expert: e,
             hidden: h,

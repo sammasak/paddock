@@ -876,11 +876,11 @@ fn inkling2_moe_gemvs() {
         let fac: Vec<f32> = (0..ne).map(|e| 0.5 + 0.1 * e as f32).collect();
         let experts = Inkling2Experts {
             fmt,
-            w13: exec.to_device_u8(&w13).expect("w13"),
-            s13: exec.to_device_u8(&s13).expect("s13"),
+            w13: exec.to_device_u8(&w13).expect("w13").into(),
+            s13: exec.to_device_u8(&s13).expect("s13").into(),
             f13: (fmt == 0).then(|| exec.to_device(&fac).expect("f13")),
-            w2: exec.to_device_u8(&w2).expect("w2"),
-            s2: exec.to_device_u8(&s2).expect("s2"),
+            w2: exec.to_device_u8(&w2).expect("w2").into(),
+            s2: exec.to_device_u8(&s2).expect("s2").into(),
             f2: (fmt == 0).then(|| exec.to_device(&fac).expect("f2")),
             n_expert: ne,
             hidden,
@@ -1077,17 +1077,21 @@ fn inkling2_moe_tc_matches_cc() {
             fmt,
             w13: exec
                 .to_device_u8(&codes(11, ne * 2 * ff * hidden / cb))
-                .expect("w13"),
+                .expect("w13")
+                .into(),
             s13: exec
                 .to_device_u8(&scales(12, ne * 2 * ff * hidden / sb))
-                .expect("s13"),
+                .expect("s13")
+                .into(),
             f13: (fmt == 0).then(|| exec.to_device(&fac).expect("f13")),
             w2: exec
                 .to_device_u8(&codes(13, ne * hidden * ff / cb))
-                .expect("w2"),
+                .expect("w2")
+                .into(),
             s2: exec
                 .to_device_u8(&scales(14, ne * hidden * ff / sb))
-                .expect("s2"),
+                .expect("s2")
+                .into(),
             f2: (fmt == 0).then(|| exec.to_device(&fac).expect("f2")),
             n_expert: ne,
             hidden,
@@ -1179,7 +1183,8 @@ fn inkling2_moe_ms_matches_tc() {
         fmt: 0,
         w13: exec
             .to_device_u8(&lcg(21, ne * 2 * ff * hidden / 2))
-            .expect("w13"),
+            .expect("w13")
+            .into(),
         s13: exec
             .to_device_u8(
                 &lcg(22, ne * 2 * ff * hidden / 16)
@@ -1187,11 +1192,13 @@ fn inkling2_moe_ms_matches_tc() {
                     .map(|b| 0x28 + b % 16)
                     .collect::<Vec<_>>(),
             )
-            .expect("s13"),
+            .expect("s13")
+            .into(),
         f13: Some(exec.to_device(&fac).expect("f13")),
         w2: exec
             .to_device_u8(&lcg(23, ne * hidden * ff / 2))
-            .expect("w2"),
+            .expect("w2")
+            .into(),
         s2: exec
             .to_device_u8(
                 &lcg(24, ne * hidden * ff / 16)
@@ -1199,7 +1206,8 @@ fn inkling2_moe_ms_matches_tc() {
                     .map(|b| 0x28 + b % 16)
                     .collect::<Vec<_>>(),
             )
-            .expect("s2"),
+            .expect("s2")
+            .into(),
         f2: Some(exec.to_device(&fac).expect("f2")),
         n_expert: ne,
         hidden,

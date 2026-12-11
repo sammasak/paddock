@@ -59,13 +59,13 @@ pub use attention::PfQ;
 pub use canvas::CanvasStatus;
 pub use hadamard::HadamardGdnHeads;
 pub use inkling2::{
-    INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
+    ExpertBank, INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
     Inkling2Sorted,
 };
 mod expert_store;
 mod host_plane;
 mod moe_disk;
-pub use host_plane::{HostMappedKq, HostMappedQuantW, HostMirror};
+pub use host_plane::{HostMappedBytes, HostMappedKq, HostMappedQuantW, HostMirror};
 pub use moe_disk::{MoeDiskBacking, MoeDiskStats};
 pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots};
 mod moe_backing;

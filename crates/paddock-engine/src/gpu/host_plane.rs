@@ -249,7 +249,36 @@ impl std::ops::Deref for HostMappedQuantW {
     }
 }
 
+/// Raw bytes in host-mapped memory, read by the kernels as the same
+/// `CudaSlice<u8>` a resident buffer would be: a non-owning view (see
+/// [`HostMirror::device_view`]) over pages the mirror owns.
+pub struct HostMappedBytes {
+    view: ManuallyDrop<cudarc::driver::CudaSlice<u8>>,
+    // Declared after `view` so the view is forgotten before its pages go.
+    _mirror: HostMirror,
+}
+
+impl std::ops::Deref for HostMappedBytes {
+    type Target = cudarc::driver::CudaSlice<u8>;
+    fn deref(&self) -> &cudarc::driver::CudaSlice<u8> {
+        &self.view
+    }
+}
+
 impl GpuExecutor {
+    /// `bytes` copied into a host mirror the GPU reads over PCIe: for weights
+    /// served as shipped (no repack), such as Inkling 2's expert banks.
+    pub fn host_mapped_bytes(&self, bytes: &[u8], what: &str) -> Result<HostMappedBytes, GpuError> {
+        let mirror = HostMirror::new(self.stream.clone(), bytes.len(), what)?;
+        // SAFETY: the mirror spans `bytes.len()` bytes and nothing reads it yet.
+        unsafe { core::slice::from_raw_parts_mut(mirror.host.cast::<u8>(), mirror.len) }
+            .copy_from_slice(bytes);
+        Ok(HostMappedBytes {
+            view: mirror.device_view(),
+            _mirror: mirror,
+        })
+    }
+
     /// [`GpuExecutor::try_repack_kquant`], landing in a host mirror instead
     /// of VRAM: repack on the GPU as usual, copy the two streams down, free
     /// the device copy. `None` when the tensor is not a k-quant type (the
