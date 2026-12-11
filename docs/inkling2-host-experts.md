@@ -155,3 +155,58 @@ Runner: `~/paddock-runs/w/t2/target/release/paddock-runner` built from `ae9baed`
    checks `/v1/models` lists the Qwen4 id again and a chat returns 200.
 
 Total without Pi tasks: about 10 minutes (15 with step 4).
+
+## Capability: capbench (bench/capbench, script e969aaf + 4b9681e), Qwen 4 half, 11 Dec 09:27-09:56
+
+`python3 -I bench/capbench/capbench.py --base http://192.168.10.113:11540 --label qwen4-ud-q4km-service --out ... --dims tools,if,code,needle --think off --needle-sizes 4096,8192,16384,32000 --gate`
+against the live paddock.service (Qwen4-35B-A3B UD-Q4_K_M, max_batch 1, max_ctx 32768), greedy, seed 7, thinking off,
+each request only when the service had nothing running (`--gate`). Raw rows: bench/capbench/results/qwen4-service-11dec/.
+
+| dimension | Qwen 4 | Inkling 2 Mini + pi LoRA |
+|---|---|---|
+| tool calls (20): valid JSON / right tool / right arguments | 20 / 19 / 15 | window |
+| coding (20 functions, 71 hidden tests), pass@1 | 19/20 | window |
+| instruction following (10) | 9/10 | window |
+| needle at 4k / 8k / 16k / 32k, 5 depths each | 5/5, 5/5, 5/5, 5/5 | window |
+| TTFT at 4k / 8k / 16k / 32k prompt tokens | 17.3 / 35.8 / 72.7 / 143.9 s (about 225 tok/s prefill, flat) | window |
+
+Misses, read from the raw rows: four tool-call arguments are Python-style booleans (`"urgent":"True"`,
+`"recursive":"False"`): the model writes `True`/`False` in its XML parameter and the runner's `coerce`
+(parsers.rs) keeps any non-JSON value as a string even when the schema declares a boolean; a runner fix (accept
+Python booleans for boolean-declared parameters) would turn those four right. t12 claimed to have set a timer
+without calling the tool. c05 copied the signature without its colon (SyntaxError). i09 wrote 18 words for "20 to 30".
+
+## Context windows: native, what fits, what long prompts cost (reading and estimates; no GPU)
+
+| | Qwen 4 35B-A3B | Inkling 2 Mini |
+|---|---|---|
+| native max context | 1,048,576 (GGUF `qwen4exp.context_length`) | 1,048,576 (`model_max_length`); 20 of 24 layers slide over 1024 tokens |
+| what holds KV | 11 full-attention layers (the other 30 are recurrent, fixed state); QSA sparse attention reads the top 2048 keys a step | 8 full-attention visits a token (layers 5, 23 once; 11, 17 three times in the loop); 40 sliding visits in a fixed ring (~80 MB) |
+| KV bytes a token | 10.9 KB, measured (pool 0.698 GiB holds 68,896 tokens at max_ctx 32768) | 16 KB, computed (8 visits x 8 KV heads x 128 x K+V, fp8) |
+| KV at 32k / 64k / 128k / 1M | 0.33 / 0.67 / 1.33 / 10.6 GiB | 0.5 / 1.0 / 2.0 / 16 GiB |
+| expert slots lost to a bigger window | none: the live service already has 0 slots ("slot cache on 0 layers from 0.56 GiB headroom"); its 13.5 tok/s is the no-cache floor | none either: no slot cache exists for inkling2 |
+| largest window that loads, max_batch 1 | today's pool already holds 68.9k tokens, so 64k should plan with nothing given up; 128k needs about 0.65 GiB more (spec off frees 0.22 GiB of MTP head; the rest from graph headroom): to be measured | at 4096 the card had 0 GiB left for batched KV (it serves serially); 32k needs about 0.5 GiB: to be measured in the window |
+| prefill and TTFT for a cold prompt | about 225 tok/s, flat 4k-32k: 64k about 4.9 min, 128k about 9.7 min | 66 tok/s at 778 tokens; long prompts measured in the window (the 4096-row chunks stream every expert once a chunk, so the rate should rise with prompt length) |
+
+Prefix cache across Pi turns: both lanes resume from a cached prefix (phase C measured 88-92 percent of prompt tokens
+cached for Qwen3.6 on the same radix design), so a later turn prefills only its new tokens: seconds, not minutes.
+Only the first turn of a task, or a turn whose pages were evicted, pays the cold prefill above.
+
+Keeping KV in host RAM or on SSD: not in the engine for live attention. `[kv_offload]` (crates/paddock-engine/src/kv_tier)
+tiers prefix-cache pages to RAM/NVMe for resumes and is wired for qwen35 and granite only. If live KV were read from
+the host each step (PCIe ~9.7 GB/s, SSD ~2 GB/s):
+- Qwen 4 (sparse): about 2048 x 10.9 KB of selected keys plus the index plane, ~45 MB a step at 64k, ~90 MB at 128k:
+  +5 / +10 ms a token over PCIe (13.5 to ~12.5 / ~12 tok/s), +25 / +45 ms from SSD (~10 / ~8 tok/s) if random reads hold up.
+- Inkling (dense full attention): 1.0 GB a step at 64k, 2.0 GB at 128k: +110 / +220 ms over PCIe (5.6 to ~3.5 / ~2.5 tok/s);
+  from SSD 0.5 / 1.0 s a token: not usable.
+
+Recommendation:
+- Why Pi has 32k: `homelab.paddock.contextLength = 32768` was chosen for Qwen3.6, where a longer window cost expert
+  slots (14 a layer). Qwen 4 has no slots to protect: raise the window to 65536 (nixos-config contextLength, the
+  gateway's context_window, Pi's `local` contextWindow), after one load test in a window; then try 131072 with spec
+  off. Cost: a cold 64k first turn takes ~5 min to the first token; later turns resume.
+- Host-RAM or SSD KV offload: not worth building now. Qwen 4's KV fits the card to ~128k and its sparse attention
+  would make offload cheap if ever needed; Inkling's dense KV would cost 40-55 percent of its decode at 64-128k, and
+  its bound is the 1.84 GB of experts a token, not KV.
+- Inkling: keep it at the largest window the load test passes (32k expected); its PCIe-bound 5.6 tok/s, not the
+  window, is the limit.

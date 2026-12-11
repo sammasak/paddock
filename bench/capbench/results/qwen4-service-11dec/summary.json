@@ -1,0 +1,75 @@
+{
+ "label": "qwen4-ud-q4km-service",
+ "served": [
+  "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002"
+ ],
+ "think": "off",
+ "seed": 7,
+ "started": "2026-12-11T09:27:54+0100",
+ "tools": {
+  "valid_json": 20,
+  "right_tool": 19,
+  "right_args": 15,
+  "of": 20
+ },
+ "if": {
+  "pass": 9,
+  "of": 10,
+  "length_cut": 0
+ },
+ "code": {
+  "pass": 19,
+  "of": 20,
+  "length_cut": 0
+ },
+ "needle": {
+  "4096": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 4017,
+   "ttft_s": [
+    17.62,
+    17.32,
+    17.32,
+    17.3,
+    17.31
+   ]
+  },
+  "8192": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 8148,
+   "ttft_s": [
+    35.75,
+    35.77,
+    35.77,
+    35.76,
+    17.54
+   ]
+  },
+  "16384": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 16357,
+   "ttft_s": [
+    72.65,
+    72.7,
+    72.72,
+    72.68,
+    72.63
+   ]
+  },
+  "32000": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 31938,
+   "ttft_s": [
+    143.87,
+    143.92,
+    143.96,
+    143.96,
+    143.84
+   ]
+  }
+ }
+}
