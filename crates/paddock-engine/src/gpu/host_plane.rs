@@ -38,8 +38,9 @@ pub struct HostMirror {
 }
 
 // SAFETY: the pointers are owned here, the extent is written once at load
-// (before any kernel reads it) and read-only afterwards, and the engine
-// thread owns every use. Send is needed because the model that owns the
+// (before any kernel reads it) and afterwards touched only by work on its
+// stream (read-only for weights; a KV plane's kernels also write it), and
+// the engine thread owns every use. Send is needed because the model that owns the
 // plane moves to the engine thread after load.
 unsafe impl Send for HostMirror {}
 unsafe impl Sync for HostMirror {}
@@ -246,6 +247,44 @@ impl std::ops::Deref for HostMappedQuantW {
     type Target = QuantW;
     fn deref(&self) -> &QuantW {
         &self.w
+    }
+}
+
+/// Raw bytes in host-mapped memory that the kernels read AND write as the
+/// same `CudaSlice<u8>` a resident buffer would be: a non-owning view (see
+/// [`HostMirror::device_view`]) over pages the mirror owns. The host side
+/// writes it once (zeros, at allocation) and never again; from then on only
+/// work on the mirror's stream touches it - a KV pool plane served from RAM.
+pub struct HostMappedBytes {
+    view: ManuallyDrop<cudarc::driver::CudaSlice<u8>>,
+    // Declared after `view` so the view is forgotten before its pages go.
+    _mirror: HostMirror,
+}
+
+impl std::ops::Deref for HostMappedBytes {
+    type Target = cudarc::driver::CudaSlice<u8>;
+    fn deref(&self) -> &cudarc::driver::CudaSlice<u8> {
+        &self.view
+    }
+}
+
+impl std::ops::DerefMut for HostMappedBytes {
+    fn deref_mut(&mut self) -> &mut cudarc::driver::CudaSlice<u8> {
+        &mut self.view
+    }
+}
+
+impl GpuExecutor {
+    /// `len` zeroed bytes in a host mirror the GPU reads and writes over
+    /// PCIe - what `alloc_u8` gives, in page-locked RAM instead of VRAM.
+    pub fn host_mapped_zeroed(&self, len: usize, what: &str) -> Result<HostMappedBytes, GpuError> {
+        let mirror = HostMirror::new(self.stream.clone(), len.max(1), what)?;
+        // SAFETY: the mirror spans `mirror.len` bytes and nothing reads it yet.
+        unsafe { core::ptr::write_bytes(mirror.host.cast::<u8>(), 0, mirror.len) };
+        Ok(HostMappedBytes {
+            view: mirror.device_view(),
+            _mirror: mirror,
+        })
     }
 }
 

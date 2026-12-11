@@ -65,7 +65,7 @@ pub use inkling2::{
 mod expert_store;
 mod host_plane;
 mod moe_disk;
-pub use host_plane::{HostMappedKq, HostMappedQuantW, HostMirror};
+pub use host_plane::{HostMappedBytes, HostMappedKq, HostMappedQuantW, HostMirror};
 pub use moe_disk::{MoeDiskBacking, MoeDiskStats};
 pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots};
 mod moe_backing;

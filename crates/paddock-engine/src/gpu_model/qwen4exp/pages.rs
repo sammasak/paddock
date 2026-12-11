@@ -19,12 +19,20 @@
 //! `make_room`: dead KV, then the stalest checkpoint, then LRU KV) when a
 //! live sequence needs them. An idle slot's pages go back to the pool
 //! (`release`) - the radix keeps what it filed.
+//!
+//! Under `[kv_offload]` (`ram_gb` the budget) the K and V planes live in
+//! page-locked host RAM the kernels address over PCIe ([`KvPlane::Host`]);
+//! the index plane stays on the card. Same block ids, same addressing, same
+//! kernels: QSA reads the top 2048 keys a layer, so a decode step moves
+//! ~22 MB over the bus whatever the context, and the context is bounded by
+//! RAM instead of VRAM. The plan then charges the card only the index rows
+//! and checks the K/V bytes against the RAM budget.
 
 use std::sync::Arc;
 
 use cudarc::driver::CudaSlice;
 
-use crate::gpu::GpuExecutor;
+use crate::gpu::{GpuExecutor, HostMappedBytes};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::kv_plan;
 use crate::kv_pool::{BLOCK_TOKENS, BlockId, BlockTable, KvPool};
@@ -56,6 +64,8 @@ const CKPTS_PER_SLOT: u64 = 6;
 pub(super) struct PoolPlan {
     /// blocks to allocate, the spare included
     pub(super) blocks: usize,
+    /// the K and V planes go to host RAM (`[kv_offload]`)
+    pub(super) host_kv: bool,
     /// (checkpoint index space, pages one checkpoint draws) - None with the
     /// prefix cache off
     pub(super) ckpt: Option<(u32, usize)>,
@@ -65,7 +75,12 @@ pub(super) struct PoolPlan {
 /// the prefix cache on (`ckpt_bytes`: one checkpoint's size), the live turns'
 /// checkpoint pages - refusing a config that cannot back those, with the
 /// arithmetic - plus the checkpoints it wants beyond them while the grant
-/// affords them, and one spare block.
+/// affords them, and one spare block. With `host_kv_budget` (`[kv_offload]
+/// ram_gb`, bytes) K and V are charged to that budget instead of the grant:
+/// the card pays the index rows only, and a pool whose K/V bytes pass the
+/// budget is trimmed to it, down to full context and the live turns'
+/// checkpoints - below that it refuses, with the arithmetic.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_pool(
     e: &GpuExecutor,
     max_tokens: usize,
@@ -74,21 +89,28 @@ pub(super) fn plan_pool(
     kv_row_bytes: usize,
     idx_row_bytes: usize,
     ckpt_bytes: Option<u64>,
+    host_kv_budget: Option<u64>,
 ) -> Result<PoolPlan, GpuModelError> {
     let bps = blocks_per_slot(max_tokens);
     // one block across every attention layer: its K and V pages and its
     // index rows - which is also one page's checkpoint payload
-    let block_bytes =
-        (n_attn * (2 * BLOCK_TOKENS * kv_row_bytes + IDX_ROWS_PER_PAGE * idx_row_bytes)) as u64;
+    let kv_block_bytes = (n_attn * 2 * BLOCK_TOKENS * kv_row_bytes) as u64;
+    let payload = kv_block_bytes + (n_attn * IDX_ROWS_PER_PAGE * idx_row_bytes) as u64;
+    // what one block costs the card: everything, or the index rows alone
+    // when K and V live in host RAM
+    let block_bytes = match host_kv_budget {
+        Some(_) => payload - kv_block_bytes,
+        None => payload,
+    };
     let graph_headroom =
         kv_plan::graph_scratch_override_mib().unwrap_or(GRAPH_POOLS_HEADROOM_MIB) << 20;
     let mut reserves = vec![
         kv_plan::Reserve::new("graph pools + headroom", graph_headroom),
-        kv_plan::Reserve::new("the pool's spare block", block_bytes),
+        kv_plan::Reserve::new("the pool's spare block", block_bytes.max(1)),
     ];
     let (mut ckpt_blocks, mut retention, mut ppc) = (0, 0, None);
     if let Some(cb) = ckpt_bytes {
-        let p = cb.div_ceil(block_bytes.max(1)) as usize;
+        let p = cb.div_ceil(payload.max(1)) as usize;
         let (must, want) = crate::ckpt_pages::page_demand(slots, p, CKPTS_PER_SLOT);
         (ckpt_blocks, retention, ppc) = (must, want, Some(p));
         // a walk's in-walk cuts stage flat (`staged_blobs`) before they
@@ -101,7 +123,9 @@ pub(super) fn plan_pool(
         max_ctx: max_tokens,
         slots,
         blocks_per_slot: bps,
-        block_bytes,
+        // a QSA-less pack with host K/V charges the card nothing a block;
+        // the plan divides by it
+        block_bytes: block_bytes.max(1),
         ckpt_blocks,
         retention_blocks: retention,
         reserves,
@@ -121,6 +145,28 @@ pub(super) fn plan_pool(
         .plan(grant)
         .map_err(|w| GpuModelError::WontFit(w.message))?;
     plan.report(&demand, grant);
+    let mut pool_blocks = plan.pool_blocks;
+    if let Some(budget) = host_kv_budget {
+        let must = slots * bps + ckpt_blocks;
+        pool_blocks = host_trim(pool_blocks, must, kv_block_bytes, budget).map_err(|need| {
+            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+            GpuModelError::WontFit(format!(
+                "qwen4exp: K/V in host RAM needs {:.2} GiB for {max_tokens} tokens x {slots} \
+                 slot(s) and the live turns' checkpoints ({must} blocks of {} KiB), but \
+                 [kv_offload] ram_gb is {:.2} GiB; raise ram_gb or lower max_ctx",
+                gib(need),
+                kv_block_bytes >> 10,
+                gib(budget),
+            ))
+        })?;
+        tracing::info!(
+            family = "qwen4exp",
+            pool_blocks,
+            host_kv_gib = ((pool_blocks + 1) as u64 * kv_block_bytes) as f64 / (1u64 << 30) as f64,
+            budget_gib = budget as f64 / (1u64 << 30) as f64,
+            "K/V pool planes in host RAM ([kv_offload]); the card holds the index rows"
+        );
+    }
     // The index space is bookkeeping, not memory: how many checkpoints exist
     // at once is whatever pages the live contexts leave free, so it allows as
     // many as the pool could ever hold (the qwen35 / nemotron sizing). It
@@ -129,11 +175,24 @@ pub(super) fn plan_pool(
     // a checkpoint on every allocation with ~20K pool pages (68 checkpoints'
     // worth) free, and a conversation's newest turns lost the cut their next
     // turn resumes from (2026-09-30: 61 steals, 0 free indices each time).
-    let ckpt = ppc.map(|p| ((plan.pool_blocks / p).max(1) as u32, p));
+    let ckpt = ppc.map(|p| ((pool_blocks / p).max(1) as u32, p));
     Ok(PoolPlan {
-        blocks: plan.pool_blocks + 1,
+        blocks: pool_blocks + 1,
+        host_kv: host_kv_budget.is_some(),
         ckpt,
     })
+}
+
+/// The pool's blocks under a host K/V budget: `planned` trimmed to what
+/// `budget` holds at `kv_block_bytes` a block, the spare block (allocated
+/// beside the pool) paid for too. `Err(bytes needed)` when that is below
+/// `must` (full context and the live turns' checkpoints).
+fn host_trim(planned: usize, must: usize, kv_block_bytes: u64, budget: u64) -> Result<usize, u64> {
+    let fits = (budget / kv_block_bytes.max(1)).saturating_sub(1);
+    if fits < must as u64 {
+        return Err((must as u64 + 1) * kv_block_bytes);
+    }
+    Ok(planned.min(fits as usize))
 }
 
 /// The pool's bookkeeping and the table the walks read.
@@ -316,9 +375,36 @@ pub(super) fn identity_table(
     Ok(e.to_device_u32(&ids)?)
 }
 
+/// One K or V pool plane: in VRAM, or in host RAM the kernels address over
+/// PCIe (`[kv_offload]`). Either way the kernels see the same `CudaSlice`.
+pub(super) enum KvPlane {
+    Dev(CudaSlice<u8>),
+    Host(HostMappedBytes),
+}
+
+impl std::ops::Deref for KvPlane {
+    type Target = CudaSlice<u8>;
+    fn deref(&self) -> &CudaSlice<u8> {
+        match self {
+            Self::Dev(s) => s,
+            Self::Host(h) => h,
+        }
+    }
+}
+
+impl std::ops::DerefMut for KvPlane {
+    fn deref_mut(&mut self) -> &mut CudaSlice<u8> {
+        match self {
+            Self::Dev(s) => s,
+            Self::Host(h) => h,
+        }
+    }
+}
+
 /// Every attention layer's pool planes on `pool_blocks` block ids: K and V
 /// `[blocks, 16, kv_dim]` (zeroed, so the spare block and every unwritten row
-/// are finite) and, with the indexer, the compressed keys `[blocks, 4, 128]`.
+/// are finite; in host RAM with `host`) and, with the indexer, the compressed
+/// keys `[blocks, 4, 128]` (always on the card).
 #[allow(clippy::type_complexity)]
 pub(super) fn alloc_pool_planes(
     e: &Arc<GpuExecutor>,
@@ -326,16 +412,24 @@ pub(super) fn alloc_pool_planes(
     pool_blocks: usize,
     kv_row_bytes: usize,
     qsa: bool,
+    host: bool,
 ) -> Result<
     (
-        Vec<Option<CudaSlice<u8>>>,
-        Vec<Option<CudaSlice<u8>>>,
+        Vec<Option<KvPlane>>,
+        Vec<Option<KvPlane>>,
         Vec<Option<CudaSlice<half::bf16>>>,
     ),
     GpuModelError,
 > {
     let kv_bytes = pool_blocks * BLOCK_TOKENS * kv_row_bytes;
     let idx_len = pool_blocks * IDX_ROWS_PER_PAGE * c.idx_head_dim;
+    let plane = |what: &str| -> Result<KvPlane, GpuModelError> {
+        Ok(if host {
+            KvPlane::Host(e.host_mapped_zeroed(kv_bytes, what)?)
+        } else {
+            KvPlane::Dev(e.alloc_u8(kv_bytes)?)
+        })
+    };
     let (mut kk, mut kv, mut ix) = (Vec::new(), Vec::new(), Vec::new());
     for li in 0..c.n_layer {
         match c.blocks[li] {
@@ -345,8 +439,8 @@ pub(super) fn alloc_pool_planes(
                 ix.push(None);
             }
             Qwen4ExpBlock::Attention => {
-                kk.push(Some(e.alloc_u8(kv_bytes)?));
-                kv.push(Some(e.alloc_u8(kv_bytes)?));
+                kk.push(Some(plane("the qwen4exp K pool plane")?));
+                kv.push(Some(plane("the qwen4exp V pool plane")?));
                 ix.push(if qsa {
                     Some(e.stream_alloc_bf16(idx_len)?)
                 } else {
@@ -363,8 +457,8 @@ pub(super) fn alloc_pool_planes(
 /// addresses - every byte of a page a checkpoint draws).
 pub(super) fn checkpoint_layout(
     e: &Arc<GpuExecutor>,
-    kv_k: &[Option<CudaSlice<u8>>],
-    kv_v: &[Option<CudaSlice<u8>>],
+    kv_k: &[Option<KvPlane>],
+    kv_v: &[Option<KvPlane>],
     idx_cache: &[Option<CudaSlice<half::bf16>>],
     kv_row_bytes: usize,
     idx_row_bytes: usize,
@@ -387,4 +481,20 @@ pub(super) fn checkpoint_layout(
         }
     }
     crate::ckpt_pages::PageLayout::new(planes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_trim;
+
+    #[test]
+    fn a_host_budget_trims_retention_and_refuses_below_full_context() {
+        // 1 MiB blocks, 100 must, 150 planned
+        let b = 1 << 20;
+        assert_eq!(host_trim(150, 100, b, 200 << 20), Ok(150));
+        // 121 blocks of budget: 120 for the pool, one for the spare
+        assert_eq!(host_trim(150, 100, b, 121 << 20), Ok(120));
+        assert_eq!(host_trim(150, 100, b, 101 << 20), Ok(100));
+        assert_eq!(host_trim(150, 100, b, 100 << 20), Err(101 << 20));
+    }
 }

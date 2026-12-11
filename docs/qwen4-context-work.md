@@ -25,26 +25,35 @@ from this branch; GPU tests only in windows the coordinator opens; asus serves Q
 - llama.cpp reference (owner stopped it; reference only): 24 tok/s decode with CPU experts, 262144 on the card in 6.9 GB,
   every sibling resumes. Results in inkling2/moe-offload-host bench/capbench/results/llamacpp-reference-11dec.
 
-## Item 1: sibling resume (next step: a 15-minute window)
+## Item 1: sibling resume (diagnosed 11 Dec 21:38-21:49, no code change)
 
-Run on a test runner with the service's config and the engine's own diagnostic log on (development variable, used
-for this diagnosis only):
-`PADDOCK_PREFIX_STATS=1` in the runner's environment, config ~/paddock-runs/w/ctx/q4-32768-service.toml, then
-`python3 -I bench/capbench/ctxladder.py --base http://192.168.10.113:11540 --size 32768 --out ~/paddock-runs/w/ctx/out-stats`
-(fills 0: `--fills ""` keeps it to the 5 questions and the repeat). Read the `qwen4exp-match` lines (matched tokens,
-chosen checkpoint, resident checkpoints) for questions 2 and 3. Code: crates/paddock-engine/src/gpu_model/qwen4exp/prefix.rs
-(`ckpt_cuts`: back-off cut, b1 - 16, b1 with b1 = the last full page boundary; `resume`; `publish`).
+Stats run (~/paddock-runs/w/ctx/stats.sh: service config at 32768, `PADDOCK_PREFIX_STATS=1`, ctxladder 5 questions
+and the repeat; output ~/paddock-runs/w/ctx/out-stats): question 1 cold (146.5 s); questions 2-5 all resumed
+(32352 matched, checkpoint 32352, TTFT ~1.48 s); the exact repeat cold (by design). Resident checkpoints after
+question 1: 5264, 32112, 32352, 32368, 32384; later 32352, 32368 (x2), 32384 (x2). So the resume logic is right at
+32k. The 49k/58k sibling misses are read as pool pressure: near the KV limit the plan guarantees only the live
+turn's checkpoints, and `make_room` evicts the stalest checkpoint (the shared one at the branch point) to back a
+sibling's new cuts. Not proven; item 2 gives the pool slack, and a stats run at a large window on host K/V checks it.
 
-## Item 2: all-host K/V for qwen4exp (design)
+## Item 2: all-host K/V for qwen4exp (built on this branch; compile/clippy/tests on acer, then a GPU window)
 
-- pages.rs `alloc_pool_planes`: K and V are one `alloc_u8(kv_bytes)` each per attention layer, the QSA index plane a
-  separate bf16 allocation. Put K and V in host-mapped memory (`HostMirror`, cuMemHostAlloc DEVICEMAP, zeroed), keep the
-  index plane on the card. Same addressing, so no kernel change. A `KvPlane { Dev, Host }` type that derefs (mut too)
-  to `CudaSlice<u8>`, as `ExpertBank` does for Inkling on branch inkling2/moe-offload-host.
-- The KV plan counts K/V against a host budget (`[kv_offload] enabled` + `ram_gb`) instead of the VRAM grant.
-- Expected: decode near 13 tok/s (QSA reads the top 2048 tokens a layer, ~23 MB a token over PCIe); prefill maybe
-  ~170 tok/s; ceiling from host RAM (256k = +2.6 GiB pinned beside ~20 GiB of experts, under the 26G cap).
-- Proof in a window: load 131072 and 262144; ctxladder + decodefull (decode at full fill within 20 percent of 13.5,
-  recall 5/5, TTFT at 25/50/100 percent); the upstream paged A/B GPU test (gpu_qwen4exp_paged_ab) with host planes.
+- Switch: the runner's `[kv_offload] enabled = true` + `ram_gb = <budget>` (dev builds also `PADDOCK_KV_TIER_RAM_GB`).
+  qwen4exp had no tier, so the key now means: this lane's K and V pool planes in pinned host RAM, `ram_gb` their budget.
+- pages.rs: `KvPlane { Dev, Host }` derefs (mut too) to `CudaSlice<u8>`; `alloc_pool_planes(.., host)` puts K and V
+  in `GpuExecutor::host_mapped_zeroed` (host_plane.rs `HostMappedBytes`: cuMemHostAlloc DEVICEMAP, zeroed, a
+  non-owning device view), the QSA index plane stays on the card. Same block ids and addressing: no kernel change;
+  checkpoints are pool pages, so they land in RAM too (copied by the batched-copy kernel through the same pointers).
+- `plan_pool(.., host_kv_budget)`: the card is charged the index rows a block (11 x 4 x 256 B) instead of the full
+  payload; checkpoint page counts still use the full payload. The pool is the plan's ceiling (full context + live
+  checkpoints + wanted retention), trimmed to `ram_gb` (`host_trim`, unit-tested), refusing with the arithmetic
+  below full context + live checkpoints.
+- Not moved: the MTP head's own dense KV (`forward/mtp.rs`, dense attention over the whole context per draft: over
+  PCIe that would be ~25 ms a draft at 262k). On the card it is ~0.24 GiB at 262k; if it does not fit, the window shows it.
+- Expected: decode near 13 tok/s (QSA reads the top 2048 tokens a layer, ~22 MB a token over PCIe); prefill maybe
+  ~170 tok/s; ceiling from host RAM (262144 needs ~2.7 GiB K/V + checkpoints beside ~20 GiB of experts).
+- Proof in a window: (a) `gpu_qwen4exp_paged_ab` twice, without and with `PADDOCK_KV_TIER_RAM_GB=8`: the batch-walks
+  dump must print the same lines (host planes bit-identical); (b) load 65536, 131072, 262144 with `[kv_offload]`,
+  ctxladder + decodefull (decode at full fill within 20 percent of 13.5, recall 5/5, TTFT at 25/50/100 percent),
+  with `PADDOCK_PREFIX_STATS=1` on one size for the sibling question.
 
 ## Item 3 (held): nixos-config vram_budget 7800 + contextLength 57344 + gateway context_window + Pi contextWindow.
