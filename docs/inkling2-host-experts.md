@@ -220,3 +220,46 @@ Recommendation:
   its bound is the 1.84 GB of experts a token, not KV.
 - Inkling: keep it at the largest window the load test passes (32k expected); its PCIe-bound 5.6 tok/s, not the
   window, is the limit.
+
+## Plan: Qwen 4 context ladder and the llama.cpp CPU-experts arm (night of 11 Dec; window opened by the coordinator)
+
+Same runner, pack and GGUF as the live service (`/nix/store/dknq288k...-paddock-runner-0.1.23`,
+`/nix/store/0alhi65f...-paddock-cuda-pack-0.1.23/lib/paddock/pd-cuda-sm86.so`,
+`/var/lib/paddock-models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`); configs `~/paddock-runs/w/ctx/q4-N-spec{default,off}.toml`
+equal the service's but for `max_ctx` (and `spec = "off"` in the fallback). Today's reference: decode 13.5 tok/s short,
+prefill ~225 tok/s, 32k cold TTFT 144 s.
+
+What can give at each size, read from the code: expert slots (already 0 on the live service, nothing to give);
+speculation (the MTP head, 0.22 GiB with its KV, `spec = "off"`); KV in pinned host RAM is NOT available for qwen4exp
+(`[kv_offload]` tiers prefix-cache pages for qwen35/granite only), so every size must fit its KV on the card.
+Expected from 10.9 KB a token: 65536 fits as is; 131072 (1.33 GiB of KV) probably needs spec off; 262144 and up
+(2.7 / 5.3 / 10.6 GiB) should be refused at load; the ladder records the runner's own numbers either way.
+
+Per size N, in order 65536, 131072, 262144, 524288, 1048576 (stop after the first size refused with spec off):
+1. coordinator, sudo: start the test unit (same pattern as today; Conflicts stops paddock.service):
+   `sudo systemd-run --unit=q4ctx-N -p Conflicts=paddock.service -p User=lukas -p MemoryMax=26G -p MemorySwapMax=0 -E LD_LIBRARY_PATH=/run/opengl-driver/lib -E RUST_LOG=info /nix/store/dknq288kcvnqd3xgdrviwqbm101rygz6-paddock-runner-0.1.23/bin/paddock-runner --config /home/lukas/paddock-runs/w/ctx/q4-N-specdefault.toml --kernel-pack /nix/store/0alhi65fws0wnjyfw76mbm534pdc8q3z-paddock-cuda-pack-0.1.23/lib/paddock/pd-cuda-sm86.so`
+   (plus today's ExecStopPost that restarts paddock.service). Faster alternative without sudo per size: the coordinator
+   stops paddock.service once, the worker starts and stops each size itself as a user process in a 26G scope on the
+   same address, refusing to start while paddock.service is active, and the coordinator starts paddock.service at the end.
+2. worker (1 min): `journalctl -u q4ctx-N | grep -E "KV plan|WontFit|cannot serve|slot cache on|MTP head"`, nvidia-smi VRAM,
+   `/healthz`, `/v1/models`. Refused: the coordinator restarts with `q4-N-specoff.toml`; refused again: record the
+   runner's KV need and stop the ladder.
+3. worker: `python3 -I bench/capbench/ctxladder.py --base http://192.168.10.113:11540 --size N --out ~/paddock-runs/w/ctx/out-N`:
+   short decode; cold fills at 25 and 50 percent (TTFT, prefill tok/s); a full-window haystack with 5 passphrases asked
+   one at a time (request 1 cold: TTFT at 100 percent and decode at a full context; 2-5 resume from the prefix cache:
+   cached tokens, TTFT; recall 5/5); the same request repeated.
+4. Pass mark: "workable" = loads, recall 5/5, decode at full fill within 20 percent of 13.5 tok/s (>= 10.8).
+
+Minutes per size (cold prefill of 1.75 x N tokens at ~225 tok/s, plus load and decode): 65536 about 12; 131072 about 20;
+262144 about 38; 524288 about 75; 1048576 about 145. A refusal costs about 2.
+
+llama.cpp CPU-experts arm (stock nixpkgs llama.cpp v0.6.0, which has LLM_ARCH_QWEN4EXP), after the ladder:
+L1 build, CUDA for sm_86 only (not in the binary cache: unfree): `NIXPKGS_ALLOW_UNFREE=1 nix build --impure --max-jobs 1 --cores 8 --expr 'with (builtins.getFlake "nixpkgs").legacyPackages.x86_64-linux; (llama-cpp.override { cudaSupport = true; }).overrideAttrs (o: { cmakeFlags = o.cmakeFlags ++ [ "-DCMAKE_CUDA_ARCHITECTURES=86" ]; })'`
+   (25-35 min with 8 cores in the window; it can also run before the window at 1-2 cores under the 6 GiB memory
+   watchdog, slower, and is stopped if the floor is reached).
+L2 serve (unit or user process as above):
+   `llama-server -m /var/lib/paddock-models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -ngl 99 --n-cpu-moe 41 -fa on -ctk q8_0 -ctv q8_0 -c N -np 1 -t 10 --jinja --metrics --host 192.168.10.113 --port 11540`
+   (3 min; the GGUF's 19.8 GiB of experts are read from the mmap by the CPU).
+L3 probe (`ink/probe.py`), then ctxladder at N = 32768 and up the same ladder (KV for the 11 attention layers in q8_0
+   stays on the card; for sizes past the card, one run with `--no-kv-offload`, KV in RAM); 10-40 min a size.
+L4 capbench once at the best workable size (`--think off`): 30-45 min.
