@@ -1,0 +1,71 @@
+tools t01 json=True tool=True args=True [{'name': 'get_weather', 'arguments': '{"city":"Oslo","unit":"celsius"}'}]
+tools t02 json=True tool=True args=True [{'name': 'get_weather', 'arguments': '{"city":"Austin","unit":"fahrenheit"}'}]
+tools t03 json=True tool=True args=True [{'name': 'send_email', 'arguments': '{"body":"Noon at the cafe?","subject":"Lunch","to":"bob@example.com","urgent":false}'}]
+tools t04 json=True tool=True args=True [{'name': 'send_email', 'arguments': '{"body":"Server db1 is at 100 percent.","subject":"Disk full","to":"ops@example.org","urgent":true}'}]
+tools t05 json=True tool=True args=True [{'name': 'convert_currency', 'arguments': '{"amount":250,"from":"EUR","to":"USD"}'}]
+tools t06 json=True tool=True args=True [{'name': 'convert_currency', 'arguments': '{"amount":1999.5,"from":"JPY","to":"GBP"}'}]
+tools t07 json=True tool=True args=True [{'name': 'list_files', 'arguments': '{"max_results":50,"path":"/var/log","recursive":true}'}]
+tools t08 json=True tool=True args=True [{'name': 'list_files', 'arguments': '{"path":"/etc","recursive":false}'}]
+tools t09 json=True tool=True args=True [{'name': 'set_timer', 'arguments': '{"label":"focus","minutes":25}'}]
+tools t10 json=True tool=True args=True [{'name': 'search_issues', 'arguments': '{"labels":["bug","performance"],"query":"memory leak","state":"closed"}'}]
+tools t11 json=True tool=True args=True [{'name': 'get_weather', 'arguments': '{"city":"Lisbon","unit":"celsius"}'}]
+tools t12 json=True tool=True args=True [{'name': 'set_timer', 'arguments': '{"label":"Check the oven","minutes":10}'}]
+tools t13 json=True tool=True args=True [{'name': 'convert_currency', 'arguments': '{"amount":40,"from":"CHF","to":"SEK"}'}]
+tools t14 json=True tool=True args=True [{'name': 'search_issues', 'arguments': '{"query":"login timeout","state":"open"}'}]
+tools t15 json=True tool=True args=True [{'name': 'list_files', 'arguments': '{"path":"/home/ana/projects"}'}]
+tools t16 json=True tool=True args=True []
+tools t17 json=True tool=True args=True []
+tools t18 json=True tool=True args=True []
+tools t19 json=True tool=True args=True []
+tools t20 json=True tool=True args=True [{'name': 'set_timer', 'arguments': '{"label":"bread","minutes":90}'}]
+if i01 PASS {'bullets_exact': True, 'no_other_lines': True} '- Catch bugs early and isolate failures to small, specific c'
+if i02 PASS {'all_lowercase': True, 'max_sentences': True} 'a sleek orange cat stretches lazily in the sun, eyes half-cl'
+if i03 PASS {'json_keys': True, 'json_types': True} '{"name":"Alex Rivera","age":34}'
+if i04 fail {'not_contains_char': True, 'min_words': False} 'Vast salt spray roars.'
+if i05 PASS {'one_line': True, 'comma_items_sorted': True} 'Earth, Jupiter, Mars, Mercury'
+if i06 PASS {'paragraphs_exact': True} 'Rain falls in fine silver threads that soften the edges of s'
+if i07 PASS {'one_of': True} 'YES'
+if i08 PASS {'regex_full': True} '<<The Warming World: Climate Change and Our Shared Future>>'
+if i09 PASS {'word_range': True, 'ends_with_word': True} 'Mountains rise like silent sentinels, their peaks catching s'
+if i10 PASS {'lines_exact': True} 'ONE\nTWO\nTHREE\nFOUR\nFIVE'
+code c01 PASS 4/4 finish=stop
+code c02 PASS 3/3 finish=stop
+code c03 PASS 4/4 finish=stop
+code c04 PASS 4/4 finish=stop
+code c05 PASS 3/3 finish=stop
+code c06 PASS 3/3 finish=stop
+code c07 PASS 4/4 finish=stop
+code c08 PASS 4/4 finish=stop
+code c09 PASS 4/4 finish=stop
+code c10 PASS 5/5 finish=stop
+code c11 PASS 3/3 finish=stop
+code c12 PASS 4/4 finish=stop
+code c13 PASS 3/3 finish=stop
+code c14 PASS 2/2 finish=stop
+code c15 PASS 4/4 finish=stop
+code c16 PASS 4/4 finish=stop
+code c17 PASS 3/3 finish=stop
+code c18 PASS 4/4 finish=stop
+code c19 PASS 3/3 finish=stop
+code c20 PASS 3/3 finish=stop
+needle 4096 0.1 PASS prompt=3991 ttft=47.48 'LENWB-2186'
+needle 4096 0.3 PASS prompt=3991 ttft=47.43 'TDMUB-9313'
+needle 4096 0.5 PASS prompt=3990 ttft=47.41 'GBCPP-2144'
+needle 4096 0.7 PASS prompt=3991 ttft=47.45 'HCTPB-3028'
+needle 4096 0.9 PASS prompt=3991 ttft=47.43 'HWWUB-7499'
+needle 8192 0.1 PASS prompt=8132 ttft=96.07 'BHBTE-5744'
+needle 8192 0.3 PASS prompt=8131 ttft=96.08 'PETDU-6054'
+needle 8192 0.5 PASS prompt=8132 ttft=96.08 'TXFDU-4078'
+needle 8192 0.7 PASS prompt=8132 ttft=96.12 'MDTYC-1976'
+needle 8192 0.9 PASS prompt=8132 ttft=96.13 'VGRXT-8005'
+needle 16384 0.1 PASS prompt=16245 ttft=191.47 'LQUQM-5911'
+needle 16384 0.3 PASS prompt=16245 ttft=191.62 'HFYHC-5919'
+needle 16384 0.5 PASS prompt=16245 ttft=191.72 'SRLZQ-5717'
+needle 16384 0.7 PASS prompt=16245 ttft=191.75 'VCDSP-3702'
+needle 16384 0.9 PASS prompt=16245 ttft=191.5 'LERPB-2271'
+needle 32000 0.1 PASS prompt=31741 ttft=375.8 'TULLY-6737'
+needle 32000 0.3 PASS prompt=31741 ttft=375.97 'VRUQC-2533'
+needle 32000 0.5 PASS prompt=31741 ttft=376.07 'JRYXC-1994'
+needle 32000 0.7 PASS prompt=31742 ttft=376.05 'ZYKWU-8301'
+needle 32000 0.9 PASS prompt=31742 ttft=376.07 'KYNXM-1369'
+{"label": "inkling2-mini-pi-merged", "served": ["Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002"], "think": "off", "effort": "low", "needle_max": 256, "seed": 7, "started": "2026-12-11T11:53:20+0100", "tools": {"valid_json": 20, "right_tool": 20, "right_args": 20, "of": 20}, "if": {"pass": 9, "of": 10, "length_cut": 0}, "code": {"pass": 20, "of": 20, "length_cut": 0}, "needle": {"4096": {"pass": 5, "of": 5, "prompt_tokens": 3991, "ttft_s": [47.48, 47.43, 47.41, 47.45, 47.43]}, "8192": {"pass": 5, "of": 5, "prompt_tokens": 8132, "ttft_s": [96.07, 96.08, 96.08, 96.12, 96.13]}, "16384": {"pass": 5, "of": 5, "prompt_tokens": 16245, "ttft_s": [191.47, 191.62, 191.72, 191.75, 191.5]}, "32000": {"pass": 5, "of": 5, "prompt_tokens": 31742, "ttft_s": [375.8, 375.97, 376.07, 376.05, 376.07]}}}

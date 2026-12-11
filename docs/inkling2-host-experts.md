@@ -156,7 +156,7 @@ Runner: `~/paddock-runs/w/t2/target/release/paddock-runner` built from `ae9baed`
 
 Total without Pi tasks: about 10 minutes (15 with step 4).
 
-## Capability: capbench (bench/capbench, script e969aaf + 4b9681e), Qwen 4 half, 11 Dec 09:27-09:56
+## Capability: capbench (bench/capbench), Qwen 4 (script 4b9681e) 11 Dec 09:27-09:56, Inkling (4a35d7f) 11:53-13:29
 
 `python3 -I bench/capbench/capbench.py --base http://192.168.10.113:11540 --label qwen4-ud-q4km-service --out ... --dims tools,if,code,needle --think off --needle-sizes 4096,8192,16384,32000 --gate`
 against the live paddock.service (Qwen4-35B-A3B UD-Q4_K_M, max_batch 1, max_ctx 32768), greedy, seed 7, thinking off,
@@ -164,13 +164,23 @@ each request only when the service had nothing running (`--gate`). Raw rows: ben
 
 | dimension | Qwen 4 | Inkling 2 Mini + pi LoRA |
 |---|---|---|
-| tool calls (20): valid JSON / right tool / right arguments | 20 / 19 / 15 | window |
-| coding (20 functions, 71 hidden tests), pass@1 | 19/20 | window |
-| instruction following (10) | 9/10 | window |
-| needle at 4k / 8k / 16k / 32k, 5 depths each | 5/5, 5/5, 5/5, 5/5 | window |
-| TTFT at 4k / 8k / 16k / 32k prompt tokens | 17.3 / 35.8 / 72.7 / 143.9 s (about 225 tok/s prefill, flat) | window |
+| tool calls (20): valid JSON / right tool / right arguments | 20 / 19 / 15 | 20 / 20 / 20 |
+| coding (20 functions, 71 hidden tests), pass@1 | 19/20 | 20/20 |
+| instruction following (10) | 9/10 | 9/10 |
+| needle at 4k / 8k / 16k / 32k, 5 depths each | 5/5, 5/5, 5/5, 5/5 | 5/5, 5/5, 5/5, 5/5 |
+| TTFT at 4k / 8k / 16k / 32k prompt tokens | 17.3 / 35.8 / 72.7 / 143.9 s (about 225 tok/s prefill, flat) | 47.4 / 96.1 / 191.6 / 376.0 s (about 84 tok/s prefill, flat) |
+| median output tokens a reply: tools / IF / code | 39.5 / 21 / 116.5 | 78 / 122 / 271.5 (includes its low-effort reasoning) |
+| wall time for tools + IF + code (50 requests) | 302 s | 1823 s (6.0x) |
 
-Misses, read from the raw rows: four tool-call arguments are Python-style booleans (`"urgent":"True"`,
+Inkling ran on the window's inkling-serve unit (port 11540, max_ctx 32768, serial lane), with
+`--effort low --needle-max 256`: Inkling's template has no reasoning_effort off (the runner refuses numbers, the
+template refuses "off"), so it reasons briefly before every answer; Qwen 4 ran with thinking fully off and a 64-token
+needle budget. Inkling's one miss: i04 "Vast salt spray roars." (no 'e', but 4 words for "at least 5"). Its
+tool-call arguments are typed JSON (`"urgent":false`). Raw rows: bench/capbench/results/inkling-pi-window-11dec/.
+A first Inkling run at 10:53 was cut at 11:02 by the hourly auto-deploy restarting paddock.service (its
+Conflicts stopped inkling-serve); its 16 rows are kept apart (...-partial) and not counted.
+
+Qwen 4 misses, read from the raw rows: four tool-call arguments are Python-style booleans (`"urgent":"True"`,
 `"recursive":"False"`): the model writes `True`/`False` in its XML parameter and the runner's `coerce`
 (parsers.rs) keeps any non-JSON value as a string even when the schema declares a boolean; a runner fix (accept
 Python booleans for boolean-declared parameters) would turn those four right. t12 claimed to have set a timer

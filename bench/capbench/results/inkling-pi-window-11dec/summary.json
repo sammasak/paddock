@@ -1,0 +1,77 @@
+{
+ "label": "inkling2-mini-pi-merged",
+ "served": [
+  "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002"
+ ],
+ "think": "off",
+ "effort": "low",
+ "needle_max": 256,
+ "seed": 7,
+ "started": "2026-12-11T11:53:20+0100",
+ "tools": {
+  "valid_json": 20,
+  "right_tool": 20,
+  "right_args": 20,
+  "of": 20
+ },
+ "if": {
+  "pass": 9,
+  "of": 10,
+  "length_cut": 0
+ },
+ "code": {
+  "pass": 20,
+  "of": 20,
+  "length_cut": 0
+ },
+ "needle": {
+  "4096": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 3991,
+   "ttft_s": [
+    47.48,
+    47.43,
+    47.41,
+    47.45,
+    47.43
+   ]
+  },
+  "8192": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 8132,
+   "ttft_s": [
+    96.07,
+    96.08,
+    96.08,
+    96.12,
+    96.13
+   ]
+  },
+  "16384": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 16245,
+   "ttft_s": [
+    191.47,
+    191.62,
+    191.72,
+    191.75,
+    191.5
+   ]
+  },
+  "32000": {
+   "pass": 5,
+   "of": 5,
+   "prompt_tokens": 31742,
+   "ttft_s": [
+    375.8,
+    375.97,
+    376.07,
+    376.05,
+    376.07
+   ]
+  }
+ }
+}
