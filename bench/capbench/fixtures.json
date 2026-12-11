@@ -1,0 +1,2148 @@
+{
+ "tools": [
+  {
+   "id": "t01",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "What's the weather in Oslo right now?",
+   "expect": {
+    "tool": "get_weather",
+    "args": {
+     "city": "Oslo"
+    }
+   }
+  },
+  {
+   "id": "t02",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Give me the current temperature in Austin in fahrenheit.",
+   "expect": {
+    "tool": "get_weather",
+    "args": {
+     "city": "Austin",
+     "unit": "fahrenheit"
+    }
+   }
+  },
+  {
+   "id": "t03",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "send_email",
+      "description": "Send an email",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "to": {
+         "type": "string"
+        },
+        "subject": {
+         "type": "string"
+        },
+        "body": {
+         "type": "string"
+        },
+        "urgent": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "to",
+        "subject",
+        "body"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Email bob@example.com with subject 'Lunch' and body 'Noon at the cafe?'. It is not urgent.",
+   "expect": {
+    "tool": "send_email",
+    "args": {
+     "to": "bob@example.com",
+     "subject": "Lunch",
+     "body": "Noon at the cafe?",
+     "urgent": false
+    }
+   }
+  },
+  {
+   "id": "t04",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "send_email",
+      "description": "Send an email",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "to": {
+         "type": "string"
+        },
+        "subject": {
+         "type": "string"
+        },
+        "body": {
+         "type": "string"
+        },
+        "urgent": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "to",
+        "subject",
+        "body"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Send an URGENT email to ops@example.org, subject 'Disk full', body 'Server db1 is at 100 percent.'",
+   "expect": {
+    "tool": "send_email",
+    "args": {
+     "to": "ops@example.org",
+     "subject": "Disk full",
+     "body": "Server db1 is at 100 percent.",
+     "urgent": true
+    }
+   }
+  },
+  {
+   "id": "t05",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO code"
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO code"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "How much is 250 euros in US dollars?",
+   "expect": {
+    "tool": "convert_currency",
+    "args": {
+     "amount": 250,
+     "from": "EUR",
+     "to": "USD"
+    }
+   }
+  },
+  {
+   "id": "t06",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO code"
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO code"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Convert 1999.5 Japanese yen to British pounds.",
+   "expect": {
+    "tool": "convert_currency",
+    "args": {
+     "amount": 1999.5,
+     "from": "JPY",
+     "to": "GBP"
+    }
+   }
+  },
+  {
+   "id": "t07",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "list_files",
+      "description": "List files in a directory",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "recursive": {
+         "type": "boolean"
+        },
+        "max_results": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "path"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "List everything under /var/log, including subdirectories, at most 50 results.",
+   "expect": {
+    "tool": "list_files",
+    "args": {
+     "path": "/var/log",
+     "recursive": true,
+     "max_results": 50
+    }
+   }
+  },
+  {
+   "id": "t08",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "list_files",
+      "description": "List files in a directory",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "recursive": {
+         "type": "boolean"
+        },
+        "max_results": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "path"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Show me the files directly in /etc (not recursive).",
+   "expect": {
+    "tool": "list_files",
+    "args": {
+     "path": "/etc",
+     "recursive": false
+    }
+   }
+  },
+  {
+   "id": "t09",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_timer",
+      "description": "Start a countdown timer",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "minutes": {
+         "type": "integer"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "minutes"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Set a 25 minute timer called focus.",
+   "expect": {
+    "tool": "set_timer",
+    "args": {
+     "minutes": 25,
+     "label": "focus"
+    }
+   }
+  },
+  {
+   "id": "t10",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search_issues",
+      "description": "Search the issue tracker",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "state": {
+         "type": "string",
+         "enum": [
+          "open",
+          "closed",
+          "all"
+         ]
+        },
+        "labels": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Find closed issues about 'memory leak' labelled bug and performance.",
+   "expect": {
+    "tool": "search_issues",
+    "args": {
+     "query": "memory leak",
+     "state": "closed",
+     "labels": [
+      "bug",
+      "performance"
+     ]
+    }
+   }
+  },
+  {
+   "id": "t11",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO code"
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO code"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_timer",
+      "description": "Start a countdown timer",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "minutes": {
+         "type": "integer"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "minutes"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Is it raining in Lisbon?",
+   "expect": {
+    "tool": "get_weather",
+    "args": {
+     "city": "Lisbon"
+    }
+   }
+  },
+  {
+   "id": "t12",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO code"
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO code"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_timer",
+      "description": "Start a countdown timer",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "minutes": {
+         "type": "integer"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "minutes"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Remind me in 10 minutes to check the oven.",
+   "expect": {
+    "tool": "set_timer",
+    "args": {
+     "minutes": 10
+    }
+   }
+  },
+  {
+   "id": "t13",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO code"
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO code"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_timer",
+      "description": "Start a countdown timer",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "minutes": {
+         "type": "integer"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "minutes"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "What are 40 Swiss francs in Swedish kronor?",
+   "expect": {
+    "tool": "convert_currency",
+    "args": {
+     "amount": 40,
+     "from": "CHF",
+     "to": "SEK"
+    }
+   }
+  },
+  {
+   "id": "t14",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "send_email",
+      "description": "Send an email",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "to": {
+         "type": "string"
+        },
+        "subject": {
+         "type": "string"
+        },
+        "body": {
+         "type": "string"
+        },
+        "urgent": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "to",
+        "subject",
+        "body"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "list_files",
+      "description": "List files in a directory",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "recursive": {
+         "type": "boolean"
+        },
+        "max_results": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "path"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_issues",
+      "description": "Search the issue tracker",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "state": {
+         "type": "string",
+         "enum": [
+          "open",
+          "closed",
+          "all"
+         ]
+        },
+        "labels": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Are there any open issues mentioning 'login timeout'?",
+   "expect": {
+    "tool": "search_issues",
+    "args": {
+     "query": "login timeout",
+     "state": "open"
+    }
+   }
+  },
+  {
+   "id": "t15",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "send_email",
+      "description": "Send an email",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "to": {
+         "type": "string"
+        },
+        "subject": {
+         "type": "string"
+        },
+        "body": {
+         "type": "string"
+        },
+        "urgent": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "to",
+        "subject",
+        "body"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "list_files",
+      "description": "List files in a directory",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "recursive": {
+         "type": "boolean"
+        },
+        "max_results": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "path"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_issues",
+      "description": "Search the issue tracker",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "state": {
+         "type": "string",
+         "enum": [
+          "open",
+          "closed",
+          "all"
+         ]
+        },
+        "labels": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "What files are in /home/ana/projects?",
+   "expect": {
+    "tool": "list_files",
+    "args": {
+     "path": "/home/ana/projects"
+    }
+   }
+  },
+  {
+   "id": "t16",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO code"
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO code"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "set_timer",
+      "description": "Start a countdown timer",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "minutes": {
+         "type": "integer"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "minutes"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "What is the capital of France? Answer directly.",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
+   "id": "t17",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Write a two-line poem about autumn.",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
+   "id": "t18",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "convert_currency",
+      "description": "Convert an amount between currencies",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "number"
+        },
+        "from": {
+         "type": "string",
+         "description": "ISO code"
+        },
+        "to": {
+         "type": "string",
+         "description": "ISO code"
+        }
+       },
+       "required": [
+        "amount",
+        "from",
+        "to"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "What is 17 multiplied by 3? Just compute it yourself.",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
+   "id": "t19",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "send_email",
+      "description": "Send an email",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "to": {
+         "type": "string"
+        },
+        "subject": {
+         "type": "string"
+        },
+        "body": {
+         "type": "string"
+        },
+        "urgent": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "to",
+        "subject",
+        "body"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "list_files",
+      "description": "List files in a directory",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        },
+        "recursive": {
+         "type": "boolean"
+        },
+        "max_results": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "path"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_issues",
+      "description": "Search the issue tracker",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "state": {
+         "type": "string",
+         "enum": [
+          "open",
+          "closed",
+          "all"
+         ]
+        },
+        "labels": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Thanks, that was helpful!",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
+   "id": "t20",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "set_timer",
+      "description": "Start a countdown timer",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "minutes": {
+         "type": "integer"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "minutes"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "Set a timer for one and a half hours, labelled 'bread'.",
+   "expect": {
+    "tool": "set_timer",
+    "args": {
+     "minutes": 90,
+     "label": "bread"
+    }
+   }
+  }
+ ],
+ "code": [
+  {
+   "id": "c01",
+   "signature": "def is_palindrome(s: str) -> bool",
+   "description": "True if s reads the same forwards and backwards, ignoring case and non-alphanumeric characters.",
+   "tests": [
+    [
+     [
+      "A man, a plan, a canal: Panama"
+     ],
+     true
+    ],
+    [
+     [
+      "race a car"
+     ],
+     false
+    ],
+    [
+     [
+      ""
+     ],
+     true
+    ],
+    [
+     [
+      "ab_BA"
+     ],
+     true
+    ]
+   ]
+  },
+  {
+   "id": "c02",
+   "signature": "def fizzbuzz(n: int) -> list[str]",
+   "description": "Return the FizzBuzz strings for 1..n: 'Fizz' for multiples of 3, 'Buzz' for 5, 'FizzBuzz' for both, else the number as a string.",
+   "tests": [
+    [
+     [
+      5
+     ],
+     [
+      "1",
+      "2",
+      "Fizz",
+      "4",
+      "Buzz"
+     ]
+    ],
+    [
+     [
+      15
+     ],
+     [
+      "1",
+      "2",
+      "Fizz",
+      "4",
+      "Buzz",
+      "Fizz",
+      "7",
+      "8",
+      "Fizz",
+      "Buzz",
+      "11",
+      "Fizz",
+      "13",
+      "14",
+      "FizzBuzz"
+     ]
+    ],
+    [
+     [
+      0
+     ],
+     []
+    ]
+   ]
+  },
+  {
+   "id": "c03",
+   "signature": "def merge_intervals(intervals: list[list[int]]) -> list[list[int]]",
+   "description": "Merge overlapping closed intervals and return them sorted by start. Touching intervals ([1,2],[2,3]) merge.",
+   "tests": [
+    [
+     [
+      [
+       [
+        1,
+        3
+       ],
+       [
+        2,
+        6
+       ],
+       [
+        8,
+        10
+       ],
+       [
+        15,
+        18
+       ]
+      ]
+     ],
+     [
+      [
+       1,
+       6
+      ],
+      [
+       8,
+       10
+      ],
+      [
+       15,
+       18
+      ]
+     ]
+    ],
+    [
+     [
+      [
+       [
+        1,
+        4
+       ],
+       [
+        4,
+        5
+       ]
+      ]
+     ],
+     [
+      [
+       1,
+       5
+      ]
+     ]
+    ],
+    [
+     [
+      []
+     ],
+     []
+    ],
+    [
+     [
+      [
+       [
+        5,
+        7
+       ],
+       [
+        1,
+        2
+       ]
+      ]
+     ],
+     [
+      [
+       1,
+       2
+      ],
+      [
+       5,
+       7
+      ]
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "c04",
+   "signature": "def roman_to_int(s: str) -> int",
+   "description": "Convert a Roman numeral (I..MMMCMXCIX, subtractive notation) to an integer.",
+   "tests": [
+    [
+     [
+      "III"
+     ],
+     3
+    ],
+    [
+     [
+      "LVIII"
+     ],
+     58
+    ],
+    [
+     [
+      "MCMXCIV"
+     ],
+     1994
+    ],
+    [
+     [
+      "CDXLIV"
+     ],
+     444
+    ]
+   ]
+  },
+  {
+   "id": "c05",
+   "signature": "def word_freq(text: str) -> dict[str, int]",
+   "description": "Count words case-insensitively; words are maximal runs of letters a-z (after lowercasing). Return a dict.",
+   "tests": [
+    [
+     [
+      "The cat and the hat."
+     ],
+     {
+      "the": 2,
+      "cat": 1,
+      "and": 1,
+      "hat": 1
+     }
+    ],
+    [
+     [
+      ""
+     ],
+     {}
+    ],
+    [
+     [
+      "Hi, hi; HI!"
+     ],
+     {
+      "hi": 3
+     }
+    ]
+   ]
+  },
+  {
+   "id": "c06",
+   "signature": "def flatten(xs: list) -> list",
+   "description": "Flatten arbitrarily nested lists into one list, keeping order.",
+   "tests": [
+    [
+     [
+      [
+       1,
+       [
+        2,
+        [
+         3,
+         [
+          4
+         ]
+        ],
+        5
+       ]
+      ]
+     ],
+     [
+      1,
+      2,
+      3,
+      4,
+      5
+     ]
+    ],
+    [
+     [
+      []
+     ],
+     []
+    ],
+    [
+     [
+      [
+       [
+        []
+       ],
+       [
+        1
+       ]
+      ]
+     ],
+     [
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "c07",
+   "signature": "def rle(s: str) -> str",
+   "description": "Run-length encode: consecutive runs become count followed by the character, e.g. 'aaab' -> '3a1b'.",
+   "tests": [
+    [
+     [
+      "aaab"
+     ],
+     "3a1b"
+    ],
+    [
+     [
+      ""
+     ],
+     ""
+    ],
+    [
+     [
+      "abc"
+     ],
+     "1a1b1c"
+    ],
+    [
+     [
+      "zzzzzzzzzzzz"
+     ],
+     "12z"
+    ]
+   ]
+  },
+  {
+   "id": "c08",
+   "signature": "def two_sum(nums: list[int], target: int) -> list[int]",
+   "description": "Return the indices [i, j] with i < j of the first pair (smallest j, then smallest i) whose values sum to target, or [] if none.",
+   "tests": [
+    [
+     [
+      [
+       2,
+       7,
+       11,
+       15
+      ],
+      9
+     ],
+     [
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      [
+       3,
+       2,
+       4
+      ],
+      6
+     ],
+     [
+      1,
+      2
+     ]
+    ],
+    [
+     [
+      [
+       1,
+       2
+      ],
+      7
+     ],
+     []
+    ],
+    [
+     [
+      [
+       3,
+       3
+      ],
+      6
+     ],
+     [
+      0,
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "c09",
+   "signature": "def primes_up_to(n: int) -> list[int]",
+   "description": "All primes <= n in increasing order.",
+   "tests": [
+    [
+     [
+      10
+     ],
+     [
+      2,
+      3,
+      5,
+      7
+     ]
+    ],
+    [
+     [
+      1
+     ],
+     []
+    ],
+    [
+     [
+      2
+     ],
+     [
+      2
+     ]
+    ],
+    [
+     [
+      30
+     ],
+     [
+      2,
+      3,
+      5,
+      7,
+      11,
+      13,
+      17,
+      19,
+      23,
+      29
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "c10",
+   "signature": "def balanced(s: str) -> bool",
+   "description": "True if every bracket in s among ()[]{} is properly matched and nested; other characters are ignored.",
+   "tests": [
+    [
+     [
+      "([]{})"
+     ],
+     true
+    ],
+    [
+     [
+      "(]"
+     ],
+     false
+    ],
+    [
+     [
+      "a(b)c"
+     ],
+     true
+    ],
+    [
+     [
+      "(("
+     ],
+     false
+    ],
+    [
+     [
+      ""
+     ],
+     true
+    ]
+   ]
+  },
+  {
+   "id": "c11",
+   "signature": "def chunk(xs: list, n: int) -> list[list]",
+   "description": "Split xs into consecutive chunks of length n; the last may be shorter. n >= 1.",
+   "tests": [
+    [
+     [
+      [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      2
+     ],
+     [
+      [
+       1,
+       2
+      ],
+      [
+       3,
+       4
+      ],
+      [
+       5
+      ]
+     ]
+    ],
+    [
+     [
+      [],
+      3
+     ],
+     []
+    ],
+    [
+     [
+      [
+       1,
+       2
+      ],
+      5
+     ],
+     [
+      [
+       1,
+       2
+      ]
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "c12",
+   "signature": "def caesar(s: str, k: int) -> str",
+   "description": "Shift letters a-z and A-Z by k positions (wrapping, k may be negative or large); keep case; leave other characters unchanged.",
+   "tests": [
+    [
+     [
+      "abc",
+      1
+     ],
+     "bcd"
+    ],
+    [
+     [
+      "xyz",
+      3
+     ],
+     "abc"
+    ],
+    [
+     [
+      "Hello, World!",
+      13
+     ],
+     "Uryyb, Jbeyq!"
+    ],
+    [
+     [
+      "abc",
+      -27
+     ],
+     "zab"
+    ]
+   ]
+  },
+  {
+   "id": "c13",
+   "signature": "def median(xs: list[float]) -> float",
+   "description": "Median of a non-empty list (mean of the two middle values when the length is even).",
+   "tests": [
+    [
+     [
+      [
+       3,
+       1,
+       2
+      ]
+     ],
+     2
+    ],
+    [
+     [
+      [
+       4,
+       1,
+       3,
+       2
+      ]
+     ],
+     2.5
+    ],
+    [
+     [
+      [
+       7
+      ]
+     ],
+     7
+    ]
+   ]
+  },
+  {
+   "id": "c14",
+   "signature": "def anagram_groups(words: list[str]) -> list[list[str]]",
+   "description": "Group anagrams. Each group keeps the input order of its words; groups are ordered by the position of their first word.",
+   "tests": [
+    [
+     [
+      [
+       "eat",
+       "tea",
+       "tan",
+       "ate",
+       "nat",
+       "bat"
+      ]
+     ],
+     [
+      [
+       "eat",
+       "tea",
+       "ate"
+      ],
+      [
+       "tan",
+       "nat"
+      ],
+      [
+       "bat"
+      ]
+     ]
+    ],
+    [
+     [
+      []
+     ],
+     []
+    ]
+   ]
+  },
+  {
+   "id": "c15",
+   "signature": "def to_snake(name: str) -> str",
+   "description": "Convert camelCase or PascalCase to snake_case; runs of capitals stay together as one word (e.g. 'parseHTTPResponse' -> 'parse_http_response').",
+   "tests": [
+    [
+     [
+      "camelCase"
+     ],
+     "camel_case"
+    ],
+    [
+     [
+      "PascalCase"
+     ],
+     "pascal_case"
+    ],
+    [
+     [
+      "parseHTTPResponse"
+     ],
+     "parse_http_response"
+    ],
+    [
+     [
+      "already"
+     ],
+     "already"
+    ]
+   ]
+  },
+  {
+   "id": "c16",
+   "signature": "def count_islands(grid: list[list[int]]) -> int",
+   "description": "Count 4-connected groups of 1s in a 0/1 grid.",
+   "tests": [
+    [
+     [
+      [
+       [
+        1,
+        1,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        1,
+        0,
+        1
+       ]
+      ]
+     ],
+     3
+    ],
+    [
+     [
+      []
+     ],
+     0
+    ],
+    [
+     [
+      [
+       [
+        0,
+        0
+       ],
+       [
+        0,
+        0
+       ]
+      ]
+     ],
+     0
+    ],
+    [
+     [
+      [
+       [
+        1
+       ]
+      ]
+     ],
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c17",
+   "signature": "def version_cmp(a: str, b: str) -> int",
+   "description": "Compare dotted version strings numerically ('1.10' > '1.9'; missing parts are 0): return -1, 0 or 1.",
+   "tests": [
+    [
+     [
+      "1.2",
+      "1.10"
+     ],
+     -1
+    ],
+    [
+     [
+      "1.0.0",
+      "1"
+     ],
+     0
+    ],
+    [
+     [
+      "2.1",
+      "2.0.9"
+     ],
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c18",
+   "signature": "def lcs_len(a: str, b: str) -> int",
+   "description": "Length of the longest common subsequence of a and b.",
+   "tests": [
+    [
+     [
+      "abcde",
+      "ace"
+     ],
+     3
+    ],
+    [
+     [
+      "abc",
+      "def"
+     ],
+     0
+    ],
+    [
+     [
+      "",
+      "x"
+     ],
+     0
+    ],
+    [
+     [
+      "AGGTAB",
+      "GXTXAYB"
+     ],
+     4
+    ]
+   ]
+  },
+  {
+   "id": "c19",
+   "signature": "def dedupe(xs: list) -> list",
+   "description": "Remove duplicates, keeping the first occurrence of each value in order.",
+   "tests": [
+    [
+     [
+      [
+       3,
+       1,
+       3,
+       2,
+       1
+      ]
+     ],
+     [
+      3,
+      1,
+      2
+     ]
+    ],
+    [
+     [
+      []
+     ],
+     []
+    ],
+    [
+     [
+      [
+       "a",
+       "a"
+      ]
+     ],
+     [
+      "a"
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "c20",
+   "signature": "def eval_rpn(tokens: list[str]) -> int",
+   "description": "Evaluate a Reverse Polish Notation expression with + - * / on integers; division truncates toward zero.",
+   "tests": [
+    [
+     [
+      [
+       "2",
+       "1",
+       "+",
+       "3",
+       "*"
+      ]
+     ],
+     9
+    ],
+    [
+     [
+      [
+       "4",
+       "13",
+       "5",
+       "/",
+       "+"
+      ]
+     ],
+     6
+    ],
+    [
+     [
+      [
+       "7",
+       "-3",
+       "/"
+      ]
+     ],
+     -2
+    ]
+   ]
+  }
+ ],
+ "if": [
+  {
+   "id": "i01",
+   "prompt": "List exactly three benefits of unit tests as a markdown bullet list, one line each, nothing else.",
+   "checks": [
+    [
+     "bullets_exact",
+     3
+    ],
+    [
+     "no_other_lines"
+    ]
+   ]
+  },
+  {
+   "id": "i02",
+   "prompt": "Describe a cat in one sentence, entirely in lowercase letters.",
+   "checks": [
+    [
+     "all_lowercase"
+    ],
+    [
+     "max_sentences",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "i03",
+   "prompt": "Reply with a JSON object with keys \"name\" (a string) and \"age\" (an integer) for a fictional person. Output only the JSON.",
+   "checks": [
+    [
+     "json_keys",
+     [
+      "name",
+      "age"
+     ]
+    ],
+    [
+     "json_types",
+     {
+      "name": "str",
+      "age": "int"
+     }
+    ]
+   ]
+  },
+  {
+   "id": "i04",
+   "prompt": "Write a sentence about the sea that does not contain the letter 'e'.",
+   "checks": [
+    [
+     "not_contains_char",
+     "e"
+    ],
+    [
+     "min_words",
+     5
+    ]
+   ]
+  },
+  {
+   "id": "i05",
+   "prompt": "Name four planets, separated by commas, in alphabetical order, on one line, nothing else.",
+   "checks": [
+    [
+     "one_line"
+    ],
+    [
+     "comma_items_sorted",
+     4
+    ]
+   ]
+  },
+  {
+   "id": "i06",
+   "prompt": "Write exactly two paragraphs about rain, separated by one blank line. Each paragraph must be one sentence.",
+   "checks": [
+    [
+     "paragraphs_exact",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "i07",
+   "prompt": "Answer with the single word YES or NO in capitals: is water wet?",
+   "checks": [
+    [
+     "one_of",
+     [
+      "YES",
+      "NO"
+     ]
+    ]
+   ]
+  },
+  {
+   "id": "i08",
+   "prompt": "Give a title for an essay on climate, wrapped in double angle brackets like <<title>>, and nothing else.",
+   "checks": [
+    [
+     "regex_full",
+     "<<[^<>\\n]+>>"
+    ]
+   ]
+  },
+  {
+   "id": "i09",
+   "prompt": "Write between 20 and 30 words about mountains. End your answer with the word 'done'.",
+   "checks": [
+    [
+     "word_range",
+     20,
+     30
+    ],
+    [
+     "ends_with_word",
+     "done"
+    ]
+   ]
+  },
+  {
+   "id": "i10",
+   "prompt": "Write the numbers one to five as words, each on its own line, in uppercase, nothing else.",
+   "checks": [
+    [
+     "lines_exact",
+     [
+      "ONE",
+      "TWO",
+      "THREE",
+      "FOUR",
+      "FIVE"
+     ]
+    ]
+   ]
+  }
+ ]
+}
