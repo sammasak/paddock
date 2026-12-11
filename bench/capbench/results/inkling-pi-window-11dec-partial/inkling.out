@@ -1,0 +1,81 @@
+tools t01 json=True tool=True args=True [{'name': 'get_weather', 'arguments': '{"city":"Oslo","unit":"celsius"}'}]
+tools t02 json=True tool=True args=True [{'name': 'get_weather', 'arguments': '{"city":"Austin","unit":"fahrenheit"}'}]
+tools t03 json=True tool=True args=True [{'name': 'send_email', 'arguments': '{"body":"Noon at the cafe?","subject":"Lunch","to":"bob@example.com","urgent":false}'}]
+tools t04 json=True tool=True args=True [{'name': 'send_email', 'arguments': '{"body":"Server db1 is at 100 percent.","subject":"Disk full","to":"ops@example.org","urgent":true}'}]
+tools t05 json=True tool=True args=True [{'name': 'convert_currency', 'arguments': '{"amount":250,"from":"EUR","to":"USD"}'}]
+tools t06 json=True tool=True args=True [{'name': 'convert_currency', 'arguments': '{"amount":1999.5,"from":"JPY","to":"GBP"}'}]
+tools t07 json=True tool=True args=True [{'name': 'list_files', 'arguments': '{"max_results":50,"path":"/var/log","recursive":true}'}]
+tools t08 json=True tool=True args=True [{'name': 'list_files', 'arguments': '{"path":"/etc","recursive":false}'}]
+tools t09 json=True tool=True args=True [{'name': 'set_timer', 'arguments': '{"label":"focus","minutes":25}'}]
+tools t10 json=True tool=True args=True [{'name': 'search_issues', 'arguments': '{"labels":["bug","performance"],"query":"memory leak","state":"closed"}'}]
+tools t11 json=True tool=True args=True [{'name': 'get_weather', 'arguments': '{"city":"Lisbon","unit":"celsius"}'}]
+tools t12 json=True tool=True args=True [{'name': 'set_timer', 'arguments': '{"label":"Check the oven","minutes":10}'}]
+tools t13 json=True tool=True args=True [{'name': 'convert_currency', 'arguments': '{"amount":40,"from":"CHF","to":"SEK"}'}]
+tools t14 json=True tool=True args=True [{'name': 'search_issues', 'arguments': '{"query":"login timeout","state":"open"}'}]
+tools t15 json=True tool=True args=True [{'name': 'list_files', 'arguments': '{"path":"/home/ana/projects"}'}]
+tools t16 json=True tool=True args=True []
+Traceback (most recent call last):
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 1320, in do_open
+    h.request(req.get_method(), req.selector, req.data, headers,
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+              encode_chunked=req.has_header('Transfer-encoding'))
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/client.py", line 1386, in request
+    self._send_request(method, url, body, headers, encode_chunked)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/client.py", line 1432, in _send_request
+    self.endheaders(body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/client.py", line 1381, in endheaders
+    self._send_output(message_body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/client.py", line 1141, in _send_output
+    self.send(msg)
+    ~~~~~~~~~^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/client.py", line 1085, in send
+    self.connect()
+    ~~~~~~~~~~~~^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/http/client.py", line 1051, in connect
+    self.sock = self._create_connection(
+                ~~~~~~~~~~~~~~~~~~~~~~~^
+        (self.host,self.port), self.timeout, self.source_address)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socket.py", line 874, in create_connection
+    raise exceptions[0]
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/socket.py", line 859, in create_connection
+    sock.connect(sa)
+    ~~~~~~~~~~~~^^^^
+ConnectionRefusedError: [Errno 111] Connection refused
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/lukas/paddock-runs/w/wt/ink2/bench/capbench/capbench.py", line 285, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "/home/lukas/paddock-runs/w/wt/ink2/bench/capbench/capbench.py", line 270, in main
+    rows = {"needle": needle, "tools": tools, "code": code, "if": iff}[d](a, out, *([] if d == "needle" else [fx]))
+  File "/home/lukas/paddock-runs/w/wt/ink2/bench/capbench/capbench.py", line 125, in tools
+    r = chat(a, [{"role": "user", "content": t["prompt"]}], 1024, tools=t["tools"])
+  File "/home/lukas/paddock-runs/w/wt/ink2/bench/capbench/capbench.py", line 54, in chat
+    with post(a.base, "/v1/chat/completions", body) as r:
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/lukas/paddock-runs/w/wt/ink2/bench/capbench/capbench.py", line 27, in post
+    return urllib.request.urlopen(req, timeout=timeout)
+           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 487, in open
+    response = self._open(req, data)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 504, in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+                              '_open', req)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 1349, in http_open
+    return self.do_open(http.client.HTTPConnection, req)
+           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/nix/store/q6cpy3g7jva3lsnfzw4v48bb9058gmrp-python3-minimal-3.14.7/lib/python3.14/urllib/request.py", line 1323, in do_open
+    raise URLError(err)
+urllib.error.URLError: <urlopen error [Errno 111] Connection refused>
