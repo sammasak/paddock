@@ -94,3 +94,64 @@ moving dense planes to the host first.
 Incident: after the window script stopped its runner (08:44), a second probe runner was started at 08:45 without
 checking that the coordinator had already restarted paddock.service; it took the card and the service failed.
 The probe ran to its end (08:48:45) and was stopped; the coordinator restarted the service.
+
+## The Inkling family on this host (11 Dec, no GPU used)
+
+Rates used: host-mapped PCIe read about 9.7 GB/s effective (Qwen4 and this Inkling run), SSD read about 2 GB/s
+(the Kingston A2000's sequential class; the qwen35 disk lane measured far lower under random reads).
+
+| model | arch (engine support) | total / active params | checkpoint | expert bytes a token | runs here? |
+|---|---|---|---|---|---|
+| Inkling 2 Mini (official) | `inkling2_loop` (yes) | 26.4B / 5.4B | 19.53 GB NVFP4/MXFP8 experts + BF16, + 0.64 GB MTP | 1.84 GB | yes: banks host-mapped (15.7 GB pinned), 3.0 GiB on the card; measured 5.4-5.9 tok/s |
+| Inkling 2 Mini + `harness-hub/...-pi-adapted` LoRA (merged) | same | same | same file, 96 attention planes merged | 1.84 GB | yes, same path and speed; trained by RL as the model behind Pi (its card: Terminal-Bench 2.1, 1 h a task, 44.2 to 56.9 percent; 22-33 percent fewer tool calls) |
+| opencode-, hermes-adapted LoRAs | same | same | 53 MB adapters | same | yes, same merge; for other harnesses |
+| Inkling 2 Mini GGUFs (ggml-org IQ4_NL / NVFP4 17.6 GB, Q8_0 27.8 GB; unsloth UD-Q4_K_M 16.6 GB) | no GGUF loader for inkling2 | same | | about the same as NVFP4 (Q8_0 more) | no: needs a loader and k-quant expert kernels for this model, and saves no bytes a token |
+| Inkling 2 Small | `inkling2` (no case in the runner) | 594B | 393.5 GB NVFP4, 622.8 GB MXFP8 | 384 experts a token x 17.9 MB = 6.9 GB | no: new model port; does not fit the 171 GB free disk; from SSD it would be about 0.3 tok/s |
+| Inkling, Inkling-Small (first generation, plus NVFP4 copies) | `inkling_mm_model` (no) | 952B; 266B | 1904.8 / 592.0 GB; 531.9 / 170.8 GB | Small NVFP4: 252 x 14.2 MB = 3.6 GB | no: new port; Small-NVFP4 would take the disk past 75 percent; from SSD about 0.5 tok/s |
+
+Pick for agent work: Inkling 2 Mini with the pi-adapted LoRA merged, at
+`~/paddock-runs/models/inkling2-mini-pi` (provenance in its MERGE.md; model sha256 85dc3ed6...). No further
+download (base 20.2 GB and the 53 MB adapter are here); disk after the merged copy: 64 percent, 171 GB free.
+Expected 5.4-5.9 tok/s like the base (same bytes), and fewer tokens a task.
+
+## Qwen 4 on the live paddock.service, same probe (11 Dec 09:15, idle service, nothing else running)
+
+`python3 -I ~/paddock-runs/w/ink/probe.py 192.168.10.113:11540 <words> <max_tokens>`, greedy, ignore_eos, every
+delta timed:
+
+| prompt tokens | output tokens | TTFT | decode tok/s |
+|---|---|---|---|
+| 64 | 110 | 1.18 s | 12.34 |
+| 159 | 128 | 1.27 / 1.27 / 1.27 s | 13.55 / 13.57 / 13.57 |
+| 693 | 128 | 3.14 / 3.13 / 3.13 s | 10.80 / 10.82 / 10.82 (114 deltas for 128 tokens; by tokens about 12.2) |
+
+Same prompts tokenize to 59 / 168 / 778 tokens for Inkling. Inkling's TTFT 3.8 / 5.1 / 11.8 s, decode 5.4-5.9.
+
+## Plan: the picked Inkling on port 11540 in place of paddock.service (window; not started)
+
+Goal: acer's agent-run Pi tasks reach it through the gateway unchanged, so it answers on 192.168.10.113:11540
+under the id the gateway routes (`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002`, context_window 32768, `/healthz`).
+That id is then a mislabel for the window only; the gateway notes and records must say Inkling ran.
+
+Configs (written): `~/paddock-runs/w/ink/serve-11540-spec{off,on}-{32768,16384}.toml` (host 192.168.10.113,
+port 11540, no_auth, max_batch 1, vram_budget 7500, vision false, `[moe_offload] enabled`, the served id above).
+Runner: `~/paddock-runs/w/t2/target/release/paddock-runner` built from `ae9baed`; pack
+`/nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23/lib/paddock/pd-cuda-sm86.so`.
+
+1. (coordinator, sudo, 1 min) after the Qwen 4 Pi runs:
+   `sudo systemd-run --unit=inkling-serve -p Conflicts=paddock.service -p User=lukas -p MemoryMax=26G -p MemorySwapMax=0 -E LD_LIBRARY_PATH=/run/opengl-driver/lib -E RUST_LOG=info /home/lukas/paddock-runs/w/t2/target/release/paddock-runner --config /home/lukas/paddock-runs/w/ink/serve-11540-specoff-32768.toml --kernel-pack /nix/store/gd9cafn55633607w41pcwn8wf6pb5lap-paddock-cuda-pack-0.1.23/lib/paddock/pd-cuda-sm86.so`
+   (Conflicts stops paddock.service; the unit is transient and gone on stop.)
+2. (worker, 1 min) `journalctl -u inkling-serve | grep -E "inkling2 weights|admin surface listening|WontFit|server error"`;
+   `curl -s 192.168.10.113:11540/healthz`, `/v1/models` must list the served id. If 32768 is refused (no KV room
+   on the card), the coordinator restarts the unit with `serve-11540-specoff-16384.toml`; then the gateway's
+   context_window 32768 is wrong for the window and long Pi prompts will fail: record that, or stop.
+3. (worker, 4 min) the same probe: `for s in "26 110" "100 128" "100 128" "100 128" "520 128" "520 128" "520 128"; do python3 -I ~/paddock-runs/w/ink/probe.py 192.168.10.113:11540 $s; done`.
+4. (optional, 8 min) speculation: the coordinator restarts the unit with `serve-11540-specon-32768.toml` (the DSpark
+   draft, 0.69 GiB more on the card); repeat step 3. The draft verifies several tokens per expert read, so it may
+   beat the 5.9 tok/s PCIe bound; it may also not fit at 32768.
+5. Pi tasks from acer through the gateway (the coordinator); the worker reads `/metrics` before and after for the
+   provider proof (prompt and generation token deltas).
+6. (coordinator, 1 min) `sudo systemctl stop inkling-serve; sudo systemctl start paddock.service`; the worker
+   checks `/v1/models` lists the Qwen4 id again and a chat returns 200.
+
+Total without Pi tasks: about 10 minutes (15 with step 4).
