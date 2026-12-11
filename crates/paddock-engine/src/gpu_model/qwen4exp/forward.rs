@@ -241,6 +241,8 @@ pub struct Qwen4ExpGpu {
     /// the KV pool's bookkeeping, the slots' block tables and the device
     /// table every trunk attention launch reads (pages.rs)
     pages: super::pages::KvPages,
+    /// where the pool's K/V planes live and how big the plan made it
+    kv_shape: super::pages::KvPoolShape,
     /// per-GDN-layer conv window: the last `k-1` PRE-conv rows, oldest first
     /// (`conv_step`'s contract - it shifts the window itself)
     gdn_win: Vec<Option<CudaSlice<f32>>>,
@@ -908,6 +910,11 @@ impl Qwen4ExpGpu {
             .sum()
     }
 
+    /// Where the K/V pool planes live and the pool the plan sized.
+    pub fn kv_pool_shape(&self) -> super::pages::KvPoolShape {
+        self.kv_shape
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
         exec: &Arc<GpuExecutor>,
@@ -1158,6 +1165,12 @@ impl Qwen4ExpGpu {
                  step reads the whole context over PCIe"
             );
         }
+        // the runner attaches a checkpoint's own MTP head after this, and its
+        // two dense K/V planes stay on the card whatever `host_kv` says
+        let mtp_kv = match cfg.mtp_layers {
+            0 => 0,
+            _ => 2 * mtp::mtp_kv_plane_bytes(&cfg, slots, max_tokens) as u64,
+        };
         let plan = super::pages::plan_pool(
             exec,
             max_tokens,
@@ -1167,6 +1180,7 @@ impl Qwen4ExpGpu {
             idx_row_bytes,
             geo.map(|g| g.bytes()),
             host_kv,
+            mtp_kv,
         )?;
         let (kv_k, kv_v, idx_cache) = super::pages::alloc_pool_planes(
             exec,
@@ -1177,6 +1191,8 @@ impl Qwen4ExpGpu {
             plan.host_kv,
         )?;
         let pages = super::pages::KvPages::new(exec, slots, max_tokens, &plan)?;
+        let kv_shape = plan.shape();
+        tracing::info!(family = "qwen4exp", "{kv_shape}");
         let prefix = match (geo, plan.ckpt) {
             (Some(geo), Some((n_ckpt, _))) => {
                 let layout = super::pages::checkpoint_layout(
@@ -1216,6 +1232,7 @@ impl Qwen4ExpGpu {
             idx_cache,
             idx_ring,
             pages,
+            kv_shape,
             gdn_win,
             ple_win,
             slots,

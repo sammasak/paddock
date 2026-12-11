@@ -23,6 +23,7 @@ mod prefix;
 
 pub use forward::{QsaMode, Qwen4ExpGpu};
 pub use load::{load_layer, load_ple_projections, load_ple_table};
+pub use pages::KvPoolShape;
 
 use cudarc::driver::CudaSlice;
 

@@ -65,9 +65,11 @@ pub use inkling2::{
 mod expert_store;
 mod host_plane;
 mod moe_disk;
-pub use host_plane::{HostMappedBytes, HostMappedKq, HostMappedQuantW, HostMirror};
+pub use host_plane::{
+    HostMappedBytes, HostMappedKq, HostMappedQuantW, HostMirror, host_pinned_bytes,
+};
 pub use moe_disk::{MoeDiskBacking, MoeDiskStats};
-pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots};
+pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots, host_memory_limit};
 mod moe_backing;
 pub use moe_backing::{ExpertPair, ExpertPlane, ExpertSeat, RoutedExperts};
 mod moe_cache;

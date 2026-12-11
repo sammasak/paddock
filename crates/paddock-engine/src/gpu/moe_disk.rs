@@ -631,7 +631,7 @@ fn memory_limit(memory_max: Option<&str>, total: Option<u64>) -> Option<u64> {
 
 /// [`memory_limit`] for this process (cgroup v2: `/proc/self/cgroup`'s
 /// `0::<path>` under /sys/fs/cgroup).
-fn host_memory_limit() -> Option<u64> {
+pub(crate) fn host_memory_limit() -> Option<u64> {
     let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let path = cgroups.lines().find_map(|l| l.strip_prefix("0::"));
     let max =
