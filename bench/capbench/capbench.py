@@ -47,7 +47,7 @@ def chat(a, messages, max_tokens, tools=None):
     body = {"model": "default", "messages": messages, "max_tokens": max_tokens, "temperature": 0, "seed": SEED,
             "stream": True, "stream_options": {"include_usage": True}}
     if a.think == "off":
-        body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
+        body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": a.effort}
     if tools:
         body["tools"] = tools
     t0 = time.time(); ts = []; content = []; reasoning = []; calls = {}; usage = None; finish = None
@@ -104,7 +104,7 @@ def needle(a, out):
             sents = list(base_sents); sents.insert(int(len(sents) * depth), f"The secret passphrase for the vault is {secret}.")
             q = " ".join(sents) + "\n\nWhat is the secret passphrase for the vault? Answer with the passphrase only."
             try:
-                r = chat(a, [{"role": "user", "content": q}], 64)
+                r = chat(a, [{"role": "user", "content": q}], a.needle_max)
                 ok = secret in r["content"]
             except Exception as e:
                 r, ok = {"error": str(e)[:300]}, False
@@ -256,13 +256,15 @@ def main():
     ap.add_argument("--base", required=True); ap.add_argument("--label", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--dims", default="needle,tools,code,if"); ap.add_argument("--think", choices=["off", "default"], default="off")
     ap.add_argument("--needle-sizes", default="4096,8192,16384,32768"); ap.add_argument("--gate", action="store_true")
+    ap.add_argument("--effort", default="off", help="reasoning_effort with --think off; Inkling's template has no off, its least is low")
+    ap.add_argument("--needle-max", type=int, default=64, help="answer budget for a needle request")
     a = ap.parse_args()
     a.needle_sizes = [int(x) for x in a.needle_sizes.split(",")]
     fx = json.loads((HERE / "fixtures.json").read_text())
     o = pathlib.Path(a.out); o.mkdir(parents=True, exist_ok=True)
     with urllib.request.urlopen(a.base + "/v1/models", timeout=10) as r:
         served = [m["id"] for m in json.load(r)["data"]]
-    summary = {"label": a.label, "served": served, "think": a.think, "seed": SEED, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    summary = {"label": a.label, "served": served, "think": a.think, "effort": a.effort, "needle_max": a.needle_max, "seed": SEED, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     with open(o / "raw.jsonl", "a") as out:
         for d in a.dims.split(","):
             rows = {"needle": needle, "tools": tools, "code": code, "if": iff}[d](a, out, *([] if d == "needle" else [fx]))
