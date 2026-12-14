@@ -159,3 +159,10 @@ Review: /home/lukas/paddock-reviews/host-kv-50b18c4.md on lenovo. Must-fixes don
   cause, it only freed the VRAM that seats the cache. Until fixed: run host K/V with the slot cache off.
 - Paged A/B (served shape, Q4X_AB_VRAM_BUDGET_MIB=7500 now passed to the device arm): VERDICT identical, 408 lines,
   pool_blocks 3192 ckpt_index 8 both arms. Host K/V planes are bit-identical to device ones.
+- Climb (owner: "yes run the 320k and 384k test"; host K/V, PADDOCK_MOE_CACHE_SLOTS=0, scope MemoryMax=29G;
+  ~/paddock-runs/w/ctx/climb.sh, out-climb): 327680 (ram_gb 3.7) loads, VRAM 7093-7101 MiB, MemAvailable 4.8 GiB at
+  load / 4.4 min, cold TTFT 2198 s (149 tok/s), 5/5, siblings 327504 cached in 2.07 s, decode 12.75 empty / 9.2-13.0
+  full. 393216 (ram_gb 4.3) loads, VRAM 7189-7193, MemAvailable 4.3 / 3.7 min, TTFT 2704 s (145 tok/s), 5/5, siblings
+  393152 in 2.06 s, decode 12.75 / 9.1-10.4. No guard refusal; nothing paused.
+- Recommendation: largest that runs is 393216 (not tried higher). Largest that keeps the 6 GiB floor is 131072
+  (6.2-6.4 GiB); 262144 and up sit at 3.7-5.6 GiB with the service as the only big process.
