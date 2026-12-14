@@ -5,13 +5,15 @@ bench    Streamed chat turns against a running runner's /v1, a fresh prompt each
          TTFT, prefill tok/s, decode tok/s, peak VRAM, host RSS and MemAvailable. Server-side numbers are the delta
          of the runner's /metrics over the run (its gen_ai TTFT and time-per-output-token histograms); client-side
          numbers come from the stream. Every value names its source; a value that could not be read is null.
-compare  Two records; exit 1 when a key metric moved past the threshold the wrong way, 2 when they do not compare.
+compare  Two records; exit 1 when a key metric moved past the threshold the wrong way, 2 when they do not compare
+         (different model, ctx, settings or metric sources, a metric missing on one side, a record that cannot be read).
 cpu      perf record on the runner's PID while one bench turn runs, then a flamegraph SVG through inferno and the
          top self-time symbols. Another user's process goes through sudo -n.
 gpu      nsys profile of a command (an in-process paddock-bench, a runner on a free GPU), then its kernel summary.
 ncu      Nsight Compute on a command, the basic section set, per-kernel summary.
 
-Records and profiles land in perf/runs; summaries go to stderr, so `devenv tasks run` shows them.
+Records and profiles land in perf/runs; summaries go to stderr, so `devenv tasks run` shows them. The endpoint is
+PADDOCK_ENDPOINT, else the runner's own PADDOCK_HOST and PADDOCK_PORT with the runner's defaults.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -216,6 +219,13 @@ def value(v: float | None, source: str, n: int | None = None) -> dict:
     return out
 
 
+def public(endpoint: str) -> str:
+    """The endpoint without userinfo, so a record never holds a credential."""
+    u = urllib.parse.urlsplit(endpoint)
+    host = u.hostname or ""
+    return urllib.parse.urlunsplit((u.scheme, f"{host}:{u.port}" if u.port else host, u.path, u.query, u.fragment))
+
+
 def git_sha() -> str:
     return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 
@@ -235,10 +245,12 @@ def bench(a: argparse.Namespace) -> int:
     ttft = med(t.ttft_s for t in turns)
     decode = med((t.completion_tokens - 1) / t.decode_s for t in turns if t.decode_s > 0 and t.completion_tokens > 1)
     server_ttft, server_tpot = srv_delta["server_ttft_s"], srv_delta["server_tpot_s"]
+    cached_tokens = int(med(t.cached_tokens for t in turns))
+    # The server histogram counts fresh prompts only; the client estimate is honest only when nothing was cached.
     prefill = (
         value(prompt_tokens / server_ttft, "server_reported", a.runs)
         if server_ttft
-        else value(prompt_tokens / ttft, "client_estimated", a.runs)
+        else value(prompt_tokens / ttft if cached_tokens == 0 else None, "client_estimated", a.runs)
     )
     now = datetime.now(UTC)
     record = {
@@ -250,10 +262,10 @@ def bench(a: argparse.Namespace) -> int:
         "model": srv.model,
         "ctx": srv.ctx,
         "max_batch": srv.max_batch,
-        "endpoint": a.endpoint,
+        "endpoint": public(a.endpoint),
         "settings": {"runs": a.runs, "prompt_tokens_target": a.prompt_tokens, "decode_tokens": a.decode_tokens},
         "prompt_tokens": prompt_tokens,
-        "cached_tokens": int(med(t.cached_tokens for t in turns)),
+        "cached_tokens": cached_tokens,
         "completion_tokens": int(med(t.completion_tokens for t in turns)),
         "metrics": {
             "ttft_s": value(ttft, "client_measured", a.runs),
@@ -261,9 +273,9 @@ def bench(a: argparse.Namespace) -> int:
             "prefill_tok_s": prefill,
             "decode_tok_s": value(decode, "client_measured", a.runs),
             "server_decode_tok_s": value(1 / server_tpot if server_tpot else None, "server_reported", a.runs),
-            "peak_vram_mib": value(sampler.vram, "nvidia_smi"),
-            "host_rss_mib": value(sampler.rss, "proc"),
-            "mem_available_mib": value(sampler.available, "proc"),
+            "peak_vram_mib": value(sampler.vram, "nvidia_smi_sampled_0.5s"),
+            "host_rss_mib": value(sampler.rss, "proc_vmrss_sampled_0.5s"),
+            "mem_available_mib": value(sampler.available, "proc_meminfo_sampled_0.5s"),
         },
         "turns": [vars(t) for t in turns],
     }
@@ -280,22 +292,28 @@ def bench(a: argparse.Namespace) -> int:
 
 
 def compare(a: argparse.Namespace) -> int:
-    base, new = (json.loads(Path(p).read_text()) for p in (a.base, a.new))
-    for key in ("schema", "model", "ctx", "max_batch"):
+    try:
+        base, new = (json.loads(Path(p).read_text()) for p in (a.base, a.new))
+    except (OSError, ValueError) as e:
+        say(f"not comparable: {e}")
+        return 2
+    for key in ("schema", "model", "ctx", "max_batch", "settings"):
         if base.get(key) != new.get(key):
             say(f"not comparable: {key} {base.get(key)!r} vs {new.get(key)!r}")
             return 2
     regressions = 0
     say(f"{'metric':<16} {'base':>12} {'new':>12} {'change':>8}  ({base['git_sha'][:7]} -> {new['git_sha'][:7]})")
     for key, higher in HIGHER_IS_BETTER.items():
-        b, n = base["metrics"][key]["value"], new["metrics"][key]["value"]
-        if b is None or n is None or b == 0:
-            say(f"{key:<16} {b!s:>12} {n!s:>12} {'n/a':>8}")
-            continue
-        change = (n - b) / b
+        b, n = base["metrics"].get(key, {}), new["metrics"].get(key, {})
+        if b.get("value") is None or n.get("value") is None or b["source"] != n["source"] or b["value"] == 0:
+            say(
+                f"not comparable: {key} {b.get('value')!r} ({b.get('source')}) vs {n.get('value')!r} ({n.get('source')})"
+            )
+            return 2
+        change = (n["value"] - b["value"]) / b["value"]
         worse = change < -a.threshold if higher else change > a.threshold
         regressions += worse
-        say(f"{key:<16} {b:>12.3f} {n:>12.3f} {change:>+7.1%}{'  REGRESSION' if worse else ''}")
+        say(f"{key:<16} {b['value']:>12.3f} {n['value']:>12.3f} {change:>+7.1%}{'  REGRESSION' if worse else ''}")
     return 1 if regressions else 0
 
 
@@ -380,10 +398,15 @@ def ncu(a: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     env = os.environ.get
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="task", required=True)
 
     def target(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--endpoint", default=env("PADDOCK_ENDPOINT", "http://127.0.0.1:11540"))
+        sp.add_argument(
+            "--endpoint",
+            default=env(
+                "PADDOCK_ENDPOINT", f"http://{env('PADDOCK_HOST', '127.0.0.1')}:{env('PADDOCK_PORT', '11540')}"
+            ),
+        )
         sp.add_argument("--prompt-tokens", type=int, default=int(env("PADDOCK_BENCH_PROMPT_TOKENS", "512")))
         sp.add_argument("--decode-tokens", type=int, default=int(env("PADDOCK_BENCH_DECODE_TOKENS", "64")))
 
@@ -406,7 +429,11 @@ def main(argv: list[str] | None = None) -> int:
         g.add_argument("--command", default=env("PADDOCK_PROFILE_CMD", ""))
         g.set_defaults(run=fn)
     a = p.parse_args(argv)
-    return a.run(a)
+    try:
+        return a.run(a)
+    except subprocess.CalledProcessError as e:
+        say(f"{Path(str(e.cmd[0])).name} exited {e.returncode}")
+        return e.returncode or 1
 
 
 if __name__ == "__main__":

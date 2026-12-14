@@ -44,7 +44,8 @@ in
     "paddock:pdfium".exec = "bash packs/pdfium/fetch.sh";
     # Performance: one JSON record per bench run in perf/runs (PADDOCK_ENDPOINT, PADDOCK_BENCH_* select the
     # target and sizes), a regression diff, and CPU/GPU profiles; `perf:gpu` and `perf:ncu` run
-    # PADDOCK_PROFILE_CMD on a free GPU, `perf:cpu` samples the serving runner's PID.
+    # PADDOCK_PROFILE_CMD on a free GPU, `perf:cpu` samples the serving runner's PID. `devenv tasks run` reports
+    # any failure as 1; run the script directly where compare's exit 2 (not comparable) must stay distinct from 1.
     "perf:bench".exec = "${perf} bench";
     "perf:compare".exec = ''${perf} compare "$PADDOCK_BENCH_BASE" "$PADDOCK_BENCH_NEW"'';
     "perf:cpu".exec = "${perf} cpu";
