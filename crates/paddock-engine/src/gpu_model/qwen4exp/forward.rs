@@ -226,9 +226,10 @@ pub struct Qwen4ExpGpu {
     /// per-layer GDN recurrent state `[v_heads][k_dim][v_dim]`, None on attn layers
     recur: Vec<Option<CudaSlice<f32>>>,
     /// per attention layer, the K and V pool planes `[pool blocks, 16,
-    /// kv_dim]` (`pages` addresses them), None on GDN layers
-    kv_k: Vec<Option<CudaSlice<u8>>>,
-    kv_v: Vec<Option<CudaSlice<u8>>>,
+    /// kv_dim]` (`pages` addresses them; in host RAM under `[kv_offload]`),
+    /// None on GDN layers
+    kv_k: Vec<Option<super::pages::KvPlane>>,
+    kv_v: Vec<Option<super::pages::KvPlane>>,
     /// per attention layer, the QSA indexer's compressed key plane
     /// `[pool blocks, 4, 128]` bf16 on the same block ids - one normed,
     /// rotated key per 4-token block, written as each block completes
@@ -240,6 +241,8 @@ pub struct Qwen4ExpGpu {
     /// the KV pool's bookkeeping, the slots' block tables and the device
     /// table every trunk attention launch reads (pages.rs)
     pages: super::pages::KvPages,
+    /// where the pool's K/V planes live and how big the plan made it
+    kv_shape: super::pages::KvPoolShape,
     /// per-GDN-layer conv window: the last `k-1` PRE-conv rows, oldest first
     /// (`conv_step`'s contract - it shifts the window itself)
     gdn_win: Vec<Option<CudaSlice<f32>>>,
@@ -907,6 +910,11 @@ impl Qwen4ExpGpu {
             .sum()
     }
 
+    /// Where the K/V pool planes live and the pool the plan sized.
+    pub fn kv_pool_shape(&self) -> super::pages::KvPoolShape {
+        self.kv_shape
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
         exec: &Arc<GpuExecutor>,
@@ -1148,6 +1156,21 @@ impl Qwen4ExpGpu {
             .count();
         let geo = (slots >= 1 && !super::prefix::prefix_disabled())
             .then(|| super::prefix::CkptGeometry::of(&cfg));
+        // `[kv_offload] ram_gb`: this lane's K and V planes in host RAM, the
+        // budget their bytes are planned against (pages.rs)
+        let host_kv = crate::kv_tier::pool_tier::tier_ram_bytes();
+        if host_kv.is_some() && !qsa {
+            tracing::warn!(
+                "qwen4exp: K/V in host RAM without the QSA indexer - every attention \
+                 step reads the whole context over PCIe"
+            );
+        }
+        // the runner attaches a checkpoint's own MTP head after this, and its
+        // two dense K/V planes stay on the card whatever `host_kv` says
+        let mtp_kv = match cfg.mtp_layers {
+            0 => 0,
+            _ => 2 * mtp::mtp_kv_plane_bytes(&cfg, slots, max_tokens) as u64,
+        };
         let plan = super::pages::plan_pool(
             exec,
             max_tokens,
@@ -1156,10 +1179,20 @@ impl Qwen4ExpGpu {
             kv_row_bytes,
             idx_row_bytes,
             geo.map(|g| g.bytes()),
+            host_kv,
+            mtp_kv,
         )?;
-        let (kv_k, kv_v, idx_cache) =
-            super::pages::alloc_pool_planes(exec, &cfg, plan.blocks, kv_row_bytes, qsa)?;
+        let (kv_k, kv_v, idx_cache) = super::pages::alloc_pool_planes(
+            exec,
+            &cfg,
+            plan.blocks,
+            kv_row_bytes,
+            qsa,
+            plan.host_kv,
+        )?;
         let pages = super::pages::KvPages::new(exec, slots, max_tokens, &plan)?;
+        let kv_shape = plan.shape();
+        tracing::info!(family = "qwen4exp", "{kv_shape}");
         let prefix = match (geo, plan.ckpt) {
             (Some(geo), Some((n_ckpt, _))) => {
                 let layout = super::pages::checkpoint_layout(
@@ -1199,6 +1232,7 @@ impl Qwen4ExpGpu {
             idx_cache,
             idx_ring,
             pages,
+            kv_shape,
             gdn_win,
             ple_win,
             slots,

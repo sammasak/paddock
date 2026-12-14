@@ -170,6 +170,12 @@
 # The cache is keyed by model content, so switching a model's file, context
 # size or KV dtype starts a fresh one; caches whose model has been gone for two
 # weeks are retired automatically.
+#
+# Qwen 4 (qwen4exp) is different: there [kv_offload] moves ALL of its K/V pool
+# into page-locked system RAM the GPU reads over PCIe (the QSA index stays on
+# the card), so the context is bounded by RAM, not VRAM. ram_gb is that pool's
+# budget; the load refuses, with the numbers, when the pinned experts, the K/V
+# and a 3 GiB margin pass the process's memory limit (cgroup memory.max).
 # [kv_offload]
 # enabled = true
 # ram_gb = 24.0
