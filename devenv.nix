@@ -2,11 +2,21 @@
 let
   # The flake's toolchain (rust-toolchain.toml) and native build inputs.
   support = import ./nix/support.nix { inherit pkgs; };
+  cuda = import ./nix/cuda-packages.nix { inherit pkgs; };
+  perf = "python3 perf/paddock_perf.py";
 in
 {
   packages = [
     support.toolchain
     pkgs.nodejs
+    # perf/paddock_perf.py: the bench client, perf plus inferno for CPU flamegraphs, Nsight for the GPU.
+    pkgs.python3
+    pkgs.ruff
+    pkgs.linuxPackages.perf
+    pkgs.inferno
+    pkgs.cargo-flamegraph
+    cuda.nsight_systems
+    cuda.nsight_compute
   ]
   ++ support.nativeBuildInputs;
 
@@ -32,5 +42,14 @@ in
     "paddock:studio".exec = "cd studio && npm ci && npm run build && npm test";
     "paddock:pack".exec = "nix build .#paddock-cuda-pack";
     "paddock:pdfium".exec = "bash packs/pdfium/fetch.sh";
+    # Performance: one JSON record per bench run in perf/runs (PADDOCK_ENDPOINT, PADDOCK_BENCH_* select the
+    # target and sizes), a regression diff, and CPU/GPU profiles; `perf:gpu` and `perf:ncu` run
+    # PADDOCK_PROFILE_CMD on a free GPU, `perf:cpu` samples the serving runner's PID.
+    "perf:bench".exec = "${perf} bench";
+    "perf:compare".exec = ''${perf} compare "$PADDOCK_BENCH_BASE" "$PADDOCK_BENCH_NEW"'';
+    "perf:cpu".exec = "${perf} cpu";
+    "perf:gpu".exec = "${perf} gpu";
+    "perf:ncu".exec = "${perf} ncu";
+    "perf:lint".exec = "ruff check perf && ruff format --check --line-length 120 perf";
   };
 }
