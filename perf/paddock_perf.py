@@ -10,6 +10,8 @@ cpu      perf record on the runner's PID while one bench turn runs, then a flame
          top self-time symbols. Another user's process goes through sudo -n.
 gpu      nsys profile of a command (an in-process paddock-bench, a runner on a free GPU), then its kernel summary.
 ncu      Nsight Compute on a command, the basic section set, per-kernel summary.
+
+Records and profiles land in perf/runs; summaries go to stderr, so `devenv tasks run` shows them.
 """
 
 from __future__ import annotations
@@ -31,9 +33,11 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 SCHEMA = "paddock-perf/1"
+say = partial(print, file=sys.stderr)
 RUNS = Path("perf/runs")
 METRICS = {
     "server_ttft_s": ("gen_ai_server_time_to_first_token_seconds", ('origin="live"', 'prompt="fresh"')),
@@ -267,7 +271,7 @@ def bench(a: argparse.Namespace) -> int:
     out = RUNS / f"{now.strftime('%Y%m%dT%H%M%SZ')}-{record['git_sha'][:7]}.json"
     out.write_text(json.dumps(record, indent=1) + "\n")
     m = record["metrics"]
-    print(
+    say(
         f"{out}: prompt {prompt_tokens} tok, ttft {m['ttft_s']['value']} s, prefill {m['prefill_tok_s']['value']} tok/s "
         f"({m['prefill_tok_s']['source']}), decode {m['decode_tok_s']['value']} tok/s, vram {m['peak_vram_mib']['value']} MiB, "
         f"rss {m['host_rss_mib']['value']} MiB, avail {m['mem_available_mib']['value']} MiB"
@@ -279,19 +283,19 @@ def compare(a: argparse.Namespace) -> int:
     base, new = (json.loads(Path(p).read_text()) for p in (a.base, a.new))
     for key in ("schema", "model", "ctx", "max_batch"):
         if base.get(key) != new.get(key):
-            print(f"not comparable: {key} {base.get(key)!r} vs {new.get(key)!r}")
+            say(f"not comparable: {key} {base.get(key)!r} vs {new.get(key)!r}")
             return 2
     regressions = 0
-    print(f"{'metric':<16} {'base':>12} {'new':>12} {'change':>8}  ({base['git_sha'][:7]} -> {new['git_sha'][:7]})")
+    say(f"{'metric':<16} {'base':>12} {'new':>12} {'change':>8}  ({base['git_sha'][:7]} -> {new['git_sha'][:7]})")
     for key, higher in HIGHER_IS_BETTER.items():
         b, n = base["metrics"][key]["value"], new["metrics"][key]["value"]
         if b is None or n is None or b == 0:
-            print(f"{key:<16} {b!s:>12} {n!s:>12} {'n/a':>8}")
+            say(f"{key:<16} {b!s:>12} {n!s:>12} {'n/a':>8}")
             continue
         change = (n - b) / b
         worse = change < -a.threshold if higher else change > a.threshold
         regressions += worse
-        print(f"{key:<16} {b:>12.3f} {n:>12.3f} {change:>+7.1%}{'  REGRESSION' if worse else ''}")
+        say(f"{key:<16} {b:>12.3f} {n:>12.3f} {change:>+7.1%}{'  REGRESSION' if worse else ''}")
     return 1 if regressions else 0
 
 
@@ -322,23 +326,32 @@ def cpu(a: argparse.Namespace) -> int:
         leaf = stack.rsplit(";", 1)[-1]
         self_time[leaf] = self_time.get(leaf, 0) + int(count)
     total = sum(self_time.values()) or 1
-    print(
-        f"{svg}: pid {pid}, {total} samples over one turn ({t.prompt_tokens} prompt, {t.completion_tokens} output tokens)"
+    say(
+        f"{svg}: pid {pid}, one turn ({t.prompt_tokens} prompt, {t.completion_tokens} output tokens); self time by symbol:"
     )
     for leaf, count in sorted(self_time.items(), key=lambda kv: -kv[1])[:10]:
-        print(f"{count / total:>6.1%}  {leaf}")
+        say(f"{count / total:>6.1%}  {leaf}")
     return 0
 
 
-def profiled(a: argparse.Namespace, tool: str, options: list[str], summary: list[str]) -> int:
+def profiled(a: argparse.Namespace, tool: str, options: list[str], report: str, summary: list[str], root: bool) -> int:
+    """root: the GPU performance counters are admin-only unless the driver is loaded with
+    NVreg_RestrictProfilingToAdminUsers=0, so ncu goes through sudo -n with the shell's PATH and driver libraries."""
     command = shlex.split(a.command)
     if not command:
-        print("no command: set PADDOCK_PROFILE_CMD or pass --command", file=sys.stderr)
+        say("no command: set PADDOCK_PROFILE_CMD or pass --command")
         return 2
     RUNS.mkdir(parents=True, exist_ok=True)
     base = RUNS / f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{tool}"
-    subprocess.run([tool, *options, "-o", str(base), "--", *command], check=True)
-    subprocess.run([s.format(base=base) for s in summary], check=True)
+    sudo = ["sudo", "-n", "env", *(f"{k}={os.environ.get(k, '')}" for k in ("PATH", "LD_LIBRARY_PATH"))]
+    subprocess.run(
+        [*(sudo if root and os.geteuid() != 0 else []), tool, *options, "-o", str(base), "--", *command], check=True
+    )
+    if not Path(f"{base}{report}").exists():
+        say(f"{tool} wrote no {report}: the command launched nothing it could profile")
+        return 1
+    say(f"{base}{report}")
+    subprocess.run([s.format(base=base) for s in summary], check=True, stdout=sys.stderr)
     return 0
 
 
@@ -347,7 +360,9 @@ def gpu(a: argparse.Namespace) -> int:
         a,
         "nsys",
         ["profile", "--trace=cuda,nvtx", "--cuda-memory-usage=true", "--force-overwrite=true"],
+        ".nsys-rep",
         ["nsys", "stats", "--report", "cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum", "{base}.nsys-rep"],
+        root=False,
     )
 
 
@@ -356,7 +371,9 @@ def ncu(a: argparse.Namespace) -> int:
         a,
         "ncu",
         ["--set", "basic", "--force-overwrite"],
+        ".ncu-rep",
         ["ncu", "--import", "{base}.ncu-rep", "--print-summary", "per-kernel"],
+        root=True,
     )
 
 

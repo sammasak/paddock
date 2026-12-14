@@ -12,7 +12,7 @@ in
     # perf/paddock_perf.py: the bench client, perf plus inferno for CPU flamegraphs, Nsight for the GPU.
     pkgs.python3
     pkgs.ruff
-    pkgs.linuxPackages.perf
+    pkgs.perf
     pkgs.inferno
     pkgs.cargo-flamegraph
     cuda.nsight_systems
