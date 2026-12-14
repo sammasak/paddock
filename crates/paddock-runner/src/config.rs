@@ -23,6 +23,15 @@ pub struct KvOffload {
     pub nvme_path: Option<PathBuf>,
 }
 
+impl KvOffload {
+    /// The RAM tier's budget in bytes: `enabled` with `ram_gb` > 0, else
+    /// none. A qwen4exp load serves its K/V pool from host RAM exactly when
+    /// this is set (`pool_tier::tier_ram_bytes`).
+    pub fn ram_bytes(&self) -> Option<u64> {
+        (self.enabled && self.ram_gb > 0.0).then_some((self.ram_gb * (1u64 << 30) as f64) as u64)
+    }
+}
+
 /// `[moe_offload]` - MoE expert offload: the routed-expert planes of a MoE
 /// model live in page-locked host RAM the GPU reads over PCIe, with a VRAM
 /// slot cache of the hot experts sized from what the KV plan leaves. Lets a
@@ -56,6 +65,9 @@ pub struct MoeOffload {
     /// or within 4 GiB of the memory limit (the cgroup's memory.max, else
     /// MemTotal), is refused at load.
     pub host_ram_gb: Option<f64>,
+    /// Seat the VRAM slot cache of hot experts. Unset: the family's default
+    /// (on, except qwen4exp: off).
+    pub slot_cache: Option<bool>,
 }
 
 /// `[prefix_resume]` - the qwen35 multi-turn resume gate. A cached prefix
@@ -93,6 +105,8 @@ impl PrefixResume {
 pub struct ExpertOffload {
     pub dense_host: paddock_engine::gpu::DenseHost,
     pub backing: ExpertBacking,
+    /// `slot_cache`, unset = the family's default.
+    pub slot_cache: Option<bool>,
 }
 
 /// Where the routed experts live.
@@ -142,6 +156,7 @@ impl ExpertOffload {
         paddock_engine::gpu::MoeOffloadCfg {
             backing: self.backing.engine_backing(),
             dense_host: self.dense_host,
+            slot_cache: self.slot_cache,
         }
     }
 }
@@ -710,9 +725,17 @@ impl Config {
             ),
             (false, None) => Ok(ExpertBacking::Resident),
         }?;
+        if mo.slot_cache.is_some() && backing == ExpertBacking::Resident {
+            return Err(
+                "[moe_offload] slot_cache is set but enabled = false: experts stay VRAM-resident \
+                 and there is no slot cache. Set enabled = true, or drop slot_cache"
+                    .into(),
+            );
+        }
         Ok(ExpertOffload {
             dense_host,
             backing,
+            slot_cache: mo.slot_cache,
         })
     }
 
@@ -1275,6 +1298,40 @@ mod tests {
         assert!(!moe("").unwrap().engine_cfg().host_mapped());
         let d = moe("[moe_offload]\ndense_host = [\"output\"]\n").unwrap();
         assert!(d.dense_host.output && d.backing == ExpertBacking::Resident);
+    }
+
+    #[test]
+    fn the_slot_cache_key_reaches_the_engine_and_defaults_to_unset() {
+        let on = "[moe_offload]\nenabled = true\n";
+        assert_eq!(moe(on).unwrap().engine_cfg().slot_cache, None);
+        // unset is the family default: off for qwen4exp
+        assert!(!moe(on).unwrap().engine_cfg().slot_cache_or(false));
+        let off = moe("[moe_offload]\nenabled = true\nslot_cache = false\n").unwrap();
+        assert_eq!(off.engine_cfg().slot_cache, Some(false));
+        assert!(!off.engine_cfg().slot_cache_or(true));
+        moe_err("[moe_offload]\nslot_cache = true\n", "slot_cache");
+    }
+
+    #[test]
+    fn host_kv_is_armed_only_by_kv_offload_enabled_with_ram_gb() {
+        let kv = |t: &str| {
+            toml::from_str::<Config>(t)
+                .expect("parse")
+                .kv_offload
+                .ram_bytes()
+        };
+        assert_eq!(kv(""), None);
+        assert_eq!(kv("[kv_offload]\nram_gb = 2.5\n"), None);
+        assert_eq!(kv("[kv_offload]\nenabled = true\n"), None);
+        assert_eq!(
+            kv("[kv_offload]\nenabled = true\nram_gb = 2.5\n"),
+            Some(5 << 29)
+        );
+        // [moe_offload] does not arm it
+        assert_eq!(
+            kv("[moe_offload]\nenabled = true\nslot_cache = false\n"),
+            None
+        );
     }
 
     #[test]

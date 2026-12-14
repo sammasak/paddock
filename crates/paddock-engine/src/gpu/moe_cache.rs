@@ -35,6 +35,9 @@ pub struct MoeOffloadCfg {
     pub backing: OffloadBacking,
     /// Dense planes kept in device-mapped host memory too (`dense_host`).
     pub dense_host: DenseHost,
+    /// `slot_cache`: seat the VRAM slot cache of hot experts. `None` is the
+    /// family's default ([`Self::slot_cache_or`]).
+    pub slot_cache: Option<bool>,
 }
 
 /// `[moe_offload] dense_host`: dense (non-expert) k-quant planes a qwen35
@@ -110,6 +113,12 @@ impl MoeOffloadCfg {
                 vram_bytes
             }
         }
+    }
+
+    /// Whether to seat the slot cache: the operator's `slot_cache`, else
+    /// `family_default`.
+    pub fn slot_cache_or(&self, family_default: bool) -> bool {
+        self.slot_cache.unwrap_or(family_default)
     }
 
     /// Bytes of hot expert records the disk backing keeps in host memory.

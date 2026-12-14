@@ -247,7 +247,7 @@ pub async fn run(
              budget and will not arm. Set nvme_gb to the space you want it to use."
         );
     }
-    let ram_armed = kv.enabled && kv.ram_gb > 0.0;
+    let ram_armed = kv.ram_bytes().is_some();
     // The BUDGET is the decision; the location has a sane default. A disk
     // budget with no path used to arm nothing and merely say so, which made
     // the commonest setup ("give it 200 GB") a two-field affair for no
@@ -295,9 +295,7 @@ pub async fn run(
             ),
         }
     }
-    paddock_engine::kv_tier::pool_tier::set_tier_ram_bytes(
-        ram_armed.then_some((kv.ram_gb * (1u64 << 30) as f64) as u64),
-    );
+    paddock_engine::kv_tier::pool_tier::set_tier_ram_bytes(kv.ram_bytes());
     paddock_engine::kv_tier::pool_tier::set_tier_nvme(
         nvme_armed
             .clone()

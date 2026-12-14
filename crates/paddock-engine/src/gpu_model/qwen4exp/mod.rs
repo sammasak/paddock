@@ -947,6 +947,12 @@ pub(crate) fn q8_launch_rows(in_dim: usize, yq_len: usize) -> usize {
     ((yq_len / (in_dim.div_ceil(128) * 144)) & !127).max(KQ_TILE_ROWS)
 }
 
+/// The expert slot cache unless `[moe_offload] slot_cache` says otherwise:
+/// off. Seated on a k-quant GGUF (Q4_K_M on an RTX 3070, 14 Dec) it gave
+/// wrong output on every request with K/V on the card or in host RAM, where
+/// the same loads without it were right.
+pub(super) const SLOT_CACHE_DEFAULT: bool = false;
+
 /// Prefix-cache checkpoints taken inside the prefill walk (`prefill_from`):
 /// `PADDOCK_Q38FN_INWALK_CKPT=0` walks the cut chunks instead (A/B).
 /// Prompt rows one mixed tick carries while decode rows ride it (see
@@ -2698,4 +2704,20 @@ pub struct Qwen4ExpLayer {
     /// present only on PLE layers (decoder index 1); loaded separately from
     /// the 51 GB table via `load.rs` so partial loads stay cheap
     pub ple: Option<PleW>,
+}
+
+#[cfg(test)]
+mod slot_cache_tests {
+    use crate::gpu::MoeOffloadCfg;
+
+    #[test]
+    fn the_slot_cache_is_off_unless_the_config_turns_it_on() {
+        let unset = MoeOffloadCfg::default();
+        assert!(!unset.slot_cache_or(super::SLOT_CACHE_DEFAULT));
+        let on = MoeOffloadCfg {
+            slot_cache: Some(true),
+            ..MoeOffloadCfg::default()
+        };
+        assert!(on.slot_cache_or(super::SLOT_CACHE_DEFAULT));
+    }
 }
