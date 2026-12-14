@@ -145,3 +145,17 @@ Review: /home/lukas/paddock-reviews/host-kv-50b18c4.md on lenovo. Must-fixes don
    K/V <n>` means that size's config did not arm host K/V.
 
 ## Item 3 (held): nixos-config vram_budget 7800 + contextLength 57344 + gateway context_window + Pi contextWindow.
+
+## 14 Dec window results (runner wh1xbfg4 from cd1b6c7, pack 0alhi65f, asus)
+
+- Ladder (host K/V, spec on, PADDOCK_PREFIX_STATS=1): 131072 5/5 recall, cold TTFT 806 s (162 tok/s), siblings resumed
+  130656 in 1.36 s, decode 12.75 empty / 9.7-11.9 full; 262144 5/5, TTFT 1710 s (153 tok/s), siblings 262048 in 1.56 s,
+  decode 12.75 / 10.8-13.3, MemAvailable 5.4-5.6 GiB (below the 6 GiB floor: keep 262144 out of the service).
+  65536: wrong output on every request (see the slot-cache fault below).
+- Slot-cache fault, isolated (ctxladder at 8192 on each runner config; out ~/paddock-runs/w/ctx/out-iso):
+  A 65536 host K/V, PADDOCK_MOE_CACHE_SLOTS=0: correct, 5/5 + repeat. B 8192 device K/V (no room for a cache): correct.
+  C 65536 host K/V, cache auto (40 layers x 8 slots): wrong. D 8192 device K/V, PADDOCK_MOE_CACHE_SLOTS=8: wrong.
+  So the qwen4exp expert slot cache (k-quant, Q4_K_M) gives wrong output whatever the K/V mode; host K/V is not the
+  cause, it only freed the VRAM that seats the cache. Until fixed: run host K/V with the slot cache off.
+- Paged A/B (served shape, Q4X_AB_VRAM_BUDGET_MIB=7500 now passed to the device arm): VERDICT identical, 408 lines,
+  pool_blocks 3192 ckpt_index 8 both arms. Host K/V planes are bit-identical to device ones.

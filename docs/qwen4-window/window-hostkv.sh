@@ -34,7 +34,7 @@ for arm in device host; do
   extra=(); [ $arm = host ] && extra=(PADDOCK_KV_TIER_RAM_GB=8)
   note "A/B $arm start"
   ( cd "$O" && systemd-run --user --scope -q -p MemoryMax=28G -p MemorySwapMax=0 env LD_LIBRARY_PATH=/run/opengl-driver/lib \
-      PADDOCK_HEAVY_TESTS=1 PADDOCK_STRICT_GATES=1 PADDOCK_Q38FN_KV8=1 PADDOCK_KV_STATE_CKPTS=3 Q4X_AB_MOE_CACHE_MIB=0 \
+      PADDOCK_HEAVY_TESTS=1 PADDOCK_STRICT_GATES=1 PADDOCK_Q38FN_KV8=1 PADDOCK_KV_STATE_CKPTS=3 Q4X_AB_MOE_CACHE_MIB=0 Q4X_AB_VRAM_BUDGET_MIB=7500 \
       QWEN38FN_GGUF="$GGUF" PADDOCK_PACK="$PACK" Q4X_AB_OUT="$O/ab-$arm.txt" "${extra[@]}" \
       timeout 900 "$TB" gguf_served_shape_dump --exact --test-threads 1 --nocapture > "$O/ab-$arm.log" 2>&1 )
   rc=$?
@@ -62,6 +62,7 @@ else
     note "A/B VERDICT: DIFFER, device $(wc -l < "$f") / host $(wc -l < "$g") lines; first at $(diff "$f" "$g" | head -1)"
   fi
 fi
+[ -n "${AB_ONLY:-}" ] && { note "AB_ONLY set: the ladder is skipped"; exit 0; }
 # B) the ladder: size:repeat-mode:minimum seconds left to start
 for spec in 131072:norepeat:1500 262144:norepeat:2100 65536:repeat:900; do
   IFS=: read -r n mode need <<< "$spec"; cfg=$W/q4-$n-hostkv.toml; d=$O/$n; mkdir -p "$d"
