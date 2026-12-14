@@ -69,7 +69,7 @@ pub use host_plane::{
     HostMappedBytes, HostMappedKq, HostMappedQuantW, HostMirror, host_pinned_bytes,
 };
 pub use moe_disk::{MoeDiskBacking, MoeDiskStats};
-pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots, host_memory_limit};
+pub(crate) use moe_disk::{MoeDiskRefusal, disk_slots, host_memory_limit_from};
 mod moe_backing;
 pub use moe_backing::{ExpertPair, ExpertPlane, ExpertSeat, RoutedExperts};
 mod moe_cache;

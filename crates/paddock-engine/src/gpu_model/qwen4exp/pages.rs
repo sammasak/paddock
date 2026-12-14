@@ -131,10 +131,13 @@ const HOST_KV_MARGIN: u64 = 3 << 30;
 
 /// Refuse host K/V of `kv_bytes` when it, the `pinned` bytes already
 /// page-locked (experts) and [`HOST_KV_MARGIN`] pass the memory `limit`
-/// (cgroup `memory.max`, else MemTotal): the alternative is an OOM kill
-/// during allocation with no message.
-fn host_ram_check(pinned: u64, kv_bytes: u64, limit: Option<u64>) -> Result<(), String> {
-    let Some(limit) = limit else { return Ok(()) };
+/// (the lowest cgroup `memory.max` up the process's path, else MemTotal;
+/// `.1` names which): the alternative is an OOM kill during allocation with
+/// no message.
+fn host_ram_check(pinned: u64, kv_bytes: u64, limit: Option<(u64, String)>) -> Result<(), String> {
+    let Some((limit, from)) = limit else {
+        return Ok(());
+    };
     let need = pinned + kv_bytes + HOST_KV_MARGIN;
     if need <= limit {
         return Ok(());
@@ -143,8 +146,7 @@ fn host_ram_check(pinned: u64, kv_bytes: u64, limit: Option<u64>) -> Result<(), 
     Err(format!(
         "qwen4exp: K/V in host RAM would pin {:.2} GiB beside {:.2} GiB already page-locked \
          (experts) and a {:.2} GiB margin = {:.2} GiB, over this process's memory limit of \
-         {:.2} GiB (its cgroup's memory.max, else MemTotal); lower [kv_offload] ram_gb or \
-         max_ctx, or raise MemoryMax",
+         {:.2} GiB ({from}); lower [kv_offload] ram_gb or max_ctx, or raise MemoryMax",
         gib(kv_bytes),
         gib(pinned),
         gib(HOST_KV_MARGIN),
@@ -243,10 +245,19 @@ pub(super) fn plan_pool(
                 gib(budget),
             ))
         })?;
+        let limit = crate::gpu::host_memory_limit_from();
+        if let Some((b, from)) = &limit {
+            tracing::info!(
+                family = "qwen4exp",
+                limit_gib = *b as f64 / (1u64 << 30) as f64,
+                pinned_gib = crate::gpu::host_pinned_bytes() as f64 / (1u64 << 30) as f64,
+                "host K/V checked against the memory limit from {from}"
+            );
+        }
         host_ram_check(
             crate::gpu::host_pinned_bytes(),
             (pool_blocks + 1) as u64 * kv_block_bytes,
-            crate::gpu::host_memory_limit(),
+            limit,
         )
         .map_err(GpuModelError::WontFit)?;
         tracing::info!(
@@ -595,17 +606,21 @@ mod tests {
     #[test]
     fn host_kv_past_the_memory_limit_refuses_with_the_numbers() {
         let gib = 1u64 << 30;
+        let lim = |b: u64| Some((b, "/system.slice/paddock.service/memory.max".to_string()));
         assert_eq!(host_ram_check(20 * gib, 3 * gib, None), Ok(()));
         assert_eq!(
-            host_ram_check(20 * gib, 3 * gib, Some(23 * gib + HOST_KV_MARGIN)),
+            host_ram_check(20 * gib, 3 * gib, lim(23 * gib + HOST_KV_MARGIN)),
             Ok(())
         );
-        let e = host_ram_check(20 * gib, 3 * gib + 1, Some(23 * gib + HOST_KV_MARGIN))
+        let e = host_ram_check(20 * gib, 3 * gib + 1, lim(23 * gib + HOST_KV_MARGIN))
             .expect_err("one byte over");
         assert!(e.contains("20.00 GiB already page-locked"), "{e}");
-        assert!(e.contains("memory limit of 26.00 GiB"), "{e}");
+        assert!(
+            e.contains("memory limit of 26.00 GiB (/system.slice/paddock.service/memory.max)"),
+            "{e}"
+        );
         // 262144 at ram_gb 4 (3.44 GiB pinned) under the service's 26G
-        assert!(host_ram_check(20 * gib, (344 * gib) / 100, Some(26 * gib)).is_err());
+        assert!(host_ram_check(20 * gib, (344 * gib) / 100, lim(26 * gib)).is_err());
     }
 
     #[test]

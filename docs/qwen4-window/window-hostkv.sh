@@ -2,12 +2,14 @@
 # window-hostkv.sh RUNNER TESTBIN: the host K/V window (branch qwen4exp/host-kv). paddock.service must be stopped by the
 # coordinator; this script never touches units. RUNNER: a paddock-runner built from the branch head. TESTBIN: the
 # gpu_qwen4exp_paged_ab test binary built from the same head (cargo test --no-run prints its path).
-# A) paged A/B, served shape (1 slot x 32768, KV8, 3 pinned checkpoints, no expert slot cache): device arm, then host arm
+# A) paged A/B (each arm at most 900 s, started only with more than that left), served shape (1 slot x 32768, KV8, 3 pinned checkpoints, no expert slot cache): device arm, then host arm
 #    with PADDOCK_KV_TIER_RAM_GB=8, strict gates. A verdict is printed only when each arm exited 0, printed
-#    "1 passed", wrote its dump and printed the "kv planes:" line of its own mode, and both arms planned the same pool.
+#    "1 passed", wrote its dump and printed the "kv planes:" line of its own mode, and both arms planned the same pool;
+#    "identical" means the two dumps compare equal byte for byte (cmp).
 # B) the hostkv ladder with PADDOCK_PREFIX_STATS=1, configs beside this script: 131072, then 262144 (5 questions, the
 #    repeat skipped: a cold re-prefill by design; ~26 min cold TTFT at 262144), then 65536 (with the repeat) only if
-#    time is left. A step starts only when its minimum budget is left of the 88 minutes.
+#    time is left. A step starts only when its minimum budget is left of the 88 minutes, and a size whose runner did
+#    not log "kv planes: host" (a config typo, a dropped [kv_offload]) is stopped before its ladder.
 set -u
 RUNNER=$1
 TB=$2
@@ -27,14 +29,14 @@ left() { echo $(( BUDGET - ($(date +%s) - T0) )); }
 # A) paged A/B
 ok_arms=0
 for arm in device host; do
-  guard; [ "$(left)" -gt 600 ] || { note "skip A/B $arm: budget"; break; }
+  guard; [ "$(left)" -gt 900 ] || { note "skip A/B $arm: budget"; break; }
   rm -f "$O/ab-$arm".*
   extra=(); [ $arm = host ] && extra=(PADDOCK_KV_TIER_RAM_GB=8)
   note "A/B $arm start"
   ( cd "$O" && systemd-run --user --scope -q -p MemoryMax=28G -p MemorySwapMax=0 env LD_LIBRARY_PATH=/run/opengl-driver/lib \
       PADDOCK_HEAVY_TESTS=1 PADDOCK_STRICT_GATES=1 PADDOCK_Q38FN_KV8=1 PADDOCK_KV_STATE_CKPTS=3 Q4X_AB_MOE_CACHE_MIB=0 \
       QWEN38FN_GGUF="$GGUF" PADDOCK_PACK="$PACK" Q4X_AB_OUT="$O/ab-$arm.txt" "${extra[@]}" \
-      timeout 1500 "$TB" gguf_served_shape_dump --exact --test-threads 1 --nocapture > "$O/ab-$arm.log" 2>&1 )
+      timeout 900 "$TB" gguf_served_shape_dump --exact --test-threads 1 --nocapture > "$O/ab-$arm.log" 2>&1 )
   rc=$?
   why=""
   [ $rc -eq 0 ] || why="$why rc=$rc"
@@ -54,11 +56,10 @@ elif ! cmp -s "$O/ab-device.pool" "$O/ab-host.pool"; then
   note "A/B VERDICT: none (pools differ: device $(cat "$O/ab-device.pool") / host $(cat "$O/ab-host.pool"))"
 else
   f=$O/ab-device.txt.served; g=$O/ab-host.txt.served
-  n=$(diff "$f" "$g" | grep -c '^<')
-  if [ "$n" = 0 ]; then
+  if cmp -s "$f" "$g"; then
     note "A/B VERDICT: identical, $(wc -l < "$f") lines, pool $(cat "$O/ab-host.pool")"
   else
-    note "A/B VERDICT: DIFFER, $n of $(wc -l < "$f") lines; first at $(diff "$f" "$g" | head -1)"
+    note "A/B VERDICT: DIFFER, device $(wc -l < "$f") / host $(wc -l < "$g") lines; first at $(diff "$f" "$g" | head -1)"
   fi
 fi
 # B) the ladder: size:repeat-mode:minimum seconds left to start
@@ -73,7 +74,9 @@ for spec in 131072:norepeat:1500 262144:norepeat:2100 65536:repeat:900; do
     pgrep -f "[p]addock-runner --config $cfg" > /dev/null || break; sleep 2; done
   { grep -E "KV plan|kv planes|host RAM|slot cache on|MTP head|WontFit|memory limit|cannot serve|server error" "$d/serve.log" | cut -c1-600
     echo "vram_mib $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) memavail_mib $(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo) load_s $(( $(date +%s) - t ))"; } > "$d/load.txt"
-  if grep -q "admin surface listening" "$d/serve.log"; then
+  if grep -q "admin surface listening" "$d/serve.log" && ! grep -q 'kv planes: host ' "$d/serve.log"; then
+    note "NOT host K/V $n: $(grep -o 'kv planes: [a-z]* pool_blocks [0-9]* ckpt_index [0-9]*' "$d/serve.log" | head -1); ladder not run"
+  elif grep -q "admin surface listening" "$d/serve.log"; then
     note "loaded $n: $(grep -o 'kv planes: [a-z]* pool_blocks [0-9]* ckpt_index [0-9]*' "$d/serve.log" | head -1) $(tail -1 "$d/load.txt")"
     python3 -I "$C/bench/ctxladder.py" --base http://192.168.10.113:11540 --size "$n" --fills "" --out "$d" > "$d/ladder.out" 2>&1 &
     lp=$!
