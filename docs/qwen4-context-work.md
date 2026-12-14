@@ -113,20 +113,35 @@ Review: /home/lukas/paddock-reviews/host-kv-50b18c4.md on lenovo. Must-fixes don
   load,ops,paged_ab,qsa,spec}` rc=0, but those are skips on acer (no GPU), not evidence; `--test hardening_elections`
   rc=101, the pre-existing `PADDOCK_AB_F32_MIN` red only.
 
-### Window commands (asus, in the next window; coordinator stops paddock.service first)
+### Re-review of 0be13f2 (9/10, no must-fix) and the script follow-ups (14 Dec, commit cd1b6c7)
 
-1. Pull: in the asus checkout of this branch, `git pull --ff-only` (head at or after the docs commit on 1c7bd35).
-2. Runner: built on acer from 1c7bd35 (doCheck off): /nix/store/m37b7q9f9c3xz9b3c9zafdcisjfxgvs5-paddock-runner-0.1.23 (in the acer store).
-   The coordinator copies it: on acer, `nix copy --to ssh-ng://asus <that path>` (or rebuild on acer, never beside
-   the service on asus).
+- A/B arms time out at 900 s and start only with more than 900 s left (two timed-out arms leave 3480 s, so 131072
+  and 262144 still fit their floors of 1500 and 2100 s).
+- `A/B VERDICT: identical` needs `cmp -s` equality of the two `.served` dumps; a difference prints both line counts.
+- Each ladder size needs a `kv planes: host` line in its serve.log; without it the script logs `NOT host K/V <n>`,
+  stops that runner and skips its ladder (a config typo or a dropped `[kv_offload]` cannot run a device ladder).
+- The memory check takes the lowest `memory.max` from the own cgroup up through every parent (else MemTotal) and
+  logs which file it used (`host K/V checked against the memory limit from ...`); the refusal names it too.
+- Checks on acer at cd1b6c7 (heavy lock, devenv shell): fmt --check rc=0; check engine+runner all targets rc=0;
+  clippy -D warnings rc=0; `--lib qwen4exp` rc=0 (6 passed); `--lib moe_disk` rc=0 (17 passed, parent-cgroup cases
+  added); the 8 `gpu_qwen4exp_*` test binaries rc=0 (skips, no GPU on acer); shellcheck window-hostkv.sh rc=0.
+
+### Window commands (asus, after 08:30 in the next window; coordinator stops paddock.service first)
+
+1. Pull: in the asus checkout of this branch, `git pull --ff-only` (head at or after cd1b6c7).
+2. Runner: built on acer from cd1b6c7 (doCheck off): /nix/store/wh1xbfg40k9r6rynp0hvi2nz3ygrlvn1-paddock-runner-0.1.23 (in the acer store; it supersedes the
+   1c7bd35 build m37b7q9f...). The coordinator copies it: on acer, `nix copy --to ssh-ng://asus <that path>`
+   (or rebuilds on acer, never beside the service on asus).
 3. Test binary, before the window while the service still runs (as for 1e95bc6):
    `CARGO_TARGET_DIR=~/paddock-runs/w/t2/target devenv shell -- cargo test -p paddock-engine --test gpu_qwen4exp_paged_ab --no-run`
    in a 2G+swap scope; note the `target/debug/deps/gpu_qwen4exp_paged_ab-<hash>` path it prints (the hash changed).
-4. Window (88 min, order: A/B device then host, 131072, 262144 last for its ~26 min cold TTFT, 65536 if time is left):
-   `<checkout>/docs/qwen4-window/window-hostkv.sh <runner>/bin/paddock-runner ~/paddock-runs/w/t2/target/debug/deps/gpu_qwen4exp_paged_ab-<hash>`
+4. Window (88 min, order: A/B device then host at up to 900 s each, 131072, 262144 last for its ~26 min cold TTFT,
+   65536 if time is left):
+   `<checkout>/docs/qwen4-window/window-hostkv.sh /nix/store/wh1xbfg40k9r6rynp0hvi2nz3ygrlvn1-paddock-runner-0.1.23/bin/paddock-runner ~/paddock-runs/w/t2/target/debug/deps/gpu_qwen4exp_paged_ab-<hash>`
    Output ~/paddock-runs/w/ctx/out-hostkv (window.txt has the `A/B VERDICT` and per-size `kv planes:` lines). The
    ladder still uses ~/paddock-runs/w/ctx/bench/ctxladder.py (asus only).
 5. Read: `A/B VERDICT: identical` is the proof host planes are bit-identical; `none` means an arm did not prove its
-   run (its ab-<arm>.log says why), not a pass. A `refused <n>` line with `memory limit` is the new cgroup refusal.
+   run (its ab-<arm>.log says why), not a pass. `refused <n>` with `memory limit` is the cgroup refusal; `NOT host
+   K/V <n>` means that size's config did not arm host K/V.
 
 ## Item 3 (held): nixos-config vram_budget 7800 + contextLength 57344 + gateway context_window + Pi contextWindow.
