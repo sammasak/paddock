@@ -66,9 +66,67 @@ sibling's new cuts. Not proven; item 2 gives the pool slack, and a stats run at 
   gpu_qwen4exp_paged_ab --no-run` in a 2G+swap scope if missing).
 - A nix runner build beside the service does NOT fit any more (MemAvailable reached 6.2 GiB at the engine's release
   compile); build runners on acer.
-- Next: ask the coordinator for a window, then run `~/paddock-runs/w/ctx/window-hostkv.sh <runner>` (88 min: A/B dev vs
+- (Superseded by the window commands below.) Next: ask the coordinator for a window, then run `~/paddock-runs/w/ctx/window-hostkv.sh <runner>` (88 min: A/B dev vs
   host, then 65536 with repeat, 262144 and 131072 without, PADDOCK_PREFIX_STATS=1; configs q4-<N>-hostkv.toml,
   bench copy with a 7200 s client timeout in ~/paddock-runs/w/ctx/bench; output ~/paddock-runs/w/ctx/out-hostkv).
   No GPU run of host K/V has happened yet.
+
+### Item 2 after the 50b18c4 review (7/10), 12 Dec night (coordinator on acer, commit 1c7bd35)
+
+Review: /home/lukas/paddock-reviews/host-kv-50b18c4.md on lenovo. Must-fixes done:
+- Mode proof. `KvPoolShape` (pages.rs) is logged at load as `kv planes: host|device pool_blocks N ckpt_index M`
+  and exposed as `Qwen4ExpGpu::kv_pool_shape()`. `gpu_qwen4exp_paged_ab` prints it outside the hash dump and
+  asserts host mode when `PADDOCK_KV_TIER_RAM_GB` is set, device mode when not.
+- Same pool in both arms, on the 3070. Arithmetic: KV8 is ~10.6 KiB a token (170 KiB a block), a checkpoint ~63 MiB
+  (~380 pages); the pool gets 0.70 GiB at one slot after graph pools and staging. With `PADDOCK_KV_STATE_CKPTS=3`
+  the plan has no wanted retention, so both arms plan exactly full context + 3 checkpoints. 1 x 32768 = 2048 + 1140
+  + 1 = 3189 blocks = 0.52 GiB, plus 0.03 GiB of MTP K/V: fits (1-slot limit at 3 checkpoints is ~46.5k tokens).
+  The window therefore runs only `gguf_served_shape_dump` (1 slot x 32768): the batch-walks test's four slots stage
+  12 checkpoints (0.74 GiB) before any pool, so its device arm cannot load on 8 GiB. The test honours an explicit
+  `PADDOCK_Q38FN_KV8` (else f16 as before), and `Q4X_AB_MOE_CACHE_MIB=0` keeps the expert slot cache equal (host
+  K/V leaves more headroom, which would otherwise seat more experts in the host arm).
+- Window script (docs/qwen4-window/window-hostkv.sh, now `RUNNER TESTBIN`, configs read beside the script, not from
+  ~/paddock-runs/w/ctx): `PADDOCK_STRICT_GATES=1`, deletes `ab-<arm>.*` before each arm, and prints `A/B VERDICT`
+  only when each arm has rc=0, "1 passed", no `SKIP:`, its `.served` dump and exactly one `kv planes:` line of its
+  own mode, and both arms' `pool_blocks`/`ckpt_index` agree. (The brief said "2 passed"; with one test that fits
+  the card it is "1 passed".)
+- Memory limit. `plan_pool` refuses host K/V (`WontFit`, numbers in the message) when the bytes already
+  page-locked (`host_pinned_bytes()`: every live `HostMirror`, i.e. the experts) + the host K/V + a 3 GiB margin
+  pass this process's limit (`moe_disk::host_memory_limit`: own cgroup `memory.max`, else MemTotal). At 262144
+  with ram_gb 4 (3.44 GiB pinned) that refuses under the service's 26G, so q4-262144-hostkv.toml is now ram_gb 3
+  (3.0 GiB, retention trimmed; must is 2.68 GiB). The window's 27G scope holds 20 + 3 + 3.
+- MTP K/V. `plan_pool` reserves the in-file MTP head's two dense planes (`mtp_kv_plane_bytes`, the same function
+  `attach_mtp_weights` allocates with) when `cfg.mtp_layers > 0`. A sideloaded head (`--mtp`, Flash-Next) is still
+  not charged. Effect on device K/V: about 1 KiB a token less pool, so item 3's 7800 / 57344 (measured to 58368
+  before) now plans to ~53k; recheck before item 3.
+- Cheap follow-ups folded: `paddock.example.toml` says `[kv_offload]` means all-host K/V for Qwen 4; unit tests for
+  the host block arithmetic (`block_costs`), the memory check and the shape line; ladder order 131072, 262144, then
+  65536 only if time is left.
+- Left open: drop `DerefMut` on the host plane (R3; the attention launch takes `&mut` today); label or skip
+  `plan.report`'s card token capacity in host mode (R5; the `kv planes:` line is the reliable one); Studio help text
+  for `[kv_offload]` on Qwen 4; charging a sideloaded MTP head; the pre-existing `hardening_elections` red
+  (`PADDOCK_AB_F32_MIN`, qwen35/mod.rs:814) and the diarization flake.
+- Checks on acer at 1c7bd35, each under the heavy lock in `devenv shell`: `cargo fmt --all --check` rc=0;
+  `cargo check -p paddock-engine -p paddock-runner --all-targets` rc=0; `cargo clippy -p paddock-engine -p
+  paddock-runner --all-targets -- -D warnings` rc=0; `cargo test -p paddock-engine --lib qwen4exp` rc=0 (6 passed,
+  3 new); `--lib moe_disk` rc=0 (17 passed); `cargo test -p paddock-engine --test gpu_qwen4exp_{chunked,forward,gguf,
+  load,ops,paged_ab,qsa,spec}` rc=0, but those are skips on acer (no GPU), not evidence; `--test hardening_elections`
+  rc=101, the pre-existing `PADDOCK_AB_F32_MIN` red only.
+
+### Window commands (asus, in the next window; coordinator stops paddock.service first)
+
+1. Pull: in the asus checkout of this branch, `git pull --ff-only` (head at or after the docs commit on 1c7bd35).
+2. Runner: built on acer from 1c7bd35 (doCheck off): /nix/store/m37b7q9f9c3xz9b3c9zafdcisjfxgvs5-paddock-runner-0.1.23 (in the acer store).
+   The coordinator copies it: on acer, `nix copy --to ssh-ng://asus <that path>` (or rebuild on acer, never beside
+   the service on asus).
+3. Test binary, before the window while the service still runs (as for 1e95bc6):
+   `CARGO_TARGET_DIR=~/paddock-runs/w/t2/target devenv shell -- cargo test -p paddock-engine --test gpu_qwen4exp_paged_ab --no-run`
+   in a 2G+swap scope; note the `target/debug/deps/gpu_qwen4exp_paged_ab-<hash>` path it prints (the hash changed).
+4. Window (88 min, order: A/B device then host, 131072, 262144 last for its ~26 min cold TTFT, 65536 if time is left):
+   `<checkout>/docs/qwen4-window/window-hostkv.sh <runner>/bin/paddock-runner ~/paddock-runs/w/t2/target/debug/deps/gpu_qwen4exp_paged_ab-<hash>`
+   Output ~/paddock-runs/w/ctx/out-hostkv (window.txt has the `A/B VERDICT` and per-size `kv planes:` lines). The
+   ladder still uses ~/paddock-runs/w/ctx/bench/ctxladder.py (asus only).
+5. Read: `A/B VERDICT: identical` is the proof host planes are bit-identical; `none` means an arm did not prove its
+   run (its ab-<arm>.log says why), not a pass. A `refused <n>` line with `memory limit` is the new cgroup refusal.
 
 ## Item 3 (held): nixos-config vram_budget 7800 + contextLength 57344 + gateway context_window + Pi contextWindow.
