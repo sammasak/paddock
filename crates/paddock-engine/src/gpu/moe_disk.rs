@@ -522,6 +522,15 @@ impl<B, M> Drop for DiskExperts<B, M> {
 /// Why a family refuses to serve with disk-backed experts. One sentence
 /// each, naming the cause and the way out; returned at setup, never
 /// discovered mid-request.
+///
+/// The error variant says who must act. `GpuModelError::Config` when the
+/// configuration asks for something the artifact cannot serve (`Dense`, and
+/// `Mode` from qwen35's `refuse_on_disk`: CUDA graphs, speculative
+/// decoding). `GpuModelError::Unsupported` when the lane cannot serve this
+/// load (`Slots`, `NoCache`, `Mode` for a pack without the k-quant pair and
+/// for `enable_batch`, after which the service falls back to the serial
+/// loop). `GpuError::Unsupported`, through the `From` below, inside the disk
+/// lane itself (`Quant`, `NoCache`, `TierSmall`, `TierLarge`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MoeDiskRefusal {
     /// An expert seat is not a k-quant plane (the artifact holds only the
