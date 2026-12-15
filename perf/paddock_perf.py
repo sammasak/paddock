@@ -352,19 +352,17 @@ def cpu(a: argparse.Namespace) -> int:
     return 0
 
 
-def profiled(a: argparse.Namespace, tool: str, options: list[str], report: str, summary: list[str], root: bool) -> int:
-    """root: run the tool through sudo -n with the shell's PATH and driver libraries, for GPU performance counters
-    on a driver loaded without NVreg_RestrictProfilingToAdminUsers=0 (the homelab hosts set it, nixos-config #1482)."""
+def profiled(a: argparse.Namespace, tool: str, options: list[str], report: str, summary: list[str]) -> int:
+    """Run the tool as the calling user. ncu's GPU performance counters need a driver loaded with
+    NVreg_RestrictProfilingToAdminUsers=0 (asus sets it, nixos-config#1482); without it ncu fails with its own
+    ERR_NVGPUCTRPERM."""
     command = shlex.split(a.command)
     if not command:
         say("no command: set PADDOCK_PROFILE_CMD or pass --command")
         return 2
     RUNS.mkdir(parents=True, exist_ok=True)
     base = RUNS / f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{tool}"
-    sudo = ["sudo", "-n", "env", *(f"{k}={os.environ.get(k, '')}" for k in ("PATH", "LD_LIBRARY_PATH"))]
-    subprocess.run(
-        [*(sudo if root and os.geteuid() != 0 else []), tool, *options, "-o", str(base), "--", *command], check=True
-    )
+    subprocess.run([tool, *options, "-o", str(base), "--", *command], check=True)
     if not Path(f"{base}{report}").exists():
         say(f"{tool} wrote no {report}: the command launched nothing it could profile")
         return 1
@@ -380,7 +378,6 @@ def gpu(a: argparse.Namespace) -> int:
         ["profile", "--trace=cuda,nvtx", "--cuda-memory-usage=true", "--force-overwrite=true"],
         ".nsys-rep",
         ["nsys", "stats", "--report", "cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum", "{base}.nsys-rep"],
-        root=False,
     )
 
 
@@ -391,7 +388,6 @@ def ncu(a: argparse.Namespace) -> int:
         ["--set", "basic", "--force-overwrite"],
         ".ncu-rep",
         ["ncu", "--import", "{base}.ncu-rep", "--print-summary", "per-kernel"],
-        root=False,
     )
 
 
