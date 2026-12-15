@@ -65,9 +65,12 @@ stdenv.mkDerivation {
     description = "Paddock CUDA kernel pack compiled for ${
       lib.concatMapStringsSep ", " (a: "sm_${a}") cudaArches
     }";
+    # nvcc links the CUDA runtime statically (libcudart_static), so the pack
+    # carries NVIDIA's redistributable code under its licence too.
     license = with lib.licenses; [
       mit
       asl20
+      nvidiaCudaRedist
     ];
     platforms = [ "x86_64-linux" ];
   };

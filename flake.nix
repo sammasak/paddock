@@ -21,11 +21,13 @@
       pkgs = import nixpkgs {
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
-        # Only the CUDA toolkit the kernel pack is compiled with is unfree.
+        # Only NVIDIA's CUDA licences are unfree here: the toolkit the kernel
+        # pack is compiled with, and the runtime the pack links statically.
         config.allowUnfreePredicate =
           p:
           builtins.all (
-            l: l == nixpkgs.lib.licenses.nvidiaCuda || l == nixpkgs.lib.licenses.nvidiaCudaRedist
+            l:
+            l.free or true || l == nixpkgs.lib.licenses.nvidiaCuda || l == nixpkgs.lib.licenses.nvidiaCudaRedist
           ) (nixpkgs.lib.toList (p.meta.license or [ ]));
       };
       inherit (pkgs) lib;
