@@ -3,6 +3,7 @@
   stdenv,
   cudaPackages,
   binutils,
+  util-linux,
   src,
   version,
   # Compute capabilities to compile SASS for, without the "sm_" prefix.
@@ -35,13 +36,16 @@ stdenv.mkDerivation {
     cudaPackages.cuda_nvcc
     cudaPackages.cuda_cuobjdump
     binutils
+    util-linux
   ];
   buildInputs = [ cudaPackages.cuda_cudart ];
   # Keep the build bounded; no GPU or display driver is needed to compile SASS.
   PD_BUILD_THREADS = "1";
   buildPhase = ''
     runHook preBuild
-    bash packs/cuda/build.sh ${lib.concatStringsSep "," cudaArches}
+    # scratch: ASLR off for nvcc and ptxas, to test whether ptxas's code for one
+    # kernel depends on addresses (sammasak/paddock#44 reproducibility)
+    setarch "$(uname -m)" -R bash packs/cuda/build.sh ${lib.concatStringsSep "," cudaArches}
     runHook postBuild
   '';
   # build.sh always names its output pd-cuda-sm120.so, whatever the arch list.
