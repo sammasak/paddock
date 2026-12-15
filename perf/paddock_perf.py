@@ -353,8 +353,8 @@ def cpu(a: argparse.Namespace) -> int:
 
 
 def profiled(a: argparse.Namespace, tool: str, options: list[str], report: str, summary: list[str], root: bool) -> int:
-    """root: the GPU performance counters are admin-only unless the driver is loaded with
-    NVreg_RestrictProfilingToAdminUsers=0, so ncu goes through sudo -n with the shell's PATH and driver libraries."""
+    """root: run the tool through sudo -n with the shell's PATH and driver libraries, for GPU performance counters
+    on a driver loaded without NVreg_RestrictProfilingToAdminUsers=0 (the homelab hosts set it, nixos-config #1482)."""
     command = shlex.split(a.command)
     if not command:
         say("no command: set PADDOCK_PROFILE_CMD or pass --command")
@@ -391,7 +391,7 @@ def ncu(a: argparse.Namespace) -> int:
         ["--set", "basic", "--force-overwrite"],
         ".ncu-rep",
         ["ncu", "--import", "{base}.ncu-rep", "--print-summary", "per-kernel"],
-        root=True,
+        root=False,
     )
 
 
