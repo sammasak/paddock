@@ -7,6 +7,9 @@ bench    Streamed chat turns against a running runner's /v1, a fresh prompt each
          numbers come from the stream. Every value names its source; a value that could not be read is null.
 compare  Two records; exit 1 when a key metric moved past the threshold the wrong way, 2 when they do not compare
          (different model, ctx, settings or metric sources, a metric missing on one side, a record that cannot be read).
+         A file may hold a list of records from one run set (the A/B records): each metric is then their median.
+         --arms (PADDOCK_BENCH_ARMS=1) compares two models, an A/B's arms, on the same ctx and settings; without it
+         a model change is 2.
 cpu      perf record on the runner's PID while one bench turn runs, then a flamegraph SVG through inferno and the
          top self-time symbols. Another user's process goes through sudo -n.
 gpu      nsys profile of a command (an in-process paddock-bench, a runner on a free GPU), then its kernel summary.
@@ -291,16 +294,46 @@ def bench(a: argparse.Namespace) -> int:
     return 0
 
 
+RECORD_KEYS = ("schema", "model", "ctx", "max_batch", "settings")
+
+
+def load_record(path: str) -> dict:
+    """One record, or a list of records from one run set reduced to each metric's median (a metric whose
+    records disagree on its source, or miss a value, is null)."""
+    data = json.loads(Path(path).read_text())
+    if isinstance(data, dict):
+        return data
+    if not isinstance(data, list) or not data or not all(isinstance(r, dict) for r in data):
+        raise ValueError(f"{path}: neither a record nor a non-empty list of records")
+    first = data[0]
+    for key in RECORD_KEYS:
+        if any(r.get(key) != first.get(key) for r in data):
+            raise ValueError(f"{path}: its records differ in {key}")
+    metrics = {}
+    for key in first.get("metrics", {}):
+        cells = [r["metrics"].get(key, {}) for r in data]
+        sources = {c.get("source") for c in cells}
+        values = [c.get("value") for c in cells]
+        ok = len(sources) == 1 and None not in values
+        metrics[key] = {"value": statistics.median(values) if ok else None, "source": sources.pop() if ok else None}
+    return {**first, "metrics": metrics}
+
+
 def compare(a: argparse.Namespace) -> int:
     try:
-        base, new = (json.loads(Path(p).read_text()) for p in (a.base, a.new))
-    except (OSError, ValueError) as e:
+        base, new = (load_record(p) for p in (a.base, a.new))
+    except (OSError, ValueError, KeyError, TypeError) as e:
         say(f"not comparable: {e}")
         return 2
-    for key in ("schema", "model", "ctx", "max_batch", "settings"):
+    for key in RECORD_KEYS:
+        if key == "model" and a.arms:
+            continue
         if base.get(key) != new.get(key):
-            say(f"not comparable: {key} {base.get(key)!r} vs {new.get(key)!r}")
+            hint = " (two arms of an A/B: pass --arms)" if key == "model" else ""
+            say(f"not comparable: {key} {base.get(key)!r} vs {new.get(key)!r}{hint}")
             return 2
+    if a.arms:
+        say(f"arms: {base.get('model')} -> {new.get('model')}")
     regressions = 0
     say(f"{'metric':<16} {'base':>12} {'new':>12} {'change':>8}  ({base['git_sha'][:7]} -> {new['git_sha'][:7]})")
     for key, higher in HIGHER_IS_BETTER.items():
@@ -414,6 +447,12 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("base")
     c.add_argument("new")
     c.add_argument("--threshold", type=float, default=float(env("PADDOCK_BENCH_THRESHOLD", "0.10")))
+    c.add_argument(
+        "--arms",
+        action="store_true",
+        default=env("PADDOCK_BENCH_ARMS") == "1",
+        help="compare two models (an A/B's arms) on the same settings; PADDOCK_BENCH_ARMS=1 for the devenv task",
+    )
     c.set_defaults(run=compare)
     u = sub.add_parser("cpu")
     target(u)
