@@ -33,7 +33,12 @@ grep -E '^#\$ (_[A-Z_]+_=|ptxas )' "$W/dryrun.txt" | sed 's/^#\$ //' > "$W/steps
 n=$(grep -c '^ptxas ' "$W/steps.sh") || true
 [ "$n" -ge 1 ] || { echo "VERDICT setup: no ptxas step in nvcc --dryrun"; exit 2; }
 text() {  # text CUBIN: "<.text bytes> <sha256 of the kernel's .text>"
-    objcopy -O binary --only-section=".text.$K" "$1" "$1.k" 2>/dev/null || true
+    # a CUDA ELF's machine is unknown to binutils, so read it as generic ELF
+    local err
+    if ! err=$(objcopy -I elf64-little -O binary --only-section=".text.$K" "$1" "$1.k" 2>&1); then
+        echo "VERDICT setup: objcopy on $1: $err" >&2
+        exit 2
+    fi
     [ -s "$1.k" ] && echo "$(stat -c %s "$1.k") $(sha256sum < "$1.k" | cut -c1-16)" || echo "absent -"
 }
 differ=0; found=0
