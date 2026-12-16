@@ -837,6 +837,110 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
     assert!(r < 3e-1, "diverged: rel {r}");
 }
 
+/// Sets environment variables for one test and puts the previous values
+/// back when dropped (a panic included), so a parallel test runner does not
+/// see them leak into other tests of this binary.
+struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let saved = vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var_os(k)))
+            .collect();
+        for (k, v) in vars {
+            // SAFETY: these tests read the variables only on this thread
+            unsafe { std::env::set_var(k, v) };
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in &self.0 {
+            // SAFETY: as in `set`
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+/// One MoE block, the same input through both paths: n_expert / top-k rows
+/// (32 x 8 = 256 routed rows) against 8 slots run the wave path (32 waves) when cached and
+/// the pair kernels when not (256 rows is not past `n_expert`, so no grouped
+/// kernel). The two share the pair arithmetic and differ only in the order
+/// a row's 8 expert outputs are summed, so the bound is f32 reassociation:
+/// rel L2 < 1e-5 on an IQ4_XS layer (gate/up need no sums), a Q4_K/Q5_K
+/// layer and a Q5_K/Q6_K one. Before the fix the last two read gate/up with
+/// down's sums from the second wave on.
+#[test]
+fn gguf_slot_cache_wave_block_matches_pair() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(path) = common::model("QWEN38FN_GGUF", &[]) else {
+        common::missing("QWEN38FN_GGUF");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    moe_lane();
+    let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
+    common::qwen4exp_exact_kv();
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
+    let headroom = exec.vram_headroom().unwrap_or(0);
+    let seated = m
+        .enable_moe_cache(headroom.saturating_sub(512 << 20))
+        .expect("seat expert cache");
+    assert!(seated > 0, "no layer seated a slot cache");
+    let c = m.config();
+    let (h, k, n_expert) = (c.hidden, c.n_active, c.n_expert);
+    // 256 routed rows: past the 8 slots, not past n_expert
+    let n = n_expert / k;
+    // a fixed pseudo-random block input in [-1, 1)
+    let mut st = 0x2545_f491_4f6c_dd1du64;
+    let x: Vec<f32> = (0..n * h)
+        .map(|_| {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        })
+        .collect();
+    // eight distinct experts a row (37 is a unit mod 256), weights summing to 1
+    let idx: Vec<u32> = (0..n * k).map(|i| ((i * 37) % n_expert) as u32).collect();
+    let topw: Vec<f32> = (0..n * k).map(|i| (1 + i % k) as f32 / 36.0).collect();
+    let rel = |x: &[f32], y: &[f32]| {
+        let num: f64 = x.iter().zip(y).map(|(p, q)| ((p - q) as f64).powi(2)).sum();
+        let den: f64 = y.iter().map(|p| (*p as f64).powi(2)).sum();
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    };
+    for li in [0usize, 8, 32] {
+        let pair = m
+            .routed_experts_probe(li, &x, &idx, &topw, false)
+            .expect("pair path");
+        let waves = m
+            .routed_experts_probe(li, &x, &idx, &topw, true)
+            .expect("wave path");
+        let r = rel(&waves, &pair);
+        eprintln!("SLOT CACHE block, layer {li}: rel {r:.2e}");
+        assert!(
+            pair.iter().all(|v| v.is_finite()) && pair.iter().any(|v| *v != 0.0),
+            "layer {li}: the pair path gave no output"
+        );
+        assert!(
+            r < 1e-5,
+            "layer {li}: wave path vs pair kernels rel {r:.2e}"
+        );
+    }
+}
+
 /// The expert slot cache (`[moe_offload] slot_cache`) against the uncached
 /// lane on the same file. Rows within the slots take the plain path, which
 /// fills the routed experts and runs the same pair kernels over the copies:
@@ -867,7 +971,7 @@ fn gguf_slot_cache_matches_uncached() {
     };
     moe_lane();
     // the pair-kernel class on both sides (see the doc above)
-    unsafe { std::env::set_var("PADDOCK_Q38FN_MOE_GRP", "0") };
+    let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -913,7 +1017,7 @@ fn gguf_slot_cache_matches_uncached() {
     };
 
     // --- 8 slots
-    unsafe { std::env::set_var("PADDOCK_MOE_CACHE_SLOTS", "8") };
+    let _slots = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
     let headroom = exec.vram_headroom().unwrap_or(0);

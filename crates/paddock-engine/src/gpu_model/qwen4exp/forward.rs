@@ -802,6 +802,53 @@ impl Qwen4ExpGpu {
         )
     }
 
+    /// One layer's routed experts over `x` (`[n, hidden]` block input) with a
+    /// given routing (`idx`, `topw`: `[n, n_active]`), through the slot cache
+    /// when `cached` (the wave path once `n * n_active` passes the slots) or
+    /// zero-copy otherwise, the walk's own `kq_moe_routed` either way. Returns
+    /// the `[n, hidden]` output. A test seam: the parity test feeds both paths
+    /// the same input, which no end-to-end walk can.
+    #[doc(hidden)]
+    pub fn routed_experts_probe(
+        &mut self,
+        li: usize,
+        x: &[f32],
+        idx: &[u32],
+        topw: &[f32],
+        cached: bool,
+    ) -> Result<Vec<f32>, GpuModelError> {
+        let (h, k) = (self.cfg.hidden, self.cfg.n_active);
+        let n = x.len() / h;
+        if n == 0
+            || n * h != x.len()
+            || idx.len() != n * k
+            || topw.len() != n * k
+            || n > self.walk_rows
+        {
+            return Err(GpuModelError::Unsupported(
+                "routed_experts_probe: shape".into(),
+            ));
+        }
+        let e = self.exec.clone();
+        e.upload_f32(x, &mut self.sc.d_bi)?;
+        e.upload_u32(idx, &mut self.sc.d_idx)?;
+        e.upload_f32(topw, &mut self.sc.d_topw)?;
+        let ExpertSeats::Kq {
+            gate,
+            up,
+            down,
+            cache,
+        } = &self.layers[li].moe.seats
+        else {
+            return Err(GpuModelError::Unsupported(
+                "routed_experts_probe: not a k-quant expert layer".into(),
+            ));
+        };
+        let cache = cache.as_deref().filter(|_| cached);
+        kq_moe_routed(&e, &self.cfg, gate, up, down, cache, &mut self.sc, n)?;
+        Ok(e.to_host_len(&self.sc.d_mix, n * h)?)
+    }
+
     /// `[moe_offload]`: seat the VRAM slot cache over the host-mapped expert
     /// planes (`gpu/moe_cache.rs`) inside `budget` bytes. Returns the number
     /// of layers seated; 0 when no layer is host-mapped, the pack lacks the
