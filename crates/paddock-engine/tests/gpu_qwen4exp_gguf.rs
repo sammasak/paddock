@@ -841,13 +841,15 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
 /// lane on the same file. Rows within the slots take the plain path, which
 /// fills the routed experts and runs the same pair kernels over the copies:
 /// a 1-token prompt and every decode step after it must be BIT-identical.
-/// Rows past the slots take the wave path (forced with
-/// `PADDOCK_Q38FN_MOE_WAVES=1` at 8 slots, the count an 8 GiB card seats),
-/// which sums a row's experts in wave order: its prefill and a teacher-forced
-/// continuation must stay within a reassociation tolerance and keep greedy
-/// (a near-tie swap excepted). Before the fix every wave after the first ran
-/// gate/up on down's activation sums, and the first generated token of a
-/// 20-token prompt was already wrong (asus, 2026-12-16).
+/// Rows past the slots take the wave path (8 slots, the count an 8 GiB card
+/// seats: 32 waves), whose LIST kernels are the pair kernels' arithmetic with
+/// a row's experts summed in wave order. The reference runs the uncached
+/// pair kernels too (`PADDOCK_Q38FN_MOE_GRP=0`: no grouped or tensor-core
+/// prefill), so the bound measures that summation order alone: the prefill
+/// and a teacher-forced continuation must keep greedy (a near-tie swap
+/// excepted) within rel L2 5e-2. Before the fix every wave after the first
+/// ran gate/up on down's activation sums: rel 1.06 and a wrong first token
+/// (asus, 2026-12-16).
 #[test]
 fn gguf_slot_cache_matches_uncached() {
     if !common::heavy() {
@@ -861,6 +863,8 @@ fn gguf_slot_cache_matches_uncached() {
         return;
     };
     moe_lane();
+    // the pair-kernel class on both sides (see the doc above)
+    unsafe { std::env::set_var("PADDOCK_Q38FN_MOE_GRP", "0") };
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -905,11 +909,8 @@ fn gguf_slot_cache_matches_uncached() {
         (run(&mut m, &short, None), run(&mut m, &long, None))
     };
 
-    // --- 8 slots, waves forced
-    unsafe {
-        std::env::set_var("PADDOCK_MOE_CACHE_SLOTS", "8");
-        std::env::set_var("PADDOCK_Q38FN_MOE_WAVES", "1");
-    }
+    // --- 8 slots
+    unsafe { std::env::set_var("PADDOCK_MOE_CACHE_SLOTS", "8") };
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
     let headroom = exec.vram_headroom().unwrap_or(0);
