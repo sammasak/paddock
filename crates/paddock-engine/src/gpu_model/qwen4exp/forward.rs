@@ -4397,6 +4397,27 @@ fn route_census(e: &GpuExecutor, sc: &Scratch, n: usize, k: usize) {
     }
 }
 
+/// Wave plans served past this many waves fall back to the zero-copy
+/// grouped path. Every wave resolves, fills, masks and requantizes all the
+/// rows again, so a small cache pays that `n_expert / slots` times: an
+/// 8 GiB card seats 8 slots, 32 waves (asus, 2026-12-16). Not yet measured
+/// against the zero-copy path at that count; 4 waves (64 slots) is the
+/// regime the wave kernels were built for.
+const WAVES_MAX: usize = 4;
+
+/// `PADDOCK_Q38FN_MOE_WAVES=1` takes the wave path at any wave count (a
+/// development switch: the parity test and the waves-vs-zero-copy A/B).
+fn waves_forced() -> bool {
+    use std::sync::OnceLock;
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q38FN_MOE_WAVES")
+            .ok()
+            .as_deref()
+            == Some("1")
+    })
+}
+
 fn kq_moe_routed(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
@@ -4419,6 +4440,7 @@ fn kq_moe_routed(
         && rows > cc.slots
         && rows <= cc.max_rows
         && e.has_moe_wave()
+        && (cc.n_waves <= WAVES_MAX || waves_forced())
     {
         return kq_moe_routed_waves(e, c, cc, sc, n);
     }
@@ -4788,12 +4810,14 @@ fn kq_moe_routed_waves(
     // block input -> int8 per 32, once for every wave
     e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;
     let ng = needs(g.ty) || needs(u.ty);
-    if ng {
-        e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
-    }
     let nd = needs(d.ty);
     e.zero_region(&mut sc.d_mix, 0, n * h)?;
     for w in 0..cc.n_waves {
+        // gate/up's activation sums share `d_ssums` with down's, which the
+        // previous wave left there: compute them again for this wave
+        if ng {
+            e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
+        }
         e.moe_wave_resolve(cc, w)?;
         e.moe_cache_fill(cc, cc.slots)?;
         e.moe_wave_mask(cc, &sc.d_idx, rows, k, w)?;
