@@ -1116,6 +1116,36 @@ pub fn image_mlx_dir(path: &Path) -> Option<std::path::PathBuf> {
         .then(|| root.to_path_buf())
 }
 
+/// Where a qwen4exp load takes its MTP head from: the sideloaded file, else
+/// the model file when it carries one, and nowhere with spec off.
+fn qwen4exp_mtp_source<'a>(
+    sideloaded: Option<&'a Path>,
+    in_file: bool,
+    spec_off: bool,
+    model: &'a Path,
+) -> Option<&'a Path> {
+    if spec_off {
+        return None;
+    }
+    sideloaded.or(in_file.then_some(model))
+}
+
+#[cfg(test)]
+mod qwen4exp_mtp_tests {
+    use super::qwen4exp_mtp_source;
+    use std::path::Path;
+
+    #[test]
+    fn spec_off_loads_no_mtp_head_from_either_source() {
+        let (m, side) = (Path::new("/m.gguf"), Path::new("/mtp.gguf"));
+        assert_eq!(qwen4exp_mtp_source(None, true, true, m), None);
+        assert_eq!(qwen4exp_mtp_source(Some(side), true, true, m), None);
+        assert_eq!(qwen4exp_mtp_source(None, true, false, m), Some(m));
+        assert_eq!(qwen4exp_mtp_source(Some(side), true, false, m), Some(side));
+        assert_eq!(qwen4exp_mtp_source(None, false, false, m), None);
+    }
+}
+
 #[cfg(test)]
 mod checkpoint_shard_tests {
     use super::*;
@@ -3460,10 +3490,15 @@ fn build_generator(
                 // itself for Qwen4 (its last block) - the same loader reads
                 // either. Attached before the expert cache so its planes are
                 // out of the headroom that cache sizes from.
-                if let Some(mp) = mtp {
-                    model.attach_mtp(mp).map_err(|e| e.to_string())?;
-                } else if model.has_in_file_mtp() {
-                    model.attach_mtp(path).map_err(|e| e.to_string())?;
+                // With spec off (PADDOCK_NO_SPEC, set from no_spec or
+                // spec = "off") the in-file head stays unloaded too, as a
+                // sideloaded one already does: it would hold ~0.29 GiB of the
+                // headroom the expert cache is sized from (asus: 6 slots, no
+                // cache, against 8).
+                let spec_off = std::env::var_os("PADDOCK_NO_SPEC").is_some();
+                if let Some(src) = qwen4exp_mtp_source(mtp, model.has_in_file_mtp(), spec_off, path)
+                {
+                    model.attach_mtp(src).map_err(|e| e.to_string())?;
                 }
                 // Qwen4's tower (the Qwen3.5 geometry), ahead of the cache too
                 if let Some(mp) = mmproj {
