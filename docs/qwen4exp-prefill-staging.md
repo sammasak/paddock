@@ -44,7 +44,23 @@ the LIST kernels. Both land near 170-180 tok/s.
   roughly 5 s of the 54. Prefill would then be attention-bound: about 9277 / ~24 s, so 350-450 tok/s at 9k, less at
   32k. The 32k needle's TTFT would drop from about 188 s to roughly 80-100 s.
 
-## Done on this branch: the wave mask (77e0c9a)
+## Done on this branch: the wave mask (77e0c9a), measured
+
+After this change (pf2, 16 Dec 18:49, the 77e0c9a sm_86 pack, same runner, config and 9277 tokens):
+
+| | before (pf) | 77e0c9a (pf2) |
+|---|---|---|
+| wall | 54.51 s (170 tok/s) | 50.56 s (183 tok/s), -7.2% |
+| GPU kernel time | 54.18 s | 50.17 s |
+| `pd_moe_wave_mask` | 10.5%, 5.67 s (1.48 ms a call) | 0.5%, 0.24 s (63 us a call) |
+| LIST gate/up + down | 54.2%, 29.4 s | 60.9%, 30.6 s |
+| QSA attention | 24.6%, 13.3 s | 26.5%, 13.3 s |
+| slot fill | 6.2%, 3.4 s | 6.7%, 3.4 s |
+
+The GPU tests passed with that pack: `gguf_slot_cache_wave_block_matches_pair` (rel 1.62e-7, 1.74e-7, 1.44e-7, the
+same values as the old pack) and `gguf_slot_cache_matches_uncached` (worst rel 0.213). Opened as paddock#77.
+
+### Original notes
 
 - **Change:** `pd_moe_wave_mask_kernel` (`packs/cuda/src/moe/offload.cuh`) built the wave's pair and token lists in a
   serial loop on thread 0, 1.5 ms per wave. It now uses a block-wide scan over blockDim-pair windows. The lists are the
