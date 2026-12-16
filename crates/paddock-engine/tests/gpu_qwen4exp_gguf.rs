@@ -836,3 +836,120 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
     );
     assert!(r < 3e-1, "diverged: rel {r}");
 }
+
+/// The expert slot cache (`[moe_offload] slot_cache`) against the uncached
+/// lane on the same file. Rows within the slots take the plain path, which
+/// fills the routed experts and runs the same pair kernels over the copies:
+/// a 1-token prompt and every decode step after it must be BIT-identical.
+/// Rows past the slots take the wave path (forced with
+/// `PADDOCK_Q38FN_MOE_WAVES=1` at 8 slots, the count an 8 GiB card seats),
+/// which sums a row's experts in wave order: its prefill and a teacher-forced
+/// continuation must stay within a reassociation tolerance and keep greedy
+/// (a near-tie swap excepted). Before the fix every wave after the first ran
+/// gate/up on down's activation sums, and the first generated token of a
+/// 20-token prompt was already wrong (asus, 2026-12-16).
+#[test]
+fn gguf_slot_cache_matches_uncached() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(path) = common::model("QWEN38FN_GGUF", &[]) else {
+        common::missing("QWEN38FN_GGUF");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    moe_lane();
+    let map = MappedGguf::open(&path).expect("open gguf");
+    let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
+    drop(map);
+    const STEPS: usize = 16;
+    let argmax = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b })
+    };
+    let rel = |x: &[f32], y: &[f32]| {
+        let num: f64 = x.iter().zip(y).map(|(p, q)| ((p - q) as f64).powi(2)).sum();
+        let den: f64 = y.iter().map(|p| (*p as f64).powi(2)).sum();
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    };
+    let short = tok.encode("The").expect("enc");
+    assert_eq!(short.len(), 1, "the plain-path prompt must be one token");
+    let base = tok
+        .encode(
+            "The reference manual describes a distributed consensus protocol in which \
+             every participant maintains a monotonically increasing term counter and \
+             exchanges signed heartbeat messages over authenticated channels. ",
+        )
+        .expect("enc");
+    let long: Vec<u32> = base.iter().copied().cycle().take(203).collect();
+    // logits at the prompt's end and after each of STEPS tokens: greedy when
+    // `forced` is None, else those tokens (teacher forcing)
+    let run = |m: &mut Qwen4ExpGpu, prompt: &[u32], forced: Option<&[u32]>| {
+        let mut ls = vec![m.forward_prompt(prompt).expect("prefill")];
+        let mut toks = Vec::new();
+        for i in 0..STEPS {
+            let t = forced.map_or_else(|| argmax(ls.last().unwrap()) as u32, |f| f[i]);
+            toks.push(t);
+            ls.push(m.decode_step(t).expect("decode"));
+        }
+        (toks, ls)
+    };
+
+    // --- uncached reference
+    let (ref_short, ref_long) = {
+        common::qwen4exp_exact_kv();
+        let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
+        (run(&mut m, &short, None), run(&mut m, &long, None))
+    };
+
+    // --- 8 slots, waves forced
+    unsafe {
+        std::env::set_var("PADDOCK_MOE_CACHE_SLOTS", "8");
+        std::env::set_var("PADDOCK_Q38FN_MOE_WAVES", "1");
+    }
+    common::qwen4exp_exact_kv();
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
+    let headroom = exec.vram_headroom().unwrap_or(0);
+    let seated = m
+        .enable_moe_cache(headroom.saturating_sub(512 << 20))
+        .expect("seat expert cache");
+    assert!(seated > 0, "no layer seated a slot cache");
+
+    let (_, got) = run(&mut m, &short, Some(ref_short.0.as_slice()));
+    for (i, (g, r)) in got.iter().zip(&ref_short.1).enumerate() {
+        let n_diff = g.iter().zip(r).filter(|(x, y)| x != y).count();
+        assert_eq!(
+            n_diff,
+            0,
+            "plain path, position {i}: {n_diff} logits differ from the uncached lane (rel {:.2e})",
+            rel(g, r)
+        );
+    }
+
+    let (_, got) = run(&mut m, &long, Some(ref_long.0.as_slice()));
+    let mut worst = 0f32;
+    for (i, (g, r)) in got.iter().zip(&ref_long.1).enumerate() {
+        let e = rel(g, r);
+        worst = worst.max(e);
+        let (wg, wr) = (argmax(g), argmax(r));
+        let margin = {
+            let mut s = r.to_vec();
+            s[wr] = f32::MIN;
+            r[wr] - s[argmax(&s)]
+        };
+        eprintln!(
+            "SLOT CACHE wave path, position {i}: rel {e:.2e}, greedy {wg} vs {wr} (reference margin {margin:.3})"
+        );
+        assert!(
+            wg == wr || margin < 0.5,
+            "position {i}: greedy {wg} vs uncached {wr}, reference margin {margin:.3}"
+        );
+    }
+    assert!(
+        worst < 5e-2,
+        "wave path diverged from the uncached lane: rel {worst:.2e}"
+    );
+}
