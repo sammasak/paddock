@@ -129,3 +129,21 @@ Effort: CUDA guard plus fold change, Rust wiring, two pack rebuilds and three st
 - **nvfp4 K/V:** at most +3% decode. An A/B only if long-context decode matters.
 - **CPU expert compute:** the only route past about 20 tok/s decode (llama.cpp did 24 here). A new platform feature
   and an owner decision.
+
+## Not started: branch qwen4exp/grouped-waves
+
+The grouped-per-wave work was stopped before any commit (16 Dec, 19:2x) to save usage. No branch was pushed. A local
+worktree on asus, `~/paddock-runs/w/gw` (local branch `qwen4exp/grouped-waves` from 77e0c9a), holds uncommitted,
+uncompiled edits that can be kept or discarded:
+
+- `packs/cuda/src/attn/decode.cuh`: `pd_moe_align_body` skips ids at or past `n_expert` in its histogram and
+  scatter (precondition 1).
+- `packs/cuda/src/moe/kquant.cuh`: `pd_moe_part_fold_add_wave` (kernel and export), the masked fold that adds into
+  `out` (precondition 2).
+- `packs/cuda/src/abi.cuh`, `packs/cuda/src/exports.cuh`, `crates/paddock-kernels/src/abi.rs`: that kernel as table
+  slot 1082 (`KERNEL_TABLE_SLOTS` 1067 -> 1068).
+
+Not written yet: the engine wrapper for slot 1082 and the Rust wave branch. The intended shape was to extract
+`kq_moe_routed`'s grouped body into `kq_moe_pairs(.., idx, n_expert, grp_ok, wave)`, with the three
+`moe_part_fold_at` calls going through a fold that uses slot 1082 for a wave. `kq_moe_routed_waves` would then call
+it per wave on the slot planes with `idx_wave`, behind a development switch, default off.
