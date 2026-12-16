@@ -3,8 +3,9 @@
 bench    Streamed chat turns against a running runner's /v1, a fresh prompt each so prefill is cold, then one JSON
          record in perf/runs/: this checkout's git sha, the runner's version and commit, model, ctx, prompt tokens,
          TTFT, prefill tok/s, decode tok/s, peak VRAM, host RSS and MemAvailable. Server-side numbers are the delta
-         of the runner's /metrics over the run (its gen_ai TTFT and time-per-output-token histograms); client-side
-         numbers come from the stream. Every value names its source; a value that could not be read is null.
+         of the runner's /metrics over the run (its gen_ai TTFT and time-per-output-token histograms), so a mean over
+         the runs; client-side numbers come from the stream, a median over the runs. Every value names its source; a
+         value that could not be read is null, and the server TTFT is null when any turn hit the prefix cache.
 compare  Two records; exit 1 when a key metric moved past the threshold the wrong way, 2 when they do not compare
          (different model, ctx, settings or metric sources, a metric missing on one side, a record that cannot be read).
          A file may hold a list of records from one run set (the A/B records): each metric is then their median.
@@ -167,9 +168,13 @@ def metric_sample(text: str, name: str, kind: str, model: str) -> float | None:
     return None
 
 
-def metrics_delta(before: str, after: str, model: str, expected: int) -> dict[str, float | None]:
+def metrics_delta(before: str, after: str, model: str, turns: list[Turn]) -> dict[str, float | None]:
     out: dict[str, float | None] = {}
     for name in METRICS:
+        # A cached turn lands in the resumed series, so a concurrent client's fresh turn could fill its place.
+        if name == "server_ttft_s" and any(t.cached_tokens > 0 for t in turns):
+            out[name] = None
+            continue
         # A series the runner has not observed yet is absent from the first scrape: it starts at zero.
         b_sum, b_count = (metric_sample(before, name, k, model) or 0.0 for k in ("sum", "count"))
         a_sum, a_count = (metric_sample(after, name, k, model) for k in ("sum", "count"))
@@ -177,7 +182,7 @@ def metrics_delta(before: str, after: str, model: str, expected: int) -> dict[st
             out[name] = None
             continue
         count = a_count - b_count
-        out[name] = (a_sum - b_sum) / count if count == expected else None
+        out[name] = (a_sum - b_sum) / count if count == len(turns) else None
     return out
 
 
@@ -248,7 +253,7 @@ def bench(a: argparse.Namespace) -> int:
     sampler.stop.set()
     sampler.join()
     after = get_text(f"{a.endpoint}/metrics")
-    srv_delta = metrics_delta(before, after, srv.model, a.runs)
+    srv_delta = metrics_delta(before, after, srv.model, turns)
     med = statistics.median
     prompt_tokens = int(med(t.prompt_tokens for t in turns))
     ttft = med(t.ttft_s for t in turns)

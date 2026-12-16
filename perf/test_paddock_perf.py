@@ -35,18 +35,30 @@ AFTER = (
 )
 
 
+def turns(n: int, cached: int = 0) -> list[perf.Turn]:
+    return [perf.Turn(657, cached if i == 0 else 0, 64, 4.0, 4.8) for i in range(n)]
+
+
 class MetricsDeltaTests(unittest.TestCase):
     def test_reads_the_bench_models_live_chat_series(self):
-        delta = perf.metrics_delta(BEFORE, AFTER, MODEL, 3)
+        delta = perf.metrics_delta(BEFORE, AFTER, MODEL, turns(3))
         self.assertAlmostEqual(delta["server_ttft_s"], 4.0)
         self.assertAlmostEqual(delta["server_tpot_s"], 0.075)
 
     def test_count_other_than_the_runs_is_unavailable(self):
-        delta = perf.metrics_delta(BEFORE, AFTER, MODEL, 4)
+        delta = perf.metrics_delta(BEFORE, AFTER, MODEL, turns(4))
         self.assertEqual(delta, {"server_ttft_s": None, "server_tpot_s": None})
 
     def test_series_missing_after_the_run_is_unavailable(self):
-        self.assertEqual(perf.metrics_delta(OTHER, OTHER, MODEL, 3), {"server_ttft_s": None, "server_tpot_s": None})
+        self.assertEqual(
+            perf.metrics_delta(OTHER, OTHER, MODEL, turns(3)), {"server_ttft_s": None, "server_tpot_s": None}
+        )
+
+    def test_a_cached_turn_leaves_the_server_ttft_unavailable(self):
+        # Three fresh observations moved, as if a concurrent client's fresh turn stood in for our cached one.
+        delta = perf.metrics_delta(BEFORE, AFTER, MODEL, turns(3, cached=4096))
+        self.assertIsNone(delta["server_ttft_s"])
+        self.assertAlmostEqual(delta["server_tpot_s"], 0.075)
 
 
 if __name__ == "__main__":
