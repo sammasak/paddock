@@ -4397,27 +4397,6 @@ fn route_census(e: &GpuExecutor, sc: &Scratch, n: usize, k: usize) {
     }
 }
 
-/// Wave plans served past this many waves fall back to the zero-copy
-/// grouped path. Every wave resolves, fills, masks and requantizes all the
-/// rows again, so a small cache pays that `n_expert / slots` times: an
-/// 8 GiB card seats 8 slots, 32 waves (asus, 2026-12-16). Not yet measured
-/// against the zero-copy path at that count; 4 waves (64 slots) is the
-/// regime the wave kernels were built for.
-const WAVES_MAX: usize = 4;
-
-/// `PADDOCK_Q38FN_MOE_WAVES=1` takes the wave path at any wave count (a
-/// development switch: the parity test and the waves-vs-zero-copy A/B).
-fn waves_forced() -> bool {
-    use std::sync::OnceLock;
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| {
-        paddock_models::dev_var!("PADDOCK_Q38FN_MOE_WAVES")
-            .ok()
-            .as_deref()
-            == Some("1")
-    })
-}
-
 fn kq_moe_routed(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
@@ -4440,7 +4419,6 @@ fn kq_moe_routed(
         && rows > cc.slots
         && rows <= cc.max_rows
         && e.has_moe_wave()
-        && (cc.n_waves <= WAVES_MAX || waves_forced())
     {
         return kq_moe_routed_waves(e, c, cc, sc, n);
     }
