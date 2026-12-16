@@ -1,4 +1,9 @@
-# Public inputs only, pinned as in flake.nix.
+# Public inputs only, pinned as in flake.nix. Unfree: the two Nsight profilers and cuda_compat, which they pull in.
+nixpkgs:
+  permitted_unfree_packages:
+    - nsight_systems
+    - nsight_compute
+    - cuda_compat
 inputs:
   nixpkgs:
     url: github:NixOS/nixpkgs/6774f7bc253789b113a4f39285dc0fa100abeacc

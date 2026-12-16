@@ -802,6 +802,53 @@ impl Qwen4ExpGpu {
         )
     }
 
+    /// One layer's routed experts over `x` (`[n, hidden]` block input) with a
+    /// given routing (`idx`, `topw`: `[n, n_active]`), through the slot cache
+    /// when `cached` (the wave path once `n * n_active` passes the slots) or
+    /// zero-copy otherwise, the walk's own `kq_moe_routed` either way. Returns
+    /// the `[n, hidden]` output. A test seam: the parity test feeds both paths
+    /// the same input, which no end-to-end walk can.
+    #[doc(hidden)]
+    pub fn routed_experts_probe(
+        &mut self,
+        li: usize,
+        x: &[f32],
+        idx: &[u32],
+        topw: &[f32],
+        cached: bool,
+    ) -> Result<Vec<f32>, GpuModelError> {
+        let (h, k) = (self.cfg.hidden, self.cfg.n_active);
+        let n = x.len() / h;
+        if n == 0
+            || n * h != x.len()
+            || idx.len() != n * k
+            || topw.len() != n * k
+            || n > self.walk_rows
+        {
+            return Err(GpuModelError::Unsupported(
+                "routed_experts_probe: shape".into(),
+            ));
+        }
+        let e = self.exec.clone();
+        e.upload_f32(x, &mut self.sc.d_bi)?;
+        e.upload_u32(idx, &mut self.sc.d_idx)?;
+        e.upload_f32(topw, &mut self.sc.d_topw)?;
+        let ExpertSeats::Kq {
+            gate,
+            up,
+            down,
+            cache,
+        } = &self.layers[li].moe.seats
+        else {
+            return Err(GpuModelError::Unsupported(
+                "routed_experts_probe: not a k-quant expert layer".into(),
+            ));
+        };
+        let cache = cache.as_deref().filter(|_| cached);
+        kq_moe_routed(&e, &self.cfg, gate, up, down, cache, &mut self.sc, n)?;
+        Ok(e.to_host_len(&self.sc.d_mix, n * h)?)
+    }
+
     /// `[moe_offload]`: seat the VRAM slot cache over the host-mapped expert
     /// planes (`gpu/moe_cache.rs`) inside `budget` bytes. Returns the number
     /// of layers seated; 0 when no layer is host-mapped, the pack lacks the
@@ -4788,12 +4835,14 @@ fn kq_moe_routed_waves(
     // block input -> int8 per 32, once for every wave
     e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;
     let ng = needs(g.ty) || needs(u.ty);
-    if ng {
-        e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
-    }
     let nd = needs(d.ty);
     e.zero_region(&mut sc.d_mix, 0, n * h)?;
     for w in 0..cc.n_waves {
+        // gate/up's activation sums share `d_ssums` with down's, which the
+        // previous wave left there: compute them again for this wave
+        if ng {
+            e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
+        }
         e.moe_wave_resolve(cc, w)?;
         e.moe_cache_fill(cc, cc.slots)?;
         e.moe_wave_mask(cc, &sc.d_idx, rows, k, w)?;
