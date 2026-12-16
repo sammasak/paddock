@@ -201,11 +201,12 @@ __global__ void pd_moe_cache_resolve_dev_kernel(
 // mask + compact: the wave's remapped routing (in-wave pairs to their slot,
 // every other pair `absent`), plus the two lists the LIST pair kernels
 // stride over - the wave's pair indices and the tokens holding at least one
-// of them - with device counts. One block: the mask is parallel, the
-// compaction a serial walk by thread 0 (rows are at most max_rows, tens of
-// thousands: tens of microseconds, 7 waves x 48 layers = well under a
-// tick's worth per prompt). Pairs of a token are adjacent in `idx`
-// (token*n_active + slot), so the token list is the run boundaries.
+// of them - with device counts. One block. The lists keep ascending order:
+// a block-wide scan over blockDim-pair windows places each in-wave pair, and
+// each token whose first in-wave pair it is (pairs of a token are adjacent
+// in `idx`, token*n_active + slot). This was a serial walk by thread 0:
+// 1.5 ms a wave at 32768 pairs, 10% of an 8-slot (32-wave) prefill on an
+// RTX 3070 (2026-12-16).
 __global__ void pd_moe_wave_mask_kernel(
     const unsigned int* __restrict__ idx, uint32_t rows, uint32_t n_active,
     const unsigned int* __restrict__ wave_of, const unsigned int* __restrict__ slot_of,
@@ -216,17 +217,54 @@ __global__ void pd_moe_wave_mask_kernel(
         const unsigned int e = idx[r];
         idx_slot[r] = (wave_of[e] == wave) ? slot_of[e] : absent;
     }
+    __shared__ unsigned int wsum_p[32], wsum_t[32];
+    __shared__ unsigned int carry_p, carry_t;
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const uint32_t nwarp = (blockDim.x + 31u) >> 5;
+    if (tid == 0) { carry_p = 0; carry_t = 0; }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        uint32_t m = 0, mr = 0, last_b = 0xFFFFFFFFu;
-        for (uint32_t r = 0; r < rows; ++r) {
-            if (idx_slot[r] == absent) continue;
-            pairs[m++] = r;
-            const uint32_t b = r / n_active;
-            if (b != last_b) { rows_list[mr++] = b; last_b = b; }
+    for (uint32_t base = 0; base < rows; base += blockDim.x) {
+        const uint32_t r = base + tid;
+        uint32_t fp = 0, ft = 0;
+        if (r < rows && idx_slot[r] != absent) {
+            fp = 1;
+            ft = 1;
+            for (uint32_t q = (r / n_active) * n_active; q < r; ++q) {
+                if (idx_slot[q] != absent) { ft = 0; break; }
+            }
         }
-        *n_pairs = m;
-        *n_rows = mr;
+        uint32_t xp = fp, xt = ft;  // warp-inclusive scans of both flags
+        #pragma unroll
+        for (uint32_t d = 1; d < 32u; d <<= 1) {
+            const uint32_t vp = __shfl_up_sync(0xffffffffu, xp, d);
+            const uint32_t vt = __shfl_up_sync(0xffffffffu, xt, d);
+            if (lane >= d) { xp += vp; xt += vt; }
+        }
+        if (lane == 31u) { wsum_p[warp] = xp; wsum_t[warp] = xt; }
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t wp = (lane < nwarp) ? wsum_p[lane] : 0u;
+            uint32_t wt = (lane < nwarp) ? wsum_t[lane] : 0u;
+            #pragma unroll
+            for (uint32_t d = 1; d < 32u; d <<= 1) {
+                const uint32_t vp = __shfl_up_sync(0xffffffffu, wp, d);
+                const uint32_t vt = __shfl_up_sync(0xffffffffu, wt, d);
+                if (lane >= d) { wp += vp; wt += vt; }
+            }
+            if (lane < nwarp) { wsum_p[lane] = wp; wsum_t[lane] = wt; }
+        }
+        __syncthreads();
+        const uint32_t before_p = carry_p + (warp ? wsum_p[warp - 1u] : 0u) + xp - fp;
+        const uint32_t before_t = carry_t + (warp ? wsum_t[warp - 1u] : 0u) + xt - ft;
+        if (fp) pairs[before_p] = r;
+        if (ft) rows_list[before_t] = r / n_active;
+        __syncthreads();
+        if (tid == 0) { carry_p += wsum_p[nwarp - 1u]; carry_t += wsum_t[nwarp - 1u]; }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *n_pairs = carry_p;
+        *n_rows = carry_t;
     }
 }
 
