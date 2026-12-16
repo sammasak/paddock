@@ -52,5 +52,6 @@ in
     "perf:gpu".exec = "${perf} gpu";
     "perf:ncu".exec = "${perf} ncu";
     "perf:lint".exec = "ruff check perf && ruff format --check --line-length 120 perf";
+    "perf:test".exec = "python3 -m unittest discover -s perf";
   };
 }

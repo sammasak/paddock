@@ -46,9 +46,11 @@ SCHEMA = "paddock-perf/1"
 say = partial(print, file=sys.stderr)
 RUNS = Path("perf/runs")
 METRICS = {
-    "server_ttft_s": ("gen_ai_server_time_to_first_token_seconds", ('origin="live"', 'prompt="fresh"')),
-    "server_tpot_s": ("gen_ai_server_time_per_output_token_seconds", ('origin="live"',)),
+    "server_ttft_s": ("gen_ai_server_time_to_first_token_seconds", {"prompt": "fresh"}),
+    "server_tpot_s": ("gen_ai_server_time_per_output_token_seconds", {}),
 }
+SAMPLE = re.compile(r"^(\w+)\{([^}]*)\} (\S+)$", re.MULTILINE)
+LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 HIGHER_IS_BETTER = {
     "decode_tok_s": True,
     "prefill_tok_s": True,
@@ -155,21 +157,25 @@ def turn(endpoint: str, model: str, prompt_tokens: int, decode_tokens: int) -> T
     )
 
 
-def metric_sample(text: str, name: str, kind: str) -> float | None:
+def metric_sample(text: str, name: str, kind: str, model: str) -> float | None:
+    """The bench's own series: live chat turns on its model; other clients' models and operations are other series."""
     metric, labels = METRICS[name]
-    inner = "[^}]*".join(re.escape(label) for label in labels)
-    found = re.search(rf"^{metric}_{kind}\{{[^}}]*{inner}[^}}]*\}} ([0-9.eE+-]+)$", text, re.MULTILINE)
-    return float(found.group(1)) if found else None
+    want = {"gen_ai_operation_name": "chat", "gen_ai_request_model": model, "origin": "live", **labels}
+    for found in SAMPLE.finditer(text):
+        if found.group(1) == f"{metric}_{kind}" and dict(LABEL.findall(found.group(2))).items() >= want.items():
+            return float(found.group(3))
+    return None
 
 
-def metrics_delta(before: str, after: str, expected: int) -> dict[str, float | None]:
+def metrics_delta(before: str, after: str, model: str, expected: int) -> dict[str, float | None]:
     out: dict[str, float | None] = {}
     for name in METRICS:
-        values = [metric_sample(t, name, k) for t in (before, after) for k in ("sum", "count")]
-        if any(v is None for v in values):
+        # A series the runner has not observed yet is absent from the first scrape: it starts at zero.
+        b_sum, b_count = (metric_sample(before, name, k, model) or 0.0 for k in ("sum", "count"))
+        a_sum, a_count = (metric_sample(after, name, k, model) for k in ("sum", "count"))
+        if a_sum is None or a_count is None:
             out[name] = None
             continue
-        b_sum, b_count, a_sum, a_count = values  # type: ignore[misc]
         count = a_count - b_count
         out[name] = (a_sum - b_sum) / count if count == expected else None
     return out
@@ -242,7 +248,7 @@ def bench(a: argparse.Namespace) -> int:
     sampler.stop.set()
     sampler.join()
     after = get_text(f"{a.endpoint}/metrics")
-    srv_delta = metrics_delta(before, after, a.runs)
+    srv_delta = metrics_delta(before, after, srv.model, a.runs)
     med = statistics.median
     prompt_tokens = int(med(t.prompt_tokens for t in turns))
     ttft = med(t.ttft_s for t in turns)
