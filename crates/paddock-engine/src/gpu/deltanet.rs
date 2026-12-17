@@ -1234,7 +1234,11 @@ impl GpuExecutor {
         debug_assert!(slots.is_none() || state_elem_off == 0);
         debug_assert!(
             slots.is_some()
-                || state_elem_off + batch * n_heads * head_dim * head_dim <= states.len()
+                || state_plane_holds(
+                    states.len(),
+                    state_elem_off + batch * n_heads * head_dim * head_dim,
+                    Self::dn_state_esz()
+                )
         );
         let (qp, _g1) = q.device_ptr(&self.stream);
         let (kp, _g2) = k.device_ptr(&self.stream);
@@ -1530,7 +1534,11 @@ impl GpuExecutor {
             .gated_delta_chunked
             .ok_or(GpuError::MissingOp("gated_delta_chunked"))?;
         let nc = n_tokens.div_ceil(64);
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= states.len());
+        debug_assert!(state_plane_holds(
+            states.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         debug_assert!(dw.len() >= nc * n_heads * 64 * head_dim);
         debug_assert!(du.len() >= nc * n_heads * 64 * head_dim);
         debug_assert!(aqk.len() >= nc * n_heads * 64 * 64);
@@ -1599,7 +1607,11 @@ impl GpuExecutor {
             .gated_delta_chunked_vb16
             .ok_or(GpuError::MissingOp("gated_delta_chunked_vb16"))?;
         let nc = n_tokens.div_ceil(64);
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= states.len());
+        debug_assert!(state_plane_holds(
+            states.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         debug_assert!(dw.len() >= nc * n_heads * 64 * head_dim);
         debug_assert!(du.len() >= nc * n_heads * 64 * head_dim);
         debug_assert!(aqk.len() >= nc * n_heads * 64 * 64);
@@ -1664,7 +1676,11 @@ impl GpuExecutor {
             .kernels
             .gated_delta_recurrent_v2
             .ok_or(GpuError::MissingOp("gated_delta_recurrent_v2"))?;
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= states.len());
+        debug_assert!(state_plane_holds(
+            states.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         let hd = n_heads * head_dim; // q/k/v/out row stride
         let (qp, _g1) = q.device_ptr(&self.stream);
         let (kp, _g2) = k.device_ptr(&self.stream);
@@ -1730,7 +1746,11 @@ impl GpuExecutor {
             .gated_delta_chunked
             .ok_or(GpuError::MissingOp("gated_delta_chunked"))?;
         let nc = n_tokens.div_ceil(64);
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= states.len());
+        debug_assert!(state_plane_holds(
+            states.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         debug_assert!(dw.len() >= nc * n_heads * 64 * head_dim);
         debug_assert!(du.len() >= nc * n_heads * 64 * head_dim);
         debug_assert!(aqk.len() >= nc * n_heads * 64 * 64);
@@ -2286,7 +2306,11 @@ impl GpuExecutor {
             .kernels
             .gated_delta_recurrent_pn
             .ok_or(GpuError::MissingOp("gated_delta_recurrent_pn"))?;
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= state.len());
+        debug_assert!(state_plane_holds(
+            state.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         debug_assert!(rn.len() >= n_tokens * n_heads * 2);
         let (qp, _g1) = q.device_ptr(&self.stream);
         let (kp, _g2) = k.device_ptr(&self.stream);
@@ -2345,7 +2369,11 @@ impl GpuExecutor {
             .ok_or(GpuError::MissingOp("gated_delta_recurrent_pn"))?;
         let (kdim, vdim) = (n_heads * head_dim, n_heads * v_dim);
         let end = row0 + n_tokens;
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= state.len());
+        debug_assert!(state_plane_holds(
+            state.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         debug_assert!(q.len() >= end * kdim && k.len() >= end * kdim && v.len() >= end * vdim);
         debug_assert!(g.len() >= end * n_heads && beta.len() >= end * n_heads);
         debug_assert!(out.len() >= end * vdim && rn.len() >= end * n_heads * 2);
@@ -2414,7 +2442,11 @@ impl GpuExecutor {
             .ok_or(GpuError::MissingOp("gated_delta_recurrent_seg"))?;
         let kdim = n_heads * head_dim;
         let end = row0 + n_tokens;
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= state.len());
+        debug_assert!(state_plane_holds(
+            state.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         debug_assert!(q.len() >= end * kdim && k.len() >= end * kdim && v.len() >= end * kdim);
         debug_assert!(g.len() >= end * n_heads && beta.len() >= end * n_heads);
         debug_assert!(out.len() >= end * kdim && gates.len() >= end * n_heads * 4);
@@ -2466,7 +2498,11 @@ impl GpuExecutor {
             .kernels
             .gated_delta_recurrent
             .ok_or(GpuError::MissingOp("gated_delta_recurrent"))?;
-        debug_assert!(state_elem_off + n_heads * head_dim * head_dim <= state.len());
+        debug_assert!(state_plane_holds(
+            state.len(),
+            state_elem_off + n_heads * head_dim * head_dim,
+            Self::dn_state_esz()
+        ));
         let (qp, _g1) = q.device_ptr(&self.stream);
         let (kp, _g2) = k.device_ptr(&self.stream);
         let (vp, _g3) = v.device_ptr(&self.stream);
@@ -3098,5 +3134,37 @@ impl GpuExecutor {
                 self.stream_ptr(),
             )
         })
+    }
+}
+
+/// Whether a state plane of `words` f32 words holds the elements up to
+/// `elem_end` at `esz` bytes per element (the kernels address the plane in
+/// elements of the state class, `GpuExecutor::dn_state_esz`).
+pub(crate) fn state_plane_holds(words: usize, elem_end: usize, esz: u64) -> bool {
+    elem_end as u64 * esz <= words as u64 * 4
+}
+
+#[cfg(test)]
+mod state_plane_tests {
+    use super::state_plane_holds;
+
+    // Qwen4-35B-A3B's GDN: 32 value heads of 128 x 128, one slot
+    const ELEMS: usize = 32 * 128 * 128;
+
+    #[test]
+    fn an_f16_plane_sized_in_words_holds_its_state() {
+        // qwen4exp sizes the plane as st_words(elems) = elems * 2 / 4
+        let words = (ELEMS * 2).div_ceil(4);
+        assert!(state_plane_holds(words, ELEMS, 2));
+        assert!(
+            state_plane_holds(2 * words, 2 * ELEMS, 2),
+            "slot 1 of a 2-slot plane"
+        );
+    }
+
+    #[test]
+    fn a_plane_one_element_short_is_refused() {
+        assert!(!state_plane_holds(ELEMS - 1, ELEMS, 4));
+        assert!(!state_plane_holds((ELEMS * 2).div_ceil(4), ELEMS + 2, 2));
     }
 }
