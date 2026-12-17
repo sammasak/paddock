@@ -316,6 +316,7 @@ pub(crate) fn hc_weights(
             down_p42,
             up_p42,
             inject: None,
+            inject_q8: None,
         });
     }
     Ok(HcW {
@@ -333,6 +334,7 @@ pub(crate) fn hc_weights(
         } else {
             None
         },
+        inject_q8: None,
     })
 }
 
@@ -353,6 +355,56 @@ fn moe_plane(
         rows,
         in_dim,
     )
+}
+
+/// A layer's W4A4 activation calibration (see [`super::Nvf4MoeCal`]), from
+/// every expert's ModelOpt `input_scale`; None when any is missing - a W4A16
+/// export, which then serves W4A16 at every width (`moe_pass`).
+fn moe_cal(
+    exec: &GpuExecutor,
+    st: &ShardedSafetensors,
+    c: &Qwen4ExpConfig,
+    pfx: &str,
+) -> Result<Option<Box<super::Nvf4MoeCal>>, GpuModelError> {
+    let scalar = |name: String| -> Option<f32> {
+        let (t, b) = st.bytes(&name)?;
+        (t.dtype == StDtype::F32 && b.len() == 4)
+            .then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .filter(|v| *v > 0.0 && v.is_finite())
+    };
+    let mut in_max = 0.0f32;
+    let (mut gs2, mut us2, mut ds2, mut mid) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for e in 0..c.n_expert {
+        let x = format!("{pfx}.mlp.experts.{e}");
+        let (Some(gi), Some(ui), Some(di)) = (
+            scalar(format!("{x}.gate_proj.input_scale")),
+            scalar(format!("{x}.up_proj.input_scale")),
+            scalar(format!("{x}.down_proj.input_scale")),
+        ) else {
+            return Ok(None);
+        };
+        let s2 = |role: &str| {
+            paddock_models::modelopt::nvfp4_view(st, &format!("{x}.{role}")).map(|v| v.scale2)
+        };
+        let (Ok(g2), Ok(u2), Ok(d2)) = (s2("gate_proj"), s2("up_proj"), s2("down_proj")) else {
+            return Ok(None);
+        };
+        in_max = in_max.max(gi).max(ui);
+        gs2.push(g2);
+        us2.push(u2);
+        ds2.push(d2 * di);
+        mid.push(1.0 / di);
+    }
+    let up =
+        |v: &[f32]| -> Result<_, GpuModelError> { exec.to_device(v).map_err(GpuModelError::from) };
+    let fold = |v: Vec<f32>| -> Vec<f32> { v.iter().map(|s| s * in_max).collect() };
+    Ok(Some(Box::new(super::Nvf4MoeCal {
+        gs_in: 1.0 / in_max,
+        gs_mid: up(&mid)?,
+        gate_s2: up(&fold(gs2))?,
+        up_s2: up(&fold(us2))?,
+        down_s2: up(&ds2)?,
+    })))
 }
 
 /// bf16 twin of a host f32 plane for the TGV lane (slot 547): built only
@@ -481,6 +533,126 @@ pub fn load_layer(
 /// this family, so it is a proven seat rather than an untested shortcut.
 /// Re-measure acceptance on this lane; if it lands materially under the GGUF
 /// head's, the native-format kernel is what buys it back.
+/// One FP8 expert's `weight_scale_inv` as f32 (NVIDIA's export ships BF16
+/// scales, Qwen's own FP8 release F32).
+fn f8bs_scale(st: &ShardedSafetensors, sn: &str) -> Result<Vec<f32>, GpuModelError> {
+    let bad = |what: &str| GpuModelError::Unsupported(format!("{sn}: {what}"));
+    let (stt, sb) = st.bytes(sn).ok_or_else(|| bad("missing"))?;
+    Ok(match stt.dtype {
+        StDtype::Bf16 => crate::gpu_model::st_load::bf16_to_f32(sb),
+        StDtype::F32 => sb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect(),
+        other => return Err(bad(&format!("{other:?}, want Bf16 or F32"))),
+    })
+}
+
+/// One routed-expert plane set of a 128x128 block-scaled FP8 checkpoint, as
+/// it ships: every expert's `[rows, in]` e4m3 bytes and its `[rows/128,
+/// in/128]` scales, concatenated in expert order (the `F8gPlane` layout).
+fn f8bs_experts_raw(
+    st: &ShardedSafetensors,
+    pfx: &str,
+    role: &str,
+    n_expert: usize,
+    rows: usize,
+    in_dim: usize,
+) -> Result<(Vec<u8>, Vec<f32>), GpuModelError> {
+    let sc_n = rows.div_ceil(128) * in_dim.div_ceil(128);
+    let mut data = Vec::with_capacity(n_expert * rows * in_dim);
+    let mut scale = Vec::with_capacity(n_expert * sc_n);
+    for e in 0..n_expert {
+        let wn = format!("{pfx}.mlp.experts.{e}.{role}.weight");
+        let bad = |what: &str| GpuModelError::Unsupported(format!("{wn}: {what}"));
+        let (wt, wb) = st.bytes(&wn).ok_or_else(|| bad("missing"))?;
+        if wt.dtype != StDtype::F8E4m3 || wt.shape != [rows, in_dim] {
+            return Err(bad(&format!(
+                "want F8E4m3 [{rows}, {in_dim}], got {:?} {:?}",
+                wt.dtype, wt.shape
+            )));
+        }
+        let sc = f8bs_scale(st, &format!("{wn}_scale_inv"))?;
+        if sc.len() != sc_n {
+            return Err(bad(&format!(
+                "scale_inv has {} entries, want {sc_n}",
+                sc.len()
+            )));
+        }
+        data.extend_from_slice(wb);
+        scale.extend(sc);
+    }
+    Ok((data, scale))
+}
+
+/// A layer's fused BF16 expert tensors - `{pfx}.mlp.experts.gate_up_proj`
+/// [E, 2ff, H] (gate rows, then up) and `down_proj` [E, H, ff] - when the
+/// checkpoint ships its experts that way.
+fn bf16_fused_experts<'a>(st: &'a ShardedSafetensors, pfx: &str) -> Option<(&'a [u8], &'a [u8])> {
+    let gu = st.bytes(&format!("{pfx}.mlp.experts.gate_up_proj"))?;
+    let dn = st.bytes(&format!("{pfx}.mlp.experts.down_proj"))?;
+    (gu.0.dtype == StDtype::Bf16 && dn.0.dtype == StDtype::Bf16).then_some((gu.1, dn.1))
+}
+
+/// BF16 rows [E][rows][in_dim] to Q8_0 blocks in the same order (d = amax /
+/// 127, qs = round(x / d) - ggml's quantize). `split`: emit rows [0, split)
+/// and [split, rows) of each expert as two planes (gate | up).
+fn bf16_fused_to_q8(
+    raw: &[u8],
+    n_expert: usize,
+    rows: usize,
+    in_dim: usize,
+    split: Option<usize>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), GpuModelError> {
+    const QK: usize = 32;
+    if !in_dim.is_multiple_of(QK) || raw.len() != n_expert * rows * in_dim * 2 {
+        return Err(GpuModelError::Unsupported(format!(
+            "fused bf16 experts: {} bytes, want [{n_expert}, {rows}, {in_dim}] (in_dim % 32)",
+            raw.len()
+        )));
+    }
+    let row_q8 = |e: usize, o: usize, out: &mut Vec<u8>| {
+        let base = (e * rows + o) * in_dim * 2;
+        for b in 0..in_dim / QK {
+            let mut v = [0f32; QK];
+            let mut amax = 0f32;
+            for (j, v) in v.iter_mut().enumerate() {
+                let i = base + (b * QK + j) * 2;
+                *v = half::bf16::from_le_bytes([raw[i], raw[i + 1]]).to_f32();
+                amax = amax.max(v.abs());
+            }
+            let d = amax / 127.0;
+            out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            for v in v {
+                out.push(((v * inv).round().clamp(-127.0, 127.0) as i8) as u8);
+            }
+        }
+    };
+    let cut = split.unwrap_or(rows);
+    let mut a = Vec::with_capacity(n_expert * cut * in_dim / QK * 34);
+    let mut b = split.map(|_| Vec::with_capacity(n_expert * (rows - cut) * in_dim / QK * 34));
+    for e in 0..n_expert {
+        for o in 0..cut {
+            row_q8(e, o, &mut a);
+        }
+        if let Some(b) = b.as_mut() {
+            for o in cut..rows {
+                row_q8(e, o, b);
+            }
+        }
+    }
+    Ok((a, b))
+}
+
+/// Dev switch `PADDOCK_Q4X_F8_AS_Q8=1`: transcode a 128x128 FP8 checkpoint's
+/// experts to the Q8_0 seat instead of serving them as they ship (A/B).
+fn f8g_pinned_off() -> bool {
+    paddock_models::dev_var_os!("PADDOCK_Q4X_F8_AS_Q8").is_some()
+}
+
 fn f8bs_experts_to_q8(
     st: &ShardedSafetensors,
     pfx: &str,
@@ -509,11 +681,7 @@ fn f8bs_experts_to_q8(
                 wt.dtype, wt.shape
             )));
         }
-        let (stt, sb) = st.bytes(&sn).ok_or_else(|| bad("missing scale_inv"))?;
-        if stt.dtype != StDtype::Bf16 {
-            return Err(bad(&format!("scale_inv is {:?}, want Bf16", stt.dtype)));
-        }
-        let sc = crate::gpu_model::st_load::bf16_to_f32(sb);
+        let sc = f8bs_scale(st, &sn)?;
         if sc.len() != rows.div_ceil(BS) * sc_cols {
             return Err(bad(&format!(
                 "scale_inv has {} entries, want {}",
@@ -589,6 +757,12 @@ pub fn load_mtp_st(
         // One statistic over the whole 4-stream row (hc_width), ungrouped -
         // the same reading the GGUF head takes
         hnorm: f32_dt_1p(
+            exec,
+            st,
+            "mtp.pre_fc_norm_hidden.weight",
+            vec![c.hc_width()],
+        )?,
+        hnorm_raw: f32_dt(
             exec,
             st,
             "mtp.pre_fc_norm_hidden.weight",
@@ -754,7 +928,38 @@ pub fn load_layer_named(
     let e0_dtype = st
         .bytes(&format!("{p}.mlp.experts.0.gate_proj.weight"))
         .map(|(t, _)| t.dtype);
-    let seats = if e0_dtype == Some(StDtype::F8E4m3) {
+    let seats = if e0_dtype == Some(StDtype::F8E4m3) && exec.has_f8g_moe() && !f8g_pinned_off() {
+        // 128x128 block-scaled FP8 served as it ships (slots 1056-1058)
+        let f8 = |role: &str, rows: usize, in_dim: usize| -> Result<_, GpuModelError> {
+            let (data, scale) = f8bs_experts_raw(st, p, role, c.n_expert, rows, in_dim)?;
+            exec.upload_f8g_plane(&data, &scale, c.n_expert, rows, in_dim)
+                .map_err(GpuModelError::from)
+        };
+        super::ExpertSeats::F8g {
+            gate: f8("gate_proj", c.moe_ff, h)?,
+            up: f8("up_proj", c.moe_ff, h)?,
+            down: f8("down_proj", h, c.moe_ff)?,
+        }
+    } else if let Some(raw) = bf16_fused_experts(st, p) {
+        // fused BF16 experts (`experts.gate_up_proj` / `down_proj`, the
+        // transformers layout) - what the NVFP4 exports keep for the MTP
+        // head's block - transcoded to the Q8_0 seat
+        let (gu, dn) = raw;
+        let q8 = |v: Vec<u8>, rows: usize, in_dim: usize| {
+            exec.repack_q8_blocks(&v, vec![in_dim, rows, c.n_expert])
+                .map_err(GpuModelError::from)
+        };
+        let (g, u) = bf16_fused_to_q8(gu, c.n_expert, 2 * c.moe_ff, h, Some(c.moe_ff))?;
+        super::ExpertSeats::Q8 {
+            gate: q8(g, c.moe_ff, h)?,
+            up: q8(u.unwrap_or_default(), c.moe_ff, h)?,
+            down: q8(
+                bf16_fused_to_q8(dn, c.n_expert, h, c.moe_ff, None)?.0,
+                h,
+                c.moe_ff,
+            )?,
+        }
+    } else if e0_dtype == Some(StDtype::F8E4m3) {
         // 128x128 block-scaled FP8 -> the Q8_0 expert seat (see
         // `f8bs_experts_to_q8` for the transcode and why it is one)
         let q8 = |role: &str, rows: usize, in_dim: usize| {
@@ -773,7 +978,23 @@ pub fn load_layer_named(
             moe_plane(exec, st, c, p, "up_proj", c.moe_ff, h)?,
             moe_plane(exec, st, c, p, "down_proj", h, c.moe_ff)?,
         );
-        super::ExpertSeats::Nvf4 { gate, up, down }
+        let cal = moe_cal(exec, st, c, p)?;
+        if p.ends_with(".layers.0") {
+            eprintln!(
+                "[q4x-nvf4] {p}.. experts: {}",
+                if cal.is_some() {
+                    "W4A4 against the checkpoint's static input_scales (prompt walks), W4A16 below"
+                } else {
+                    "declared W4A16 (no input_scale) - W4A16 at every width"
+                }
+            );
+        }
+        super::ExpertSeats::Nvf4 {
+            gate,
+            up,
+            down,
+            cal,
+        }
     };
     let moe = MoeW {
         // the shared expert's scalar gate rides as row n_expert

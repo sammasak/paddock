@@ -1,21 +1,28 @@
-# Paddock 0.1.22
+# Paddock 0.1.25
 
-Two new models for agents. Thinking Machines' Inkling 2 Mini is a 26B mixture-of-experts that reads pictures and lets you choose how long it thinks, and Ricursive's Ripple 65B Preview is a dense coding model that speeds itself up with its own draft model. This release also fixes a race in the 8-bit activation path on Blackwell GPUs.
+Qwen 4 on the Mac, and steadier Qwen 4 everywhere. The Mac app can now download and run Qwen 4 with pictures, and on NVIDIA GPUs a Qwen 4 prompt reads the same alone or batched, reads very long prompts faster, and keeps a smaller recurrent state.
 
 Builds for Windows x64, Linux x64 and the DGX Spark, on NVIDIA GPUs with driver 580 or newer. The macOS pre-release is built from the same commit.
 
 ## New
 
-- **Inkling 2 Mini** from Thinking Machines, 26.4B with 5.4B active, served from the official NVFP4 and MXFP8 release. It's built for agents, tool use and coding, calls several tools at once, and reads pictures and screenshots at their own resolution, one token for every 40 x 40 pixel cell. Pick its thinking effort from minimal to max, or cap its thinking with `thinking.budget_tokens` on Messages or `reasoning.max_tokens` on chat completions and Responses, so Claude Code's extended thinking works with it. Its own draft model speeds up single chats, and a conversation's earlier turns come from the prompt cache. On the DGX Spark a single reply runs at about 39 tokens/s, a 3.2K-token prompt gets its first token in about 1 s, and the full 256K window is the default.
-- **Ripple 65B Preview** from Ricursive, a dense 65B coding model for terminal work and long multi-step tasks, served from Ricursive's NVFP4 release with its DFlash2 draft model on by default. On the DGX Spark one reply runs at about 24 tokens/s, against about 4 without the draft model, and four at once at about 51 tokens/s in total. It needs about 65 GB, so a DGX Spark or a 96 GB RTX PRO Blackwell card.
+- Qwen 4 35B-A3B in the Mac catalog, from mlx-community's 4-bit MLX build, with its own picture tower. It runs natively on Metal, reads pictures, reuses the prompt cache for picture conversations, and serves four 32K conversations by default.
+
+## Improved
+
+- Qwen 4 keeps its recurrent state in 16-bit. Its checkpoints are half the size, and on the DGX Spark 32 replies at once run at about 12.7 tokens/s each instead of 11.7, with perplexity unchanged.
+- Qwen 4 reads very long prompts faster. On the DGX Spark a cold 756K-token prompt now takes about 208 s instead of 298 s, with identical output.
 
 ## Fixed
 
-- On Blackwell GPUs, the 8-bit activation path could read part of its input before the step before it had finished writing it, once a pass reached 96 or more rows on a wide layer, so some rows were computed from stale data. It turned up while bringing up Ripple's draft model, and it's fixed for every model that uses that path.
+- A Qwen 4 or Qwen 3.8 Flash-Next prompt could read slightly differently depending on what else was being read beside it, how it was split into chunks, or whether it resumed from the prompt cache. Every prompt now gives the same result in all of those cases, and its perplexity on long prompts improved a little as a side effect.
 
 ## Known issues
 
-- Ripple 65B Preview, Inkling 2 Mini, Flint, Unlimited-OCR 2, Nemotron 3.5 Transcribe, Super VL, Parse, Embed, Rerank and ASR Streaming, and Gemma 4 12B, run on NVIDIA GPUs only for now. Flint needs Ada or newer. Ripple, Inkling, Transcribe and Super VL need an RTX 50-series or RTX PRO Blackwell card or the DGX Spark, and don't run on the B200 yet.
+- Kolibri 1.1, Faces, Ripple 65B Preview, Inkling 2 Mini, Flint, Unlimited-OCR 2, Nemotron 3.5 Transcribe, Super VL, Parse, Embed, Rerank and ASR Streaming, and Gemma 4 12B, run on NVIDIA GPUs only for now. Qwen 4's official FP8 build and Flint need Ada or newer. Ripple, Inkling, Transcribe and Super VL need an RTX 50-series or RTX PRO Blackwell card or the DGX Spark, and don't run on the B200 yet.
+- Qwen 4 reads its 22 GB n-gram embedding from the file on every token, so keep its weights on fast local storage, not a network mount. Video input isn't served yet.
+- On the Mac, Qwen 4 has no draft layer and no video input, and its text matches the reference on 7 of 8 test prompts so far.
+- Each Faces recognizer makes its own kind of embedding, so a gallery enrolled under one recognizer has to be enrolled again after switching to another; until then it answers `collection_model_mismatch`.
 - Inkling 2 Mini still reasons at its lowest thinking effort, and in long reasoning it can get stuck re-checking its own work, so set output and turn limits. Prompts with pictures don't use its prompt cache yet.
 - Ripple 65B Preview is text only.
 - On the Mac, Whisper still fails clips shorter than about 3 s. The fix in 0.1.21 hasn't reached Metal yet.
