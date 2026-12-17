@@ -456,6 +456,12 @@ fn moe_gu_swiglu_matches_host_dequant() {
     let Some(exec) = exec_with_family() else {
         return;
     };
+    // NVFP4 experts only; a pack built without PD_BS_HOST (sm_86) has no such
+    // kernel and refuses NVFP4 at load, so there is nothing to gate
+    if !exec.has_q4x_moe_gu_swiglu() {
+        eprintln!("skip: the pack has no q4x_moe_gu_swiglu (built without PD_BS_HOST)");
+        return;
+    }
     // the real MoE shape, trimmed in expert count: in_dim = hidden 2560,
     // ff = moe_ff 640, k = 10 picks
     let (n_expert, ff, in_dim, k, batch) = (8usize, 640usize, 2560usize, 4usize, 3usize);

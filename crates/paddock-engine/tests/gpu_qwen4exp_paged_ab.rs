@@ -13,7 +13,8 @@
 //! lines when the builds compute the same bits - how paging the live KV was
 //! checked against the dense strips it replaced (the paged kernels are
 //! bit-identical twins). Heavy: `QWEN38FN_GGUF=<first shard>`;
-//! `QWEN38FN_MOE_DEVICE=1` on a unified-memory box.
+//! `QWEN38FN_MOE_DEVICE=1` on a unified-memory box; `Q4X_AB_CTX` sizes the
+//! batch walks' context (default 32768; 3328 on an 8 GB card).
 
 mod common;
 
@@ -61,7 +62,14 @@ fn gguf_batch_walks_dump() {
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
     common::qwen4exp_exact_kv();
-    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 32768, 4).expect("load gguf");
+    // 4 x 32K does not fit an 8 GB card (qwen4exp refuses a short pool), so
+    // `Q4X_AB_CTX=3328 PADDOCK_KV_STATE_CKPTS=2` sizes it there; below 9200
+    // the 9000-token chunked flow is left out (set both arms of an A/B alike)
+    let ctx = std::env::var("Q4X_AB_CTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32768);
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, ctx, 4).expect("load gguf");
     let headroom = exec.vram_headroom().unwrap_or(0);
     m.enable_moe_cache(headroom.saturating_sub(512 << 20))
         .expect("cache");
@@ -194,41 +202,45 @@ fn gguf_batch_walks_dump() {
             }
         }
     };
-    let f = prompt(
-        &tok,
-        "A cartographer's diary: every evening she redrew the coastline from the soundings the \
-         fishermen brought back, and every morning the tide had moved it again. ",
-        9000,
-    );
-    let l = chunked(&mut m, 1, f.clone());
-    line("chunked turn1 slot 1", &l);
-    let mut hist1 = f.clone();
-    let mut t = argmax(&l) as u32;
-    for step in 0..40 {
-        hist1.push(t);
-        let d = m.decode_step_batch(&[(1, t)]).expect("decode");
-        line(&format!("chunked reply step {step}"), &d[0]);
-        t = argmax(&d[0]) as u32;
-    }
-    m.release_inactive_slots(&[true, false, true, true]);
-    let mut t2 = hist1.clone();
-    t2.extend(&msg);
-    let l = chunked(&mut m, 1, t2);
-    let reused = m.take_prefill_reused(1);
-    line(&format!("chunked turn2 slot 1 at {reused}"), &l);
-    // the served multi-turn shape: the re-rendered history diverges inside
-    // the prompt's last page, so the next turn resumes at one of the two
-    // in-walk cuts the chunked walk's finishing span took (8976, 8992)
-    for (keep, slot) in [(8998usize, 1usize), (8985, 1)] {
-        m.release_inactive_slots(&[true, false, true, true]);
-        let mut t3 = f[..keep].to_vec();
-        t3.extend(&msg);
-        let l = chunked(&mut m, slot, t3);
-        let reused = m.take_prefill_reused(slot);
-        line(
-            &format!("chunked in-walk resume slot {slot} at {reused}"),
-            &l,
+    if ctx < 9200 {
+        eprintln!("Q4X_AB_CTX {ctx}: the 9000-token chunked flow is left out");
+    } else {
+        let f = prompt(
+            &tok,
+            "A cartographer's diary: every evening she redrew the coastline from the soundings the \
+             fishermen brought back, and every morning the tide had moved it again. ",
+            9000,
         );
+        let l = chunked(&mut m, 1, f.clone());
+        line("chunked turn1 slot 1", &l);
+        let mut hist1 = f.clone();
+        let mut t = argmax(&l) as u32;
+        for step in 0..40 {
+            hist1.push(t);
+            let d = m.decode_step_batch(&[(1, t)]).expect("decode");
+            line(&format!("chunked reply step {step}"), &d[0]);
+            t = argmax(&d[0]) as u32;
+        }
+        m.release_inactive_slots(&[true, false, true, true]);
+        let mut t2 = hist1.clone();
+        t2.extend(&msg);
+        let l = chunked(&mut m, 1, t2);
+        let reused = m.take_prefill_reused(1);
+        line(&format!("chunked turn2 slot 1 at {reused}"), &l);
+        // the served multi-turn shape: the re-rendered history diverges inside
+        // the prompt's last page, so the next turn resumes at one of the two
+        // in-walk cuts the chunked walk's finishing span took (8976, 8992)
+        for (keep, slot) in [(8998usize, 1usize), (8985, 1)] {
+            m.release_inactive_slots(&[true, false, true, true]);
+            let mut t3 = f[..keep].to_vec();
+            t3.extend(&msg);
+            let l = chunked(&mut m, slot, t3);
+            let reused = m.take_prefill_reused(slot);
+            line(
+                &format!("chunked in-walk resume slot {slot} at {reused}"),
+                &l,
+            );
+        }
     }
     let dest = std::env::var("Q4X_AB_OUT").unwrap_or_else(|_| "q4x_ab.txt".into());
     std::fs::write(&dest, &out).expect("write dump");
