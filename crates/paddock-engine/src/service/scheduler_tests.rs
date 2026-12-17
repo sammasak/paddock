@@ -153,8 +153,12 @@ struct Recorder {
     decodes: usize,
     inject_at: usize,
     inject: Option<(std::sync::mpsc::Sender<GenRequest>, GenRequest)>,
+    admission_blocks: Option<usize>,
 }
 impl Generator for Recorder {
+    fn pool_admission_blocks(&self) -> Option<usize> {
+        self.admission_blocks
+    }
     fn reset(&mut self) {}
     fn vocab(&self) -> usize {
         2
@@ -233,6 +237,7 @@ fn a_live_request_takes_a_background_slot_and_the_batch_still_finishes() {
         decodes: 0,
         inject_at: 5,
         inject: Some((send.clone(), live)),
+        admission_blocks: None,
     };
     drop(send);
     run_batched(
@@ -279,6 +284,131 @@ fn a_live_request_takes_a_background_slot_and_the_batch_still_finishes() {
     for (rx, want) in [(&mut rx_a, 40), (&mut rx_b, 40), (&mut rx_live, 3)] {
         assert_eq!(outcome(rx), (want, true));
     }
+}
+
+/// How a background request ended: `Some(Ok(tokens))` done, `Some(Err(()))`
+/// refused with an error, `None` neither (stranded).
+fn ended(rx: &mut tokio::sync::mpsc::UnboundedReceiver<TokenEvent>) -> Option<Result<usize, ()>> {
+    let mut tokens = 0;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TokenEvent::Token { .. } => tokens += 1,
+            TokenEvent::Done(..) => return Some(Ok(tokens)),
+            TokenEvent::Error(_) => return Some(Err(())),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `run_batched` at one slot (max_batch 1, as asus serves) on its own thread:
+/// a sequence stranded in the engine fails the test after 10 s instead of
+/// hanging it.
+fn serve_one_slot(mut g: Recorder, requests: std::sync::mpsc::Receiver<GenRequest>) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        run_batched(
+            &mut g,
+            &requests,
+            1,
+            2,
+            &Arc::new(EngineMetrics::default()),
+            &ShutdownCtl::new(),
+            None,
+        );
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the engine was still running after 10 s");
+}
+
+/// One background request (40 tokens) in the only slot; a live request takes
+/// the slot at its 5th decode step and finishes. `admission_blocks` is what
+/// the pool reports for admission (None: no budget pool). `late` is sent
+/// 800 ms in, long after the engine went quiet.
+fn yield_at_one_slot(
+    admission_blocks: Option<usize>,
+    late: Option<GenRequest>,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<TokenEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<TokenEvent>,
+) {
+    let (send, requests) = std::sync::mpsc::channel();
+    let (bg, rx_bg) = request(vec![3; 8], 40, true);
+    let (live, rx_live) = request(vec![7; 5], 3, false);
+    send.send(bg).unwrap();
+    let g = Recorder {
+        log: Vec::new(),
+        decodes: 0,
+        inject_at: 5,
+        inject: Some((send.clone(), live)),
+        admission_blocks,
+    };
+    let sender = late.map(|req| {
+        let later = send.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            later.send(req).unwrap();
+        })
+    });
+    drop(send);
+    serve_one_slot(g, requests);
+    if let Some(s) = sender {
+        s.join().unwrap();
+    }
+    (rx_bg, rx_live)
+}
+
+/// After the live request is done the yielded background request must run to
+/// its end (or be refused). The loop top counts `active` before the resume
+/// seats the yielded slot again, so the engine waits for traffic with it
+/// seated and never decodes it; here the queue then closes and it is left
+/// unfinished. Found live on asus (qual-1217 step 7: `in_flight 1, running 0`).
+#[test]
+fn a_yielded_background_request_resumes_when_the_only_slot_frees() {
+    let (mut rx_bg, mut rx_live) = yield_at_one_slot(None, None);
+    assert_eq!(outcome(&mut rx_live), (3, true));
+    assert_eq!(
+        ended(&mut rx_bg),
+        Some(Ok(40)),
+        "the yielded background request never resumed"
+    );
+}
+
+/// A live request that arrives while the resumed background request sits in
+/// the only slot must be served. It was dropped instead (no token, no finish,
+/// no error) and the API answered `length` with 0 completion tokens to every
+/// live request until the batch client hung up (qual-1217 step 7).
+#[test]
+fn a_preempted_batch_request_at_one_slot_resumes_and_later_live_requests_get_tokens() {
+    let (late, mut rx_late) = request(vec![9; 5], 3, false);
+    let (mut rx_bg, mut rx_live) = yield_at_one_slot(None, Some(late));
+    assert_eq!(outcome(&mut rx_live), (3, true));
+    assert_eq!(
+        outcome(&mut rx_late),
+        (3, true),
+        "the later live request was dropped without a token, a finish or an error"
+    );
+    assert!(
+        matches!(ended(&mut rx_bg), Some(Ok(40) | Err(()))),
+        "the background request neither finished nor was refused"
+    );
+}
+
+/// The pool path: the pool reports exactly the admission watermark, so the
+/// yielded request's recompute never `fits`. It must still end, finished or
+/// refused with an error, and the later live request must get its tokens.
+#[test]
+fn a_yielded_batch_request_the_pool_cannot_readmit_is_refused_not_stranded() {
+    let (late, mut rx_late) = request(vec![9; 5], 3, false);
+    let (mut rx_bg, mut rx_live) = yield_at_one_slot(Some(POOL_WATERMARK_BLOCKS), Some(late));
+    assert_eq!(outcome(&mut rx_live), (3, true));
+    assert_eq!(outcome(&mut rx_late), (3, true));
+    assert!(
+        matches!(ended(&mut rx_bg), Some(Ok(40) | Err(()))),
+        "the background request neither finished nor was refused"
+    );
 }
 
 #[test]
