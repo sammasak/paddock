@@ -3410,12 +3410,19 @@ fn run_batched(
         // while a live request does). Each needs room for its
         // recompute prefill (history[0..pos]); gate on the same watermark and a
         // free slot, else leave it queued and retry as completions free blocks.
+        // With no slot occupied there are no completions to wait for: the
+        // watermark (growth room for in-flight sequences) protects nobody, and
+        // a sequence that does not fit even without it never will, so it is
+        // refused (retryable) instead of held forever.
+        let mut resumed = 0;
         while let Some(i) = admission::next_resume(&preempted, rx) {
             let need = preempted[i]
                 .prompt
                 .len()
                 .div_ceil(crate::kv_pool::BLOCK_TOKENS);
-            let fits = admit_budget.is_none_or(|b| need + POOL_WATERMARK_BLOCKS <= b);
+            let alone = slots.iter().all(Option::is_none);
+            let margin = if alone { 0 } else { POOL_WATERMARK_BLOCKS };
+            let fits = admit_budget.is_none_or(|b| need + margin <= b);
             let free = slots.iter().position(Option::is_none);
             match (fits, free) {
                 (true, Some(k)) => {
@@ -3425,13 +3432,24 @@ fn run_batched(
                     let slot = preempted.remove(i);
                     generator.set_slot_background(k, slot.background);
                     slots[k] = Some(slot);
+                    resumed += 1;
                     if pool_stats {
                         tracing::warn!("pool: RESUMED preempted seq into slot {k} ({need} blocks)");
                     }
                 }
+                (false, Some(_)) if alone => {
+                    let slot = preempted.remove(i);
+                    let _ = slot.events.send(TokenEvent::Error(EngineError::overloaded(
+                        "the KV pool cannot hold this preempted request's recompute; retry",
+                    )));
+                }
                 _ => break,
             }
         }
+        // `active` was counted before the resume: without what it seated, the
+        // engine waits for traffic with a resumed sequence in its slot (never
+        // decoding it) and drops the next request `admit` finds no slot for.
+        let active = active + resumed;
         let mut admitted_now: u32 = 0;
         if active == 0
             && let Some(req) = mm_pending.take()
