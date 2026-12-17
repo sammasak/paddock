@@ -112,7 +112,12 @@ upstream = "never"
 name = "S"
 branch = "pool/cli-08d03546f2b7ede8"
 base = "L3"
+# generator.rs/service.rs: serial_only (61989b0); qwen4exp forward.rs/load_gguf.rs: callers of the typed moe_offload backing (9564b7c)
 paths = [
+  "crates/paddock-engine/src/generator.rs",
+  "crates/paddock-engine/src/service.rs",
+  "crates/paddock-engine/src/gpu_model/qwen4exp/forward.rs",
+  "crates/paddock-engine/src/gpu_model/qwen4exp/load_gguf.rs",
   "crates/paddock-engine/src/gpu/moe_disk.rs",
   "crates/paddock-engine/src/gpu/expert_store.rs",
   "crates/paddock-engine/src/gpu/moe_backing.rs",
