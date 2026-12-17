@@ -12,7 +12,7 @@ catch-up plan: sammasak/paddock#65. `fork/layers` is the machine-readable form o
 | L0 | `upstream/main-mirror` | truespar `main` | Upstream, fast-forward only | Nothing of ours | Any commit of ours |
 | L1 | `upstream/nix` | L0 | Nix flake and packages (#44), the fork PR review rubric (#67) | `flake.*`, `nix/*`, the README's Nix section, `.gitignore`, `.github/REVIEW_RUBRIC.md` | Engine code, dev shell, host config |
 | L2 | `upstream/devenv-v2` | L1 | Dev shell (#59) and the stack's own tooling | `devenv.*`, its README paragraph and flake source filter, `fork/*`, `docs/fork/*` | perf tooling (L2b), code |
-| L2b | `stack/2b-perf` | L2 | `perf:*` bench, compare and profiles | `perf/*` (its own devenv module `perf/devenv.nix`), one import line in `devenv.nix` | Engine changes, bench records |
+| L2b | `stack/2b-perf` | L2 | `perf:*` bench, compare and profiles | `perf/*` (its own devenv module `perf/devenv.nix`), one import line in `devenv.nix`, the Nsight unfree permits in `devenv.yaml` | Engine changes, bench records |
 | L3 | `stack/3-fixes` | L2b | Small engine fixes, each an upstream candidate | Surgical edits under `crates/*`, `packs/cuda/src/moe/offload.cuh`, with their tests | Features, config, docs |
 | L4 | `stack/4-serving` | L3 | Serving: TTFT metrics, shared checkpoints, over-window refusals, `[prefix_resume]`, slot-cache planning | The paths listed for L4 in `fork/layers` | Model-family internals (L5), SSD (S) |
 | L5 | `stack/5-hostkv` | L4 | Qwen 4 host K/V planes under `[kv_offload]`, the `[moe_offload] slot_cache` key | `qwen4exp/*`, `gpu/qwen4exp.rs`, `kv_plan.rs`, `tests/gpu_qwen4exp_*`, runner `config.rs` | Host constants (they become config keys) |

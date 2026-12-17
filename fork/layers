@@ -37,7 +37,8 @@ upstream = "hold"
 name = "L2b"
 branch = "stack/2b-perf"
 base = "L2"
-paths = ["perf/*", "devenv.nix", ".gitignore"]
+# perf/devenv.nix is imported by one line in devenv.nix; devenv.yaml permits the unfree Nsight profilers
+paths = ["perf/*", "devenv.nix", "devenv.yaml", ".gitignore"]
 budget = { files = 6, lines = 1200 }
 class = "local"
 upstream = "never"

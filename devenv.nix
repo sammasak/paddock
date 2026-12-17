@@ -50,7 +50,8 @@ in
     "paddock:studio".exec = "cd studio && npm ci && npm run build && npm test";
     "paddock:pack".exec = "nix build .#paddock-cuda-pack";
     # The fork's layer stack (docs/fork/STACK.md): FORK_LAYER names one layer, else every layer is checked.
-    "fork:check-layer".exec = ''${pkgs.python3}/bin/python3 -I fork/check_layer.py "''${FORK_LAYER:-all}"'';
+    "fork:check-layer".exec =
+      ''${pkgs.python3}/bin/python3 -I fork/check_layer.py "''${FORK_LAYER:-all}"'';
     "fork:lint".exec =
       "${pkgs.ruff}/bin/ruff check fork && ${pkgs.ruff}/bin/ruff format --check --line-length 120 fork";
     "fork:test".exec = "${pkgs.python3}/bin/python3 -m unittest discover -s fork";
