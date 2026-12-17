@@ -43,11 +43,6 @@ pub(crate) fn host_memory_limit_from() -> Option<(u64, String)> {
     )
 }
 
-/// [`host_memory_limit_from`] without the source.
-pub(crate) fn host_memory_limit() -> Option<u64> {
-    host_memory_limit_from().map(|(b, _)| b)
-}
-
 /// The machine's memory (`MemTotal`), where `/proc/meminfo` says it.
 fn mem_total() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;

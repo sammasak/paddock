@@ -64,6 +64,18 @@ fn ab_kv_class() {
     }
 }
 
+/// `Q4X_AB_VRAM_BUDGET_MIB`: the runner's `vram_budget` for this load. The
+/// default utilization grants an 8 GiB card 0.4 GiB less than the served
+/// 7500 MiB, too little for the device arm's 1 x 32768 pool.
+fn ab_vram_budget(exec: &paddock_engine::gpu::GpuExecutor) {
+    if let Some(mib) = std::env::var("Q4X_AB_VRAM_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        exec.set_vram_budget(mib << 20);
+    }
+}
+
 /// Print where this load put K and V (`kv planes: host|device pool_blocks N
 /// ckpt_index M`, outside the hash dump) and fail when that is not the mode
 /// asked for: host with `PADDOCK_KV_TIER_RAM_GB`, the card without - so an
@@ -334,6 +346,7 @@ fn gguf_served_shape_dump() {
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
     ab_kv_class();
+    ab_vram_budget(&exec);
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 32768, 1).expect("load gguf");
     kv_mode_proof(&m);
     ab_moe_cache(&exec, &mut m);
