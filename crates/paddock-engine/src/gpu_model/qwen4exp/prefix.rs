@@ -41,6 +41,7 @@ use crate::gpu::{GpuError, GpuExecutor};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
 use crate::kv_pool::BlockId;
+use crate::paged_radix::PagedRadix;
 use paddock_models::qwen4exp::{Qwen4ExpBlock, Qwen4ExpConfig};
 
 use super::pages::KvPages;
@@ -278,6 +279,17 @@ struct Origin {
     pos: usize,
     idx: u32,
     stamp: u64,
+}
+
+/// Mark the walk origin an in-walk cut just recorded as used, after the cut:
+/// filed before the cuts, it was their stalest, and the reply's rolling
+/// checkpoint stole it first, sending an exact re-send cold (an 80776-token
+/// repeat re-prefilled 445 s). The cuts now go before it, and while any of
+/// them or the origin stands, the re-send still starts at the origin.
+fn hold_origin(radix: &mut PagedRadix, tokens: &[u32], from: Option<Origin>) {
+    if let Some(o) = from {
+        radix.resume_state_at(tokens, o.pos);
+    }
 }
 
 /// The slot's carried state, which a checkpoint snapshots and restores.
@@ -764,6 +776,7 @@ impl PrefixCache {
             return false;
         };
         if radix.attach_state_at(tokens, cut, idx) {
+            hold_origin(radix, tokens, src.and_then(|s| s.from));
             if let Some(s) = self.src.get_mut(idx as usize) {
                 *s = src;
             }
@@ -844,5 +857,99 @@ impl PrefixCache {
 
     fn run_descs(&mut self, exec: &GpuExecutor, descs: &[u64]) -> Result<(), GpuModelError> {
         run_descs(exec, &mut self.descs, self.max_descs, descs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv_pool::{BlockTable, KvPool};
+
+    const PAGES_PER_CKPT: usize = 380;
+
+    fn back(table: &mut BlockTable, radix: &mut PagedRadix, pool: &mut KvPool, upto: usize) {
+        while table.ensure(upto - 1, pool).is_err() {
+            let want = pool.free_blocks() + 1;
+            assert!(
+                radix.make_room(pool, want, 0),
+                "the pool backs full context"
+            );
+        }
+    }
+
+    /// The 16 Dec 80776-token repeat, in a pool one turn fills: the last
+    /// 4096-row piece files its origin and three cuts, then 128 reply tokens
+    /// roll their checkpoint, stealing under pressure. The origin must stand.
+    #[test]
+    fn the_reply_checkpoint_steals_a_cut_before_the_walk_origin() {
+        let n = 80_776;
+        let prompt: Vec<u32> = (0..n as u32).collect();
+        let mut pool = KvPool::with_blocks(7_000);
+        let mut radix = PagedRadix::new();
+        radix.set_state_paged(7_000 / PAGES_PER_CKPT as u32, PAGES_PER_CKPT);
+        let mut table = BlockTable::new();
+        let from = n / 4096 * 4096;
+        back(&mut table, &mut radix, &mut pool, from);
+        let cuts = ckpt_cuts(n);
+        assert_eq!((from, cuts), (77_824, [80_512, 80_752, 80_768]));
+        let reserved: Vec<(usize, u32)> = cuts
+            .iter()
+            .map(|&c| {
+                (
+                    c,
+                    radix
+                        .reserve_state_slot_with_pool(&mut pool)
+                        .expect("a cut"),
+                )
+            })
+            .collect();
+        radix.insert_for(
+            0,
+            &prompt[..from],
+            &table.blocks()[..from / BLOCK_TOKENS],
+            &mut pool,
+        );
+        let idx = radix
+            .attach_state_with_pool(&prompt, from, &mut pool)
+            .expect("the origin");
+        let origin = Origin {
+            pos: from,
+            idx,
+            stamp: 1,
+        };
+        back(&mut table, &mut radix, &mut pool, n);
+        let full = n / BLOCK_TOKENS;
+        radix.insert_for(
+            0,
+            &prompt[..full * BLOCK_TOKENS],
+            &table.blocks()[..full],
+            &mut pool,
+        );
+        for (c, i) in reserved {
+            assert!(radix.attach_state_at(&prompt, c, i));
+            hold_origin(&mut radix, &prompt, Some(origin));
+        }
+        let mut seq = prompt.clone();
+        let mut rolling: Option<(usize, u32)> = None;
+        for t in 0..128 {
+            back(&mut table, &mut radix, &mut pool, seq.len() + 1);
+            seq.push(1 << 30 | t);
+            if !seq.len().is_multiple_of(BLOCK_TOKENS) {
+                continue;
+            }
+            let full = seq.len() / BLOCK_TOKENS;
+            radix.insert_for(0, &seq, &table.blocks()[..full], &mut pool);
+            let Some(i) = radix.attach_state_with_pool(&seq, seq.len(), &mut pool) else {
+                continue;
+            };
+            if let Some((c, old)) = rolling.replace((seq.len(), i))
+                && radix.detach_state_if(&seq, c, old)
+            {
+                radix.recycle_state(old);
+                radix.reclaim(&mut pool);
+            }
+        }
+        assert!(radix.state_stats().1 > 0, "the reply stole under pressure");
+        assert_eq!(radix.resume_state_at(&prompt, from), Some(idx));
     }
 }
