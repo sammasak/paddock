@@ -56,6 +56,8 @@ upstream = "candidate"
 name = "L4"
 branch = "stack/4-serving"
 base = "L3"
+# the topics also edit qwen35 batch.rs/mod.rs (slot-cache plan, resume gate), moe_cache.rs (wrap-safe slot
+# counters) and qwen4exp generator_impl.rs (slot counters); measured 27 files / 3742 lines
 paths = [
   "crates/paddock-engine/src/paged_radix.rs",
   "crates/paddock-engine/src/service.rs",
@@ -65,6 +67,10 @@ paths = [
   "crates/paddock-engine/src/metrics.rs",
   "crates/paddock-engine/src/generator.rs",
   "crates/paddock-engine/src/gpu_model/qwen35/prefix.rs",
+  "crates/paddock-engine/src/gpu_model/qwen35/batch.rs",
+  "crates/paddock-engine/src/gpu_model/qwen35/mod.rs",
+  "crates/paddock-engine/src/gpu/moe_cache.rs",
+  "crates/paddock-engine/src/gpu_model/qwen4exp/forward/generator_impl.rs",
   "crates/paddock-engine/src/gpu_model/qwen35/batch/pipe.rs",
   "crates/paddock-engine/src/gpu_model/nemotron/batch.rs",
   "crates/paddock-engine/tests/gpu_embedding_gemma2.rs",
@@ -80,7 +86,7 @@ paths = [
   "studio/src/components/manage/ServerForm.vue",
   "paddock.example.toml",
 ]
-budget = { files = 22, lines = 2800 }
+budget = { files = 28, lines = 3800 }
 class = "feature"
 upstream = "later"
 
