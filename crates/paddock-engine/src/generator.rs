@@ -867,6 +867,15 @@ pub trait Generator: Send {
     /// drains its own demotes (found live on the first granite probe).
     fn tier_pump(&mut self) {}
 
+    /// Idle upkeep: called on every idle scheduler wake (about every 250 ms
+    /// with nothing in flight) with the time since the scheduler went quiet.
+    /// For devices that lose state while idle and charge the next request
+    /// for it - Metal: Apple silicon parks a quiet GPU, and the first pass
+    /// after a pause stalls (+0.4 s TTFT on a 76-token Qwen4 prompt after
+    /// 3 s idle). The backend bounds its own cadence and window. Default
+    /// no-op.
+    fn idle_upkeep(&mut self, _quiet: std::time::Duration) {}
+
     /// KV-tier shutdown: copy what only the GPU still holds into the tier
     /// and write it to disk, before the device is dropped (`PoolTier::
     /// flush_live`). Called once as the scheduler leaves; default no-op.
@@ -1100,6 +1109,15 @@ pub trait Generator: Send {
         &mut self,
     ) -> Result<(Option<Vec<u32>>, Vec<(usize, FinishSample, usize)>), GenError> {
         Err(GenError::Backend("no mixed spec round in flight".into()))
+    }
+
+    /// The mixed spec round's decode rows are the backend's own verify
+    /// round, stop masks and all (`set_stop_masks` before it, the pressure
+    /// after), so a row inside an open reasoning block may ride it. Default
+    /// false: a mixed round that dropped the masks would let a masked stop
+    /// through, so those rows take the plain mixed tick there.
+    fn mixed_spec_stop_masks(&self) -> bool {
+        false
     }
 
     /// True unified prefill+decode tick: decode rows + one queued prompt fused
