@@ -59,6 +59,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     /// instance already carries rather than allocating. `serving.rs` passes the
     /// serve width into `load_with_slots` for exactly this reason.
     fn enable_batch(&mut self, max_batch: usize) -> Result<usize, crate::generator::GenError> {
+        self.elect_spec_width();
         Ok(self.slots.min(max_batch.max(1)).max(1))
     }
 
@@ -161,6 +162,61 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     /// The service checks this before drawing per-row uniforms, so answering
     /// truthfully is what keeps a slot's seed stream from paying for a path
     /// that will not run.
+    /// Pictures prefill into a batch slot, whole-prompt (the chunked queue
+    /// takes text only).
+    fn supports_mm_slots(&self) -> bool {
+        self.has_vision()
+    }
+
+    fn forward_prefill_multimodal(
+        &mut self,
+        slot: usize,
+        chunks: &[crate::service::MmChunk],
+    ) -> Result<(Vec<f32>, usize), crate::generator::GenError> {
+        self.prefill_multimodal(slot, chunks).map_err(q4x_gen_err)
+    }
+
+    /// The pass's picture prompts together: one tower pass, prefill waves.
+    fn forward_prefill_multimodal_batch(
+        &mut self,
+        items: Vec<(usize, Vec<crate::service::MmChunk>)>,
+    ) -> Vec<(usize, Result<(Vec<f32>, usize), crate::generator::GenError>)> {
+        self.prefill_multimodal_batch(items)
+            .into_iter()
+            .map(|(s, r)| (s, r.map_err(q4x_gen_err)))
+            .collect()
+    }
+
+    /// Picture prompts join the chunked queue like text.
+    fn supports_chunked_multimodal(&self) -> bool {
+        self.has_vision() && self.chunked_supported()
+    }
+
+    fn prefill_begin_multimodal(
+        &mut self,
+        items: Vec<(usize, Vec<crate::service::MmChunk>)>,
+    ) -> Vec<(usize, crate::generator::MmAdmit)> {
+        self.prefill_begin_multimodal_impl(items)
+    }
+
+    /// The serial lane: slot 0 is the single stream `forward` decodes.
+    fn forward_multimodal(
+        &mut self,
+        chunks: &[crate::service::MmChunk],
+    ) -> Result<Option<(Vec<f32>, usize)>, crate::generator::GenError> {
+        if !self.has_vision() {
+            return Ok(None);
+        }
+        self.reset().map_err(q4x_gen_err)?;
+        self.prefill_multimodal(0, chunks)
+            .map(Some)
+            .map_err(q4x_gen_err)
+    }
+
+    fn vision_budget(&self) -> Option<crate::generator::VisionBudget> {
+        Qwen4ExpGpu::vision_budget(self)
+    }
+
     fn take_prefill_reused(&mut self, slot: usize) -> usize {
         self.prefix.as_mut().map_or(0, |p| p.take_reused(slot))
     }
@@ -238,6 +294,24 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         self.chunked_supported()
     }
 
+    /// An idle multi-slot server gathers a near-simultaneous text burst into
+    /// one tick (the service bounds the wait to 2 ms and asks only with
+    /// nothing in flight and one admission): a lone first arrival otherwise
+    /// walks alone, and the peers landing a millisecond later wait its walk
+    /// out before theirs. A resident prefix hit never waits.
+    fn idle_admission_grace(&self, prompt: &[u32]) -> std::time::Duration {
+        let hit = self
+            .pages
+            .radix
+            .as_ref()
+            .is_some_and(|r| r.chain_depth(prompt) >= 2);
+        if self.slots > 1 && prompt.len() > 32 && self.chunked_supported() && !hit {
+            std::time::Duration::from_millis(2)
+        } else {
+            std::time::Duration::ZERO
+        }
+    }
+
     fn prefill_begin(
         &mut self,
         slot: usize,
@@ -265,7 +339,9 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         decodes: &[(usize, u32, u32)],
         budget: usize,
     ) -> Result<(Vec<f32>, Vec<(usize, Vec<f32>, usize)>), crate::generator::GenError> {
-        let w = self.mixed_walk(decodes, budget).map_err(q4x_gen_err)?;
+        let mut w = self.mixed_walk(decodes, budget).map_err(q4x_gen_err)?;
+        // the host waits on the walk below: gather the next one's PLE rows
+        self.prefetch_next_walk(&w);
         let logits = if w.nd > 0 {
             self.exec
                 .to_host_len(&self.sc.d_out, w.nd * self.cfg.vocab)
@@ -274,7 +350,9 @@ impl crate::generator::Generator for Qwen4ExpGpu {
             Vec::new()
         };
         let fins: Vec<(usize, usize, usize)> = w.finishers(self).collect();
-        let mut finished = Vec::with_capacity(fins.len());
+        // the prompts that finished alone ahead of the mixed walk come first:
+        // they finished first
+        let mut finished = std::mem::take(&mut w.early);
         for (slot, row, rows) in fins {
             finished.push((slot, self.out_row(row).map_err(q4x_gen_err)?, rows));
         }
@@ -304,13 +382,20 @@ impl crate::generator::Generator for Qwen4ExpGpu {
                 plans.len()
             )));
         }
-        let w = self.mixed_walk(decodes, budget).map_err(q4x_gen_err)?;
+        let mut w = self.mixed_walk(decodes, budget).map_err(q4x_gen_err)?;
+        // the host waits on the walk below: gather the next one's PLE rows
+        self.prefetch_next_walk(&w);
         let at: Vec<usize> = (0..w.nd).collect();
         let (ids, host_rows) = self
             .sample_out_rows(&plans[..w.nd], &at)
             .map_err(q4x_gen_err)?;
         let fins: Vec<(usize, usize, usize)> = w.finishers(self).collect();
-        let mut finished = Vec::with_capacity(fins.len());
+        let mut finished: Vec<_> = std::mem::take(&mut w.early)
+            .into_iter()
+            .map(|(slot, logits, rows)| {
+                (slot, crate::generator::FinishSample::Logits(logits), rows)
+            })
+            .collect();
         for (slot, row, rows) in fins {
             let logits = self.out_row(row).map_err(q4x_gen_err)?;
             finished.push((slot, crate::generator::FinishSample::Logits(logits), rows));
@@ -318,6 +403,38 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         // after the reads: seeding the drafter reuses the walk's scratch
         self.mixed_commit(w).map_err(q4x_gen_err)?;
         Ok((SampledStep { ids, host_rows }, finished))
+    }
+
+    /// The speculative mixed tick: the decode rows' verify round - the pure
+    /// round, row for row, so their tokens are its bits and its stop masks
+    /// ride - then the prompt spans as a walk of their own (no decode rows,
+    /// so no band). Without it every tick that admitted a prompt drafted for
+    /// nothing and advanced its decode rows one token each through the band:
+    /// under trickling arrivals at c32 that was most ticks with a prompt in
+    /// flight. A declined round leaves the queued spans untouched, the
+    /// service's fallback contract.
+    fn forward_mixed_spec_plans(
+        &mut self,
+        reqs: &[(usize, usize, Vec<u32>)],
+        budget: usize,
+        plans: &[crate::sampler::DevicePlan],
+        fin_plans: &[(usize, RowSample)],
+    ) -> Result<
+        (
+            Option<Vec<u32>>,
+            Vec<(usize, crate::generator::FinishSample, usize)>,
+        ),
+        crate::generator::GenError,
+    > {
+        let Some(picks) = self.verify_round_plans(reqs, plans).map_err(q4x_gen_err)? else {
+            return Ok((None, Vec::new()));
+        };
+        let (_, finished) = self.forward_mixed_sampled(&[], budget, &[], fin_plans)?;
+        Ok((Some(picks), finished))
+    }
+
+    fn mixed_spec_stop_masks(&self) -> bool {
+        self.supports_stop_mask()
     }
 
     /// A drafter exists once a head GGUF is attached (`attach_mtp`); the
@@ -384,6 +501,13 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         if self.mtp.is_none() {
             return Ok(None);
         }
+        // several slots: one head pass a chain step for all of them
+        if pendings.len() > 1 && super::super::mtp_multi_on() {
+            return self
+                .mtp_draft_multi(pendings, k)
+                .map(Some)
+                .map_err(q4x_gen_err);
+        }
         let mut out = Vec::with_capacity(pendings.len());
         for &(slot, tok) in pendings {
             out.push(self.mtp_draft(slot, tok, k).map_err(q4x_gen_err)?);
@@ -446,13 +570,48 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     ///
     /// Re-measure in serving when the verify row's cost moves (the
     /// routed-expert seat, the expert byte count, the walk's kernel election).
+    ///
+    /// Qwen4 elects depth 1, measured the same way (Q8_0 GGUF, greedy, 400
+    /// tokens, serving): 56.1 / 61.5 tok/s at depth 1 (80% accepted), 49.3 /
+    /// 56.4 at 2, 47.5 / 53.0 at 3, against 54 with no drafting at all. Its
+    /// head's second step is right about half the time it is reached.
     fn spec_depth_cap(&self) -> Option<usize> {
-        Some(super::super::spec_depth_override().unwrap_or(3))
+        let elected = if self.cfg.qwen4 { 1 } else { 3 };
+        Some(super::super::spec_depth_override().unwrap_or(elected))
+    }
+
+    /// Widths Qwen4 speculates at: every width its 64-row depth-1 round holds
+    /// (`PADDOCK_Q4X_SPEC_LIVE_MAX`, default 32). The cap used to be 8, on
+    /// measurements that never had the head warm past it - the prefill warm
+    /// hint stopped at 8 live slots, so a wider burst verified cold slots as
+    /// one-row chunks and paid the round for no drafts (c16 10.5 spec against
+    /// 13.2 without). Warm at every width (`elect_spec_width`), GB10, Q8_0,
+    /// 100-word prompts, tok/s a stream, spec / no spec: greedy c12 19.0 /
+    /// 17.0, c16 15.8 / 14.3, c24 11.8 / 11.5, c32 9.8 / 9.3; sampled at the
+    /// model's own settings c16 15.0 / 14.2, c32 9.4 / 9.1; c8 unchanged.
+    /// Flash-Next keeps no cap of its own.
+    fn spec_live_cap(&self) -> usize {
+        if self.cfg.qwen4 {
+            super::super::q4x_spec_live_max()
+        } else {
+            usize::MAX
+        }
     }
 
     /// The drafter decides warmth per slot (a cold slot gets an empty draft
     /// list and rides the verify as a one-row chunk).
     fn spec_draft_per_slot_warm(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// The MTP head drafts in KV-row space: warmth is the slot's own KV
+    /// position (`mtp_warm`), its rows are the trunk's streams, and its token
+    /// stream is the engine's - a picture's rows included, their embeddings
+    /// spliced into the head's passes as into the trunk's. So a picture slot,
+    /// whose position runs past the scheduler's token history, drafts like a
+    /// text one. Answered false, every picture request decoded at the
+    /// no-draft rate (44 against 57 tok/s at one stream).
+    fn spec_draft_kv_space(&self) -> bool {
         self.mtp.is_some()
     }
 

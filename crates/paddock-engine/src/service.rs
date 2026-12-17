@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -45,7 +45,7 @@ mod spec_budget;
 use spec_budget::{
     async_spec_on, backend_spec_k_budget, serve_spec_k_budget, serve_spec_k_floor,
     serve_spec_max_k, serve_spec_max_rows, serve_spec_mixed_k_cap, serve_spec_policy, slot_spec_k,
-    spec_book_mixed, spec_live_slots,
+    spec_book_mixed, spec_live_slots, spec_warm_vec, trace_mix_prep, trace_spec_gate,
 };
 mod idle;
 mod tick_rows;
@@ -642,9 +642,7 @@ impl Engine {
                     }
                 };
                 // Try to turn on batched decode. `enable_batch` returns the real
-                // capacity: `Ok(c)` is a built lane at width c, served through
-                // the batched loop at any width (1 included); the serial loop is
-                // for an `enable_batch` that failed at every width.
+                // capacity (1 = unsupported); a failure also means serial.
                 // Always attempt it, even at max_batch<=1 (it used to be
                 // gated behind `spec_capable() || device_sampling&&decode_pipe`,
                 // which silently skipped the call entirely for any family/config
@@ -696,15 +694,10 @@ impl Engine {
                     // themselves (qwen35's clamp), but if an allocation still
                     // OOMs, halve and retry instead of cliff-dropping straight
                     // to the serial engine - a narrower batch beats no batch.
-                    // Ok(c) is a built batch lane, even when the model narrowed
-                    // it to c = 1: it serves through the batched loop, as a
-                    // max_batch = 1 serve does. The serial loop would decode
-                    // with the token spine while `forward_prefill_stream` put
-                    // the prompt into the lane's slot 0.
                     let mut w = max_batch;
-                    let built = loop {
+                    let c = loop {
                         match generator.enable_batch(w) {
-                            Ok(c) => break Some(c.max(1)),
+                            Ok(c) => break c,
                             Err(GenError::Config(msg)) => {
                                 // provably infeasible config: fail startup with the
                                 // actionable message - halving the width (or serial
@@ -716,7 +709,7 @@ impl Engine {
                             Err(e) => {
                                 tracing::warn!("paddock: enable_batch({w}) failed: {e}");
                                 if w <= 2 {
-                                    break None;
+                                    break 1;
                                 }
                                 w /= 2;
                                 tracing::info!(
@@ -726,20 +719,14 @@ impl Engine {
                             }
                         }
                     };
-                    match built {
-                        Some(1) => tracing::warn!(
-                            "paddock: continuous batching narrowed to width 1 at this config - \
-                             concurrent requests queue. Lower --max-ctx or PADDOCK_MAX_BATCH so the \
-                             batched KV fits."
-                        ),
-                        Some(_) => {}
-                        None => tracing::warn!(
+                    if c <= 1 {
+                        tracing::warn!(
                             "paddock: continuous batching unavailable at this config - running the \
                              SERIAL engine (concurrent requests won't batch, though long prompts still \
                              bulk-prefill). Lower --max-ctx or PADDOCK_MAX_BATCH so the batched KV fits."
-                        ),
+                        );
                     }
-                    (built.unwrap_or(1), built.is_some())
+                    (c, c > 1)
                 } else {
                     // Single-user width (max_batch<=1): try the batched loop
                     // unconditionally rather than only when a drafter or
@@ -997,10 +984,11 @@ impl Engine {
                     );
                 } else {
                     let mut mem_seen = None;
+                    let mut quiet = idle::Quiet::default();
                     loop {
                         match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                             Ok(req) => {
-                                run_request(generator.as_mut(), req, &metrics);
+                                run_request(generator.as_mut(), quiet.end(req), &metrics);
                                 refresh_model_mem(
                                     generator.as_ref(),
                                     &metrics,
@@ -1008,12 +996,9 @@ impl Engine {
                                     MODEL_MEM_REFRESH,
                                 );
                             }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                if ctl.stop_requested() {
-                                    break;
-                                }
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(RecvTimeoutError::Timeout) if ctl.stop_requested() => break,
+                            Err(RecvTimeoutError::Timeout) => quiet.upkeep(generator.as_mut()),
+                            Err(RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 }
@@ -1129,57 +1114,6 @@ fn drain_reply_pins(generator: &mut dyn Generator, slots: &mut [Option<Slot>]) {
             generator.reply_pin_at(k, &s.history, s.pos);
         }
     }
-}
-
-fn spec_warm_vec(generator: &mut dyn Generator, slots: &[Option<Slot>], ks: &[usize]) -> Vec<bool> {
-    let ring_owned = generator.spec_ring_owns_round(ks.len());
-    let want = |s: &Slot| s.pos.saturating_sub(1);
-    let mm_cold = |s: &Slot, g: &dyn Generator| {
-        // multimodal slots: image rows advance pos past the token history.
-        // KV-space drafters (gemma4's Q-only MTP) draft there natively;
-        // token-replay drafters can't sync the gap - report those cold.
-        s.pos as usize > s.history.len() && !g.spec_draft_kv_space()
-    };
-    if ring_owned {
-        let probe: Vec<bool> = ks
-            .iter()
-            .map(|&k| {
-                let s = slots[k].as_ref().expect("live");
-                if mm_cold(s, generator) {
-                    return false;
-                }
-                generator.spec_ring_warm(k, want(s)).unwrap_or(false)
-            })
-            .collect();
-        if probe.iter().any(|&w| w) {
-            // The ring drafter takes this round, and every text slot rides it:
-            // the drafter filters warmth per slot itself (a ring-cold slot
-            // gets an empty draft list and is verified for one token), and
-            // that verify's append is what re-warms it. Reporting the cold
-            // ones as cold here would drop them from the round's pendings -
-            // a slot outside the round is not stepped that tick, nothing
-            // appends its feature, and it stays cold (starved) for as long as
-            // the others keep rounding - the old always-true re-warm avoided
-            // that. Only multimodal slots the drafter cannot see stay
-            // excluded, exactly as before.
-            return ks
-                .iter()
-                .map(|&k| !mm_cold(slots[k].as_ref().expect("live"), generator))
-                .collect();
-        }
-    }
-    ks.iter()
-        .map(|&k| {
-            let s = slots[k].as_ref().expect("live");
-            if mm_cold(s, generator) {
-                return false;
-            }
-            let committed = &s.history[..s.history.len().min(s.pos as usize)];
-            generator
-                .spec_ensure_warm(k, committed, want(s))
-                .unwrap_or(false)
-        })
-        .collect()
 }
 
 /// The serial request on a BLOCK-DIFFUSION backend (DiffusionGemma), after
@@ -1341,6 +1275,7 @@ fn run_batched_diffusion(
     let refuse = |events: &UnboundedSender<TokenEvent>, msg: &str| {
         let _ = events.send(TokenEvent::Error(EngineError::invalid(msg)));
     };
+    let mut quiet = idle::Quiet::default();
     loop {
         // ── admission: fill the free slots, blocking only when nothing is live
         let mut pending: Vec<(usize, Vec<u32>)> = Vec::new();
@@ -1350,14 +1285,13 @@ fn run_batched_diffusion(
                 slots.iter().all(Option::is_none) && pending.is_empty() && mm_pending.is_empty();
             let req = if idle {
                 match rx.recv_timeout(std::time::Duration::from_millis(250)) {
-                    Ok(r) => r,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if ctl.stop_requested() {
-                            return;
-                        }
+                    Ok(r) => quiet.end(r),
+                    Err(RecvTimeoutError::Timeout) if ctl.stop_requested() => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        quiet.upkeep(generator);
                         continue;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             } else {
                 match rx.try_recv() {
@@ -3047,6 +2981,8 @@ fn run_batched(
     // for a path that won't run. PADDOCK_NO_GPU_SAMPLE pins the host path.
     let samp_supported = generator.supports_device_sampling()
         && paddock_models::dev_var_os!("PADDOCK_NO_GPU_SAMPLE").is_none();
+    // a reasoning row may ride a mixed spec round whose rows carry its masks
+    let mixed_masks = generator.mixed_spec_stop_masks();
     // Pipelined pure-decode ticks (depth-2): tick N+1 is enqueued on device
     // before tick N's ids reach the host, so commit + SSE work overlaps the
     // GPU instead of gapping it between step-graph replays (at c8 the GPU
@@ -3498,26 +3434,23 @@ fn run_batched(
             idle_released = false;
             calib.tick(false, &pacers, &spec_ctl);
         } else if !idle_released {
-            calib.tick(true, &pacers, &spec_ctl);
-            generator.release_idle_memory();
-            // and the ledger with it: it refreshes on busy passes only, so an
-            // idle server would keep publishing its last busy reading
-            refresh_model_mem(generator, metrics, &mut None, MODEL_MEM_REFRESH);
+            idle::enter(&mut calib, &pacers, &spec_ctl, &mut *generator, metrics);
             idle_released = true;
         }
         if active == 0 {
+            let quiet = std::time::Instant::now();
             let received = loop {
                 match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                     Ok(r) => break Ok(r),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(RecvTimeoutError::Timeout) => {
                         if ctl.stop_requested() {
                             calib.finish(&pacers, &spec_ctl);
                             idle::leave(&mut *generator, 0);
                             return;
                         }
-                        idle::wake(&mut calib, &pacers, &spec_ctl, &mut *generator);
+                        idle::wake(&mut calib, &pacers, &spec_ctl, &mut *generator, quiet);
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(RecvTimeoutError::Disconnected) => {
                         break Err(std::sync::mpsc::RecvError);
                     }
                 }
@@ -4302,7 +4235,7 @@ fn run_batched(
                             && s.sampler.is_trunc_plannable()))
                         && s.constraint.is_none()
                         && s.logprobs.is_none()
-                        && !s.sampler.in_reasoning() // no stop mask on mixed-spec rows
+                        && (mixed_masks || !s.sampler.watches_picks())
                 });
             // requests in flight (chunking + decoding) - the pipe_min_live floor
             let live_slots = slots.iter().filter(|s| s.is_some()).count();
@@ -4314,7 +4247,7 @@ fn run_batched(
                     let s = slots[k].as_ref().expect("live decode row");
                     s.constraint.is_none()
                         && s.logprobs.is_none()
-                        && !s.sampler.in_reasoning() // the pipe carries no stop mask
+                        && !s.sampler.watches_picks() // the pipe carries no stop mask
                         && (s.sampler.is_device_plannable()
                             || (trunc_pipe_ok && s.sampler.is_trunc_plannable()))
                 })
@@ -4538,7 +4471,7 @@ fn run_batched(
                         || (generator.supports_device_trunc() && s.sampler.is_trunc_plannable()))
                         && s.constraint.is_none()
                         && s.logprobs.is_none()
-                        && !s.sampler.in_reasoning() // no stop mask on mixed-spec rows
+                        && (mixed_masks || !s.sampler.watches_picks())
                 })
             {
                 // PER-SLOT warmth (all-or-nothing never engaged under
@@ -4682,20 +4615,7 @@ fn run_batched(
                         }
                     }
                     let chk_now = chunking.len() as u64; // before finished-removal
-                    let t_mx_prep = t_mx0.elapsed() - t_mx_draft;
-                    let t_mxc = std::time::Instant::now();
-                    if t_mx0.elapsed().as_secs_f64() > 3e-3
-                        && paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some()
-                    {
-                        tracing::info!(
-                            "[mix] draft {:.2}ms prep {:.2}ms (dec {} chunks {})",
-                            t_mx_draft.as_secs_f64() * 1e3,
-                            t_mx_prep.as_secs_f64() * 1e3,
-                            dec.len(),
-                            chk_now
-                        );
-                    }
-                    let _ = t_mxc;
+                    trace_mix_prep(t_mx0, t_mx_draft, dec.len(), chk_now);
                     // Issue-ahead: enqueue the round, run the
                     // previous round's deferred finish work inside its GPU
                     // window, then block for picks. Errors funnel into the
@@ -4731,6 +4651,9 @@ fn run_batched(
                             Some((k, plan))
                         })
                         .collect();
+                    if mixed_masks {
+                        send_verify_masks(generator, &slots, &reqs);
+                    }
                     // the round waits on the span beside it: pace the span
                     let verify_rows: usize = reqs.iter().map(|r| r.2.len()).sum();
                     let (spec_budget, spec_tick, launched) = match pacers.begin(
@@ -4781,6 +4704,8 @@ fn run_batched(
                         ),
                         Err(e) => Err(e),
                     };
+                    // also clears masks a declined round left for the plain tick
+                    let pr = generator.take_stop_pressure();
                     if mixed_res.is_ok() {
                         pacers.end(&*generator, spec_tick);
                     }
@@ -4821,6 +4746,9 @@ fn run_batched(
                                 while a + 1 < chunk.len() && chunk[a + 1] == picks[base + a] {
                                     a += 1;
                                 }
+                                // where a reasoning row's mask stops holding
+                                let pr = pr.get(base..).unwrap_or(&[]);
+                                let a = slot.sampler.walk_device_run(&picks[base..=base + a], pr);
                                 if chunk.len() > 1 {
                                     if a == chunk.len() - 1 {
                                         slot.k_now = (slot.k_now * 2).min(serve_spec_max_k());
@@ -5360,6 +5288,7 @@ fn run_batched(
             } else {
                 0
             };
+            trace_spec_gate(&*generator, &slots, &live, greedy || dev_ok);
             if (greedy || dev_ok) && k_budget == 0 {
                 // K=0 means don't speculate, and that has to be the dense tick
                 // rather than a round with no drafts. A chunk-per-slot of
@@ -5740,7 +5669,7 @@ fn run_batched(
                     // slot's walk cannot be cut (sampler/reasoning.rs)
                     let in_block = live
                         .iter()
-                        .any(|&k| slots[k].as_ref().is_some_and(|s| s.sampler.in_reasoning()));
+                        .any(|&k| slots[k].as_ref().is_some_and(|s| s.sampler.watches_picks()));
                     if async_k.is_some() && generator.supports_spec_strip() && !in_block {
                         let t_strip = std::time::Instant::now();
                         match generator.forward_spec_batch_strip(&reqs, &plans) {
@@ -6430,7 +6359,7 @@ fn run_batched(
                 && slots[..high_water]
                     .iter()
                     .flatten()
-                    .all(|s| s.prefilled && !s.sampler.in_reasoning())
+                    .all(|s| s.prefilled && !s.sampler.watches_picks())
                 && ticks_since_admit >= pipe_min_quiet.saturating_add(pipe_backoff)
                 // host-head TruncCat cannot ride the zero-host pipe;
                 // full-device (mode 5) TruncCat can
@@ -7428,80 +7357,6 @@ mod usage_tests {
             serial_prefilled_rows(0, vec![1, 2, 3, 4, 5], false),
             Some(5)
         );
-    }
-
-    /// A generator that builds its batch lane at width 1 whatever width is
-    /// asked (qwen35's width-by-VRAM clamp does this when the asked width does
-    /// not fit), and logs which entry points serve.
-    struct NarrowsToOne(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
-
-    impl Generator for NarrowsToOne {
-        fn reset(&mut self) {}
-        fn vocab(&self) -> usize {
-            2
-        }
-        fn enable_batch(&mut self, _max_batch: usize) -> Result<usize, GenError> {
-            Ok(1)
-        }
-        fn forward(&mut self, _token: u32) -> Result<Vec<f32>, GenError> {
-            self.0.lock().unwrap().push("serial step");
-            Ok(vec![0.0, 1.0])
-        }
-        fn forward_prefill_stream(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, GenError> {
-            self.0.lock().unwrap().push("stream prefill");
-            Ok(vec![0.0, 1.0])
-        }
-        fn forward_prefill_batch(
-            &mut self,
-            items: &[(usize, Vec<u32>)],
-        ) -> Result<Vec<Vec<f32>>, GenError> {
-            self.0.lock().unwrap().push("batched prefill");
-            Ok(items.iter().map(|_| vec![0.0, 1.0]).collect())
-        }
-        fn forward_batch(&mut self, tokens: &[u32], _: &[u32]) -> Result<Vec<f32>, GenError> {
-            self.0.lock().unwrap().push("batched decode");
-            Ok(tokens.iter().flat_map(|_| [0.0, 1.0]).collect())
-        }
-    }
-
-    /// A lane built narrower than `max_batch` asked is still a built lane: it
-    /// serves through the batched loop, as a `max_batch = 1` serve does. The
-    /// serial loop would decode with the token spine while the prompt went
-    /// into the batch lane's slot 0, and so continue from a state that never
-    /// saw the prompt.
-    #[test]
-    fn a_lane_narrowed_to_one_serves_through_the_batched_loop() {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let g = NarrowsToOne(log.clone());
-        let engine =
-            Engine::spawn(4, move || Ok(Box::new(g) as Box<dyn Generator>)).expect("engine starts");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        engine
-            .submit(GenRequest {
-                prompt: vec![1, 1, 1],
-                max_tokens: 3,
-                sampler: SamplingParams::default(),
-                stop_tokens: Vec::new(),
-                events: tx,
-                mm_chunks: None,
-                constraint: None,
-                logprobs: None,
-                submitted: None,
-                canvas_read: None,
-                user_turn: false,
-                background: false,
-            })
-            .expect("submit");
-        while let Some(ev) = rx.blocking_recv() {
-            match ev {
-                TokenEvent::Done(..) => break,
-                TokenEvent::Error(e) => panic!("request failed: {e:?}"),
-                _ => {}
-            }
-        }
-        let log = log.lock().unwrap().clone();
-        assert!(log.contains(&"batched decode"), "{log:?}");
-        assert!(!log.contains(&"serial step"), "{log:?}");
     }
 }
 

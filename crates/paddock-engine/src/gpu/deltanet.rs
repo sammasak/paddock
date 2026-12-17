@@ -2613,6 +2613,60 @@ impl GpuExecutor {
         Ok(true)
     }
 
+    /// Slot 1052: a verify walk's GDN conv + SiLU over its runs in one launch.
+    /// Each run continues its slot: its first k-1 rows' taps come from the
+    /// slot's window in `wins` (`[slots][k-1][conv_dim]`, oldest first) and
+    /// the window is shifted in place, every row bit-identical to
+    /// `causal_conv1d_silu` over [window ; run]. Run tables as
+    /// [`Self::gated_delta_recurrent_runs_slots`]; runs must name distinct
+    /// slots. `Ok(false)` when the pack predates the slot or declines `k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_runs_silu(
+        &self,
+        wins: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        run_off: &CudaSlice<u32>,
+        run_len: &CudaSlice<u32>,
+        run_slot: &CudaSlice<u32>,
+        n_runs: usize,
+        conv_dim: usize,
+        k: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.conv_runs_silu else {
+            return Ok(false);
+        };
+        let (wnp, _g1) = wins.device_ptr_mut(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (wp, _g3) = w.device_ptr(&self.stream);
+        let (op, _g4) = out.device_ptr_mut(&self.stream);
+        let (rop, _g5) = run_off.device_ptr(&self.stream);
+        let (rlp, _g6) = run_len.device_ptr(&self.stream);
+        let (rsp, _g7) = run_slot.device_ptr(&self.stream);
+        // SAFETY: ABI contract (slot 1052); -1 (unsupported k) is Ok(false).
+        let rc = unsafe {
+            f(
+                wnp as *mut _,
+                xp as *const _,
+                wp as *const _,
+                op as *mut _,
+                rop as *const _,
+                rlp as *const _,
+                rsp as *const _,
+                n_runs as u32,
+                conv_dim as u32,
+                k as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
     /// Slot 599: the decode GDN body (slot 564's per-token state load/store
     /// and, with `gn`, its fused gated norm) walked over each run's rows in
     /// one launch - every row lands where the decode tick lands on that token,
@@ -2644,6 +2698,230 @@ impl GpuExecutor {
         let Some(f) = self.kernels.gated_delta_recurrent_runs_slots else {
             return Ok(false);
         };
+        self.runs_slots_go(
+            f, q, k, v, g, beta, states, out, run_off, run_len, run_slot, gn, n_runs, n_heads,
+            head_dim,
+        )
+    }
+
+    /// True when the pack carries slot 1080 and a held walk of this geometry
+    /// (with the gated norm when `gn`) would run - slot 1080's zero-run probe,
+    /// which answers its declines without launching anything.
+    pub fn runs_slots_hold_ok(&self, gn: bool, n_heads: usize, head_dim: usize) -> bool {
+        let Some(f) = self.kernels.gated_delta_recurrent_runs_slots_hold else {
+            return false;
+        };
+        let nul = core::ptr::null::<core::ffi::c_void>();
+        let nulm = core::ptr::null_mut::<core::ffi::c_void>();
+        // the norm's weight pointer is only tested against null by the probe
+        let w = if gn {
+            core::ptr::NonNull::<f32>::dangling().as_ptr() as *const core::ffi::c_void
+        } else {
+            nul
+        };
+        // SAFETY: ABI contract (slot 1080): a zero-run call checks its
+        // declines and returns without reading any pointer.
+        let rc = unsafe {
+            f(
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nulm,
+                nulm,
+                nul,
+                nul,
+                nul,
+                w,
+                w,
+                0.0,
+                0,
+                n_heads as u32,
+                head_dim as u32,
+                self.stream_ptr(),
+            )
+        };
+        rc == 0
+    }
+
+    /// Slot 1080: [`Self::gated_delta_recurrent_runs_slots`] with the state
+    /// held - the same rows bit for bit, `states` read and never written (each
+    /// thread carries its column in registers from token to token). The verify
+    /// walk's form when the commit advances the state itself. `Ok(false)` as
+    /// slot 599 (old pack, declined geometry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_recurrent_runs_slots_hold(
+        &self,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        g: &CudaSlice<f32>,
+        beta: &CudaSlice<f32>,
+        states: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        run_off: &CudaSlice<u32>,
+        run_len: &CudaSlice<u32>,
+        run_slot: &CudaSlice<u32>,
+        gn: Option<(&CudaSlice<f32>, &CudaSlice<f32>, f32)>,
+        n_runs: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.gated_delta_recurrent_runs_slots_hold else {
+            return Ok(false);
+        };
+        self.runs_slots_go(
+            f, q, k, v, g, beta, states, out, run_off, run_len, run_slot, gn, n_runs, n_heads,
+            head_dim,
+        )
+    }
+
+    /// True when the pack carries slot 1087 and its held walk of this
+    /// geometry would run (the zero-run probe, nothing launched).
+    pub fn runs_slots_carry_ok(&self, n_heads: usize, head_dim: usize) -> bool {
+        let Some(f) = self.kernels.gated_delta_recurrent_runs_slots_hold_carry else {
+            return false;
+        };
+        let nul = core::ptr::null::<core::ffi::c_void>();
+        let nulm = core::ptr::null_mut::<core::ffi::c_void>();
+        // SAFETY: ABI contract (slot 1087): a zero-run call checks its declines
+        // and returns without reading any pointer.
+        let rc = unsafe {
+            f(
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nulm,
+                nulm,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                nul,
+                0.0,
+                0,
+                n_heads as u32,
+                head_dim as u32,
+                self.stream_ptr(),
+            )
+        };
+        rc == 0
+    }
+
+    /// Slot 1087: slot 1080's held walk with the previous round's commit
+    /// folded in. Run r replays `c_len[r]` kept rows of the `carry` planes
+    /// (q, k, v, g, beta) from row `c_off[r]` - the state after them is the
+    /// store-form commit's bit for bit - stores it once, then walks its own
+    /// `run_len[r]` rows held (0 rows: the commit alone, `gn` unused).
+    /// `Ok(false)` as slot 1080 (old pack, declined geometry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_recurrent_runs_slots_hold_carry(
+        &self,
+        walk: [&CudaSlice<f32>; 5],
+        carry: [&CudaSlice<f32>; 5],
+        states: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        runs: (&CudaSlice<u32>, &CudaSlice<u32>, &CudaSlice<u32>),
+        c_off: &CudaSlice<u32>,
+        c_len: &CudaSlice<u32>,
+        gn: Option<(&CudaSlice<f32>, &CudaSlice<f32>, f32)>,
+        n_runs: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.gated_delta_recurrent_runs_slots_hold_carry else {
+            return Ok(false);
+        };
+        let s = &self.stream;
+        let w: Vec<_> = walk.iter().map(|p| p.device_ptr(s)).collect();
+        let c: Vec<_> = carry.iter().map(|p| p.device_ptr(s)).collect();
+        let (rop, _g1) = runs.0.device_ptr(s);
+        let (rlp, _g2) = runs.1.device_ptr(s);
+        let (rsp, _g3) = runs.2.device_ptr(s);
+        let (cop, _g4) = c_off.device_ptr(s);
+        let (clp, _g5) = c_len.device_ptr(s);
+        let (stp, _g6) = states.device_ptr_mut(s);
+        let (op, _g7) = out.device_ptr_mut(s);
+        let (zp, _gz, wp, _gw, eps);
+        let (zptr, wptr): (*const core::ffi::c_void, *const core::ffi::c_void) = match gn {
+            Some((z, wt, e)) => {
+                (zp, _gz) = z.device_ptr(s);
+                (wp, _gw) = wt.device_ptr(s);
+                eps = e;
+                (zp as *const _, wp as *const _)
+            }
+            None => {
+                eps = 0.0;
+                (core::ptr::null(), core::ptr::null())
+            }
+        };
+        // SAFETY: ABI contract (slot 1087); the pack declines unsupported
+        // geometries with -1, carried back as Ok(false).
+        let rc = unsafe {
+            f(
+                w[0].0 as *const _,
+                w[1].0 as *const _,
+                w[2].0 as *const _,
+                w[3].0 as *const _,
+                w[4].0 as *const _,
+                c[0].0 as *const _,
+                c[1].0 as *const _,
+                c[2].0 as *const _,
+                c[3].0 as *const _,
+                c[4].0 as *const _,
+                stp as *mut _,
+                op as *mut _,
+                rop as *const _,
+                rlp as *const _,
+                rsp as *const _,
+                cop as *const _,
+                clp as *const _,
+                zptr,
+                wptr,
+                eps,
+                n_runs as u32,
+                n_heads as u32,
+                head_dim as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
+    /// Slots 599 / 1080's one call shape.
+    #[allow(clippy::too_many_arguments)]
+    fn runs_slots_go(
+        &self,
+        f: paddock_kernels::abi::GatedDeltaRunsSlotsFn,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        g: &CudaSlice<f32>,
+        beta: &CudaSlice<f32>,
+        states: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        run_off: &CudaSlice<u32>,
+        run_len: &CudaSlice<u32>,
+        run_slot: &CudaSlice<u32>,
+        gn: Option<(&CudaSlice<f32>, &CudaSlice<f32>, f32)>,
+        n_runs: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<bool, GpuError> {
         let (qp, _g1) = q.device_ptr(&self.stream);
         let (kp, _g2) = k.device_ptr(&self.stream);
         let (vp, _g3) = v.device_ptr(&self.stream);
@@ -2667,8 +2945,8 @@ impl GpuExecutor {
                 (core::ptr::null(), core::ptr::null())
             }
         };
-        // SAFETY: ABI contract (slot 599); the pack declines unsupported
-        // geometries with -1, carried back as Ok(false).
+        // SAFETY: ABI contract (slots 599 / 1080, one shape); the pack
+        // declines unsupported geometries with -1, carried back as Ok(false).
         let rc = unsafe {
             f(
                 qp as *const _,
