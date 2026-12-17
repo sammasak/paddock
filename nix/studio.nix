@@ -11,7 +11,7 @@ buildNpmPackage {
   pname = "paddock-studio";
   inherit version src;
   sourceRoot = "${src.name}/studio";
-  npmDepsHash = "sha256-YMaNfeWKh7WJNNr+xkQMDI56v1Kef4nyk6TAxhhXa1Q=";
+  npmDepsHash = "sha256-/jG7W6ExFO376h1cgNK36+sX2QhwkjtUgZSAC7xlK74=";
   # The lockfile's vendor/ packages are local and live in the source.
   npmBuildScript = "build";
   postPatch = ''
