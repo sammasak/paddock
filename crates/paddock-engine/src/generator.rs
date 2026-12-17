@@ -909,6 +909,29 @@ pub trait Generator: Send {
         None
     }
 
+    /// The hybrid prefix cache's checkpoint ledger since load:
+    /// `(state writes, LRU steals, refused admissions)`. None without one.
+    /// Host counters only; read once per scheduler pass.
+    fn prefix_state_stats(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
+
+    /// MoE expert slot cache `(hits, misses)` over routed rows since load.
+    /// None without a cache, and on caches whose counters need a device
+    /// sync to read: this is read once per scheduler pass.
+    fn moe_slot_stats(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// [`Self::moe_slot_stats`] including caches whose counters live on the
+    /// device (the pinned slot cache): the same `(hits, misses)`, read with a
+    /// stream sync, so the serving loop calls it at most once a second.
+    /// `Some((0, 0))` from the moment a cache is seated, so `/metrics` tells
+    /// a cache that has served nothing from no cache.
+    fn moe_slot_stats_synced(&self) -> Option<(u64, u64)> {
+        self.moe_slot_stats()
+    }
+
     /// Free-on-completion hook (P5b): `occupied[k]` is whether slot `k` still
     /// holds a live sequence. A paged backend returns idle slots' KV blocks to
     /// the shared pool so the freed memory is immediately available to new
@@ -1585,6 +1608,19 @@ impl Generator for crate::gpu_model::qwen35::GpuQwen35 {
     }
     fn tier_report(&self) -> Option<crate::kv_tier::TierReport> {
         crate::gpu_model::qwen35::GpuQwen35::tier_report_impl(self)
+    }
+    fn prefix_state_stats(&self) -> Option<(u64, u64, u64)> {
+        crate::gpu_model::qwen35::GpuQwen35::prefix_state_stats(self)
+    }
+    fn moe_slot_stats_synced(&self) -> Option<(u64, u64)> {
+        // a slot miss is a fill from the pinned mirror
+        match self.moe_cache_stats() {
+            Ok(s) => s.map(|(rows, misses)| (rows.saturating_sub(misses), misses)),
+            Err(e) => {
+                crate::metrics::warn_slot_readback(&e);
+                None
+            }
+        }
     }
     fn reset(&mut self) {
         crate::gpu_model::qwen35::GpuQwen35::reset(self);

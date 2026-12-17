@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::generator::{CanvasStatus, CanvasTickReq, FinishSample, GenError, Generator, RowSample};
-use crate::metrics::{EngineMetrics, PHASE_DECODE, PHASE_IDLE, PHASE_PREFILL};
+use crate::metrics::{EngineMetrics, PHASE_DECODE, PHASE_IDLE, PHASE_PREFILL, QueueTicket};
 use crate::sampler::{
     Sampler, SamplingParams, TokenConstraint, compute_logprobs, pick_next, pick_verify_row,
 };
@@ -111,9 +111,10 @@ pub struct GenRequest {
     /// pre-penalty distribution) to every Token event. Such sequences never
     /// ride speculative rounds (spec picks skip host logits entirely).
     pub logprobs: Option<u8>,
-    /// Stamped by [`Engine::submit`] - the queue-wait anchor for `RunStats`.
+    /// Stamped by [`Engine::submit`] - the queue-wait anchor for `RunStats`,
+    /// and the request's place in `requests_waiting` until admission takes it.
     /// Callers leave it None; a direct `run_request` (warmup) has no queue.
-    pub submitted: Option<std::time::Instant>,
+    pub submitted: Option<Submitted>,
     /// A block-diffusion STRUCTURED READ instead of a generation: after the
     /// prompt is prefilled, the seeded canvas is run once and each
     /// position's probability of every label id comes back on the request's
@@ -129,6 +130,41 @@ pub struct GenRequest {
     /// waiting live request, and a live request that finds no free slot takes
     /// this one's (it is recomputed later) - see `service/admission.rs`.
     pub background: bool,
+}
+
+/// When a request was submitted, and its [`QueueTicket`] once it sits in an
+/// engine's queue: the gauge counts it until admission takes this out of the
+/// request (or the request drops).
+pub struct Submitted {
+    at: std::time::Instant,
+    ticket: Option<QueueTicket>,
+}
+
+impl Submitted {
+    /// The queue-wait anchor for a request that waits before it reaches an
+    /// engine (a residency lease); [`Engine::submit`] keeps it and adds the
+    /// ticket.
+    pub fn now() -> Self {
+        Submitted {
+            at: std::time::Instant::now(),
+            ticket: None,
+        }
+    }
+
+    /// Stamped now and counted in `metrics` from here: for a caller that
+    /// queues a request ahead of the engine (a residency lease), so the
+    /// gauge covers the same span `queued_ms` does.
+    pub fn queued(metrics: Arc<EngineMetrics>) -> Self {
+        Submitted {
+            at: std::time::Instant::now(),
+            ticket: Some(QueueTicket::new(metrics)),
+        }
+    }
+
+    /// Milliseconds queued until `admitted`; consumes the ticket.
+    fn waited_ms(self, admitted: std::time::Instant) -> u32 {
+        dur_ms(admitted.saturating_duration_since(self.at))
+    }
 }
 
 /// The structured read's inputs and its reply channel (see
@@ -268,6 +304,11 @@ pub struct RunStats {
     pub prefill_ms: u32,
     /// prefill done -> finish: the decode-phase wall clock.
     pub decode_ms: u32,
+    /// When the request's first token was sampled (next-token: the prompt's
+    /// prefill finished; block diffusion: its first block was accepted):
+    /// where the serving layer's time to first token ends. None on a request
+    /// that generates no token (a structured read).
+    pub prefilled_at: Option<std::time::Instant>,
     /// Speculative tokens drafted for this sequence across its rounds...
     pub spec_drafted: u32,
     /// ...and how many of those the verify pass accepted. 0/0 = never rode spec.
@@ -1002,6 +1043,7 @@ impl Engine {
                         match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                             Ok(req) => {
                                 run_request(generator.as_mut(), quiet.end(req), &metrics);
+                                publish_model_counters(generator.as_ref(), &metrics);
                                 refresh_model_mem(
                                     generator.as_ref(),
                                     &metrics,
@@ -1081,7 +1123,10 @@ impl Engine {
     }
 
     pub fn submit(&self, mut req: GenRequest) -> Result<(), String> {
-        req.submitted.get_or_insert_with(std::time::Instant::now);
+        req.submitted
+            .get_or_insert_with(Submitted::now)
+            .ticket
+            .get_or_insert_with(|| QueueTicket::new(self.metrics.clone()));
         dump::tap(&mut req);
         self.tx
             .send(req)
@@ -1172,11 +1217,15 @@ fn run_request_diffusion(
         None
     };
     let t_prefilled = std::time::Instant::now();
-    let stats = |t_prefilled: std::time::Instant| RunStats {
+    // a canvas's first token exists once its first block is accepted, not
+    // when the prompt is in KV
+    let mut first_block: Option<std::time::Instant> = None;
+    let stats = |t_prefilled: std::time::Instant, first_block| RunStats {
         sampled_stop: false,
         queued_ms,
         prefill_ms: dur_ms(t_prefilled.saturating_duration_since(t_admit)),
         decode_ms: dur_ms(t_prefilled.elapsed()),
+        prefilled_at: first_block,
         spec_drafted: 0,
         spec_accepted: 0,
         kv_pages: 0,
@@ -1195,9 +1244,10 @@ fn run_request_diffusion(
                 return;
             }
         };
+        first_block.get_or_insert_with(std::time::Instant::now);
         for &id in &block {
             if req.stop_tokens.contains(&id) {
-                finish_sampled_stop(&req.events, metrics, stats(t_prefilled));
+                finish_sampled_stop(&req.events, metrics, stats(t_prefilled, first_block));
                 return;
             }
             if req
@@ -1223,9 +1273,10 @@ fn run_request_diffusion(
         }
         base += block.len();
     }
-    let _ = req
-        .events
-        .send(TokenEvent::Done(FinishReason::Length, stats(t_prefilled)));
+    let _ = req.events.send(TokenEvent::Done(
+        FinishReason::Length,
+        stats(t_prefilled, first_block),
+    ));
 }
 
 /// The batched loop for a BLOCK-DIFFUSION backend (DiffusionGemma): up to
@@ -1266,6 +1317,8 @@ fn run_batched_diffusion(
         queued_ms: u32,
         t_admit: std::time::Instant,
         t_prefilled: std::time::Instant,
+        /// When the first block was accepted: the first token. None on a read.
+        first_block: Option<std::time::Instant>,
     }
     impl DSlot {
         fn stats(&self) -> RunStats {
@@ -1274,6 +1327,7 @@ fn run_batched_diffusion(
                 queued_ms: self.queued_ms,
                 prefill_ms: dur_ms(self.t_prefilled.saturating_duration_since(self.t_admit)),
                 decode_ms: dur_ms(self.t_prefilled.elapsed()),
+                prefilled_at: self.first_block,
                 spec_drafted: 0,
                 spec_accepted: 0,
                 kv_pages: 0,
@@ -1296,7 +1350,7 @@ fn run_batched_diffusion(
         while let Some(k) = slots.iter().position(Option::is_none) {
             let idle =
                 slots.iter().all(Option::is_none) && pending.is_empty() && mm_pending.is_empty();
-            let req = if idle {
+            let mut req = if idle {
                 match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                     Ok(r) => quiet.end(r),
                     Err(RecvTimeoutError::Timeout) if ctl.stop_requested() => return,
@@ -1314,9 +1368,7 @@ fn run_batched_diffusion(
                 }
             };
             let t_admit = std::time::Instant::now();
-            let queued_ms = req
-                .submitted
-                .map_or(0, |t| dur_ms(t_admit.saturating_duration_since(t)));
+            let queued_ms = req.submitted.take().map_or(0, |t| t.waited_ms(t_admit));
             // what a canvas cannot carry, refused by name (the serial loop's
             // rules); a read's canvas is checked like the serial path's. An
             // image prompt prefills through the backend's multimodal slot
@@ -1404,6 +1456,7 @@ fn run_batched_diffusion(
                 queued_ms,
                 t_admit,
                 t_prefilled: t_admit,
+                first_block: None,
             });
             match req.mm_chunks {
                 Some(chunks) => mm_pending.push((k, chunks)),
@@ -1602,6 +1655,7 @@ fn run_batched_diffusion(
                     continue;
                 }
             };
+            s.first_block.get_or_insert_with(std::time::Instant::now);
             generator.canvas_close(h);
             s.canvas = None;
             s.steps = 0;
@@ -1653,7 +1707,9 @@ fn run_batched_diffusion(
 /// allocated after it (the warm-up's drafter state, grow-on-demand scratch),
 /// and the manager's reconciler measured NVML against that stale figure:
 /// 2.6-21.8 GB of "drift" on a healthy runner, warned every two seconds for
-/// days.
+/// days. The MoE slot cache counters that need a device sync ride the same
+/// cadence: armed at warm-up (as 0), current within a second while serving,
+/// final once idle.
 fn refresh_model_mem(
     generator: &dyn Generator,
     metrics: &EngineMetrics,
@@ -1666,6 +1722,23 @@ fn refresh_model_mem(
     *last = Some(std::time::Instant::now());
     if let Some(b) = generator.device_mem_used() {
         metrics.model_mem_bytes.store(b, Relaxed);
+    }
+    if let Some(s) = generator.moe_slot_stats_synced() {
+        metrics.store_moe_slots(s);
+    }
+}
+
+/// Copy the family's cache ledgers (prefix checkpoints, MoE expert slots)
+/// into the published counters. Host counters only, so every pass can afford
+/// it; a family that reports neither leaves both families off `/metrics`.
+/// The serial loop calls it after each request, so there the counters lag
+/// by the request in flight.
+fn publish_model_counters(generator: &dyn Generator, metrics: &EngineMetrics) {
+    if let Some(s) = generator.prefix_state_stats() {
+        metrics.store_prefix_state(s);
+    }
+    if let Some(s) = generator.moe_slot_stats() {
+        metrics.store_moe_slots(s);
     }
 }
 
@@ -1745,14 +1818,12 @@ fn system_memory() -> Option<(u64, u64)> {
     }
 }
 
-fn run_request(generator: &mut dyn Generator, req: GenRequest, metrics: &EngineMetrics) {
+fn run_request(generator: &mut dyn Generator, mut req: GenRequest, metrics: &EngineMetrics) {
     generator.reset();
     // Phase anchors: the serial loop picks a request up as soon as the
     // previous one finishes, so queue = submit -> here.
     let t_admit = std::time::Instant::now();
-    let queued_ms = req
-        .submitted
-        .map_or(0, |s| dur_ms(t_admit.saturating_duration_since(s)));
+    let queued_ms = req.submitted.take().map_or(0, |s| s.waited_ms(t_admit));
 
     if req.prompt.is_empty() {
         let _ = req
@@ -1783,7 +1854,6 @@ fn run_request(generator: &mut dyn Generator, req: GenRequest, metrics: &EngineM
         )));
         return;
     }
-    let mut req = req;
     req.max_tokens = req.max_tokens.min(room);
 
     // telemetry: one active sequence, prefilling now; reset to idle on any exit.
@@ -1921,6 +1991,7 @@ fn run_request(generator: &mut dyn Generator, req: GenRequest, metrics: &EngineM
                         queued_ms,
                         prefill_ms: dur_ms(t_read.saturating_duration_since(t_admit)),
                         decode_ms: dur_ms(t_read.elapsed()),
+                        prefilled_at: None,
                         spec_drafted: 0,
                         spec_accepted: 0,
                         kv_pages: 0,
@@ -1954,6 +2025,7 @@ fn run_request(generator: &mut dyn Generator, req: GenRequest, metrics: &EngineM
         queued_ms,
         prefill_ms: dur_ms(t_prefilled.saturating_duration_since(t_admit)),
         decode_ms: dur_ms(t_prefilled.elapsed()),
+        prefilled_at: Some(t_prefilled),
         spec_drafted: 0,
         spec_accepted: 0,
         kv_pages: 0, // serial path: no paged pool
@@ -2272,7 +2344,8 @@ impl Slot {
             mm: req.mm_chunks.take(),
             recompute: false,
             metrics,
-            submitted: req.submitted,
+            // admitted: dropping the ticket takes it off `requests_waiting`
+            submitted: req.submitted.take().map(|s| s.at),
             admitted: std::time::Instant::now(),
             prefill_done: None,
             chunk_started: None,
@@ -2322,6 +2395,7 @@ impl Slot {
             queued_ms,
             prefill_ms,
             decode_ms,
+            prefilled_at: self.prefill_done,
             spec_drafted: self.spec_drafted,
             spec_accepted: self.spec_accepted,
             kv_pages: (self.pos as usize).div_ceil(crate::kv_pool::BLOCK_TOKENS) as u32,
@@ -2736,7 +2810,10 @@ fn admit(
     let max_ctx = generator.max_context();
     if paddock_models::dev_var_os!("PADDOCK_REQ_TRACE").is_some() {
         tracing::info!(
-            queued_ms = req.submitted.map(|t| t.elapsed().as_secs_f64() * 1000.),
+            queued_ms = req
+                .submitted
+                .as_ref()
+                .map(|t| t.at.elapsed().as_secs_f64() * 1000.),
             "req-trace: admit {} tokens at {}",
             req.prompt.len(),
             trace_us()
@@ -3380,6 +3457,7 @@ fn run_batched(
         if let Some(rep) = generator.tier_report() {
             metrics.tier.store(&rep);
         }
+        publish_model_counters(generator, metrics);
         // P5b admission watermark: free blocks the pool has for new prefills this
         // tick (None = no pool -> admit by slots only). Decremented per admit by
         // the prompt's block estimate; the try_recv loop stops once it nears the
@@ -7301,6 +7379,59 @@ mod usage_tests {
         assert_eq!(spec_live_slots(&slots, &chunking), [1]);
         chunking.remove(&0);
         assert_eq!(spec_live_slots(&slots, &chunking), [0, 1]);
+    }
+
+    /// A family with a pinned MoE slot cache: its counters live on the
+    /// device, so only the synced read reports them.
+    struct PinnedSlots(Option<(u64, u64)>);
+
+    impl Generator for PinnedSlots {
+        fn reset(&mut self) {}
+        fn forward(&mut self, _token: u32) -> Result<Vec<f32>, GenError> {
+            Ok(vec![0.0, 1.0])
+        }
+        fn vocab(&self) -> usize {
+            2
+        }
+        fn forward_prefill_stream(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, GenError> {
+            Ok(vec![0.0, 1.0])
+        }
+        fn moe_slot_stats_synced(&self) -> Option<(u64, u64)> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn moe_cache_counters_publish_at_zero_then_count_once_a_second() {
+        let m = EngineMetrics::default();
+        let slots = |m: &EngineMetrics| {
+            (
+                m.moe_slots_armed.load(Relaxed),
+                m.moe_slot_hits.load(Relaxed),
+                m.moe_slot_misses.load(Relaxed),
+            )
+        };
+        let mut g = PinnedSlots(Some((0, 0)));
+        publish_model_counters(&g, &m);
+        assert_eq!(
+            slots(&m),
+            (0, 0, 0),
+            "the per-pass publish takes no device sync"
+        );
+        // the warm-up refresh arms a seated cache; here it has served nothing
+        refresh_model_mem(&g, &m, &mut None, MODEL_MEM_REFRESH);
+        assert_eq!(slots(&m), (1, 0, 0));
+        let mut seen = None;
+        g.0 = Some((5, 3));
+        refresh_model_mem(&g, &m, &mut seen, MODEL_MEM_REFRESH);
+        assert_eq!(slots(&m), (1, 5, 3));
+        // a busy pass inside the second does not sync again
+        g.0 = Some((13, 3));
+        refresh_model_mem(&g, &m, &mut seen, MODEL_MEM_REFRESH);
+        assert_eq!(slots(&m), (1, 5, 3));
+        // going idle reads the final figure
+        refresh_model_mem(&g, &m, &mut None, MODEL_MEM_REFRESH);
+        assert_eq!(slots(&m), (1, 13, 3));
     }
 
     /// A generator whose multimodal prefill runs a row count deliberately
