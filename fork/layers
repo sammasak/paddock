@@ -18,7 +18,7 @@ upstream = "is upstream"
 name = "L1"
 branch = "upstream/nix"
 base = "L0"
-paths = ["flake.nix", "flake.lock", "nix/*", "README.md", ".gitignore"]
+paths = ["flake.nix", "flake.lock", "nix/*", "README.md", ".gitignore", ".github/REVIEW_RUBRIC.md"]
 budget = { files = 15, lines = 700 }
 class = "local"
 upstream = "submitted"

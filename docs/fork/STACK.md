@@ -10,7 +10,7 @@ catch-up plan: sammasak/paddock#65. `fork/layers` is the machine-readable form o
 | L | Branch | Base | Purpose | Belongs here | Does not belong here |
 |---|---|---|---|---|---|
 | L0 | `upstream/main-mirror` | truespar `main` | Upstream, fast-forward only | Nothing of ours | Any commit of ours |
-| L1 | `upstream/nix` | L0 | Nix flake and packages (#44) | `flake.*`, `nix/*`, the README's Nix section, `.gitignore` | Engine code, dev shell, host config |
+| L1 | `upstream/nix` | L0 | Nix flake and packages (#44), the fork PR review rubric (#67) | `flake.*`, `nix/*`, the README's Nix section, `.gitignore`, `.github/REVIEW_RUBRIC.md` | Engine code, dev shell, host config |
 | L2 | `upstream/devenv-v2` | L1 | Dev shell (#59) and the stack's own tooling | `devenv.*`, its README paragraph and flake source filter, `fork/*`, `docs/fork/*` | perf tooling (L2b), code |
 | L2b | `stack/2b-perf` | L2 | `perf:*` bench, compare and profiles | `perf/*` (its own devenv module `perf/devenv.nix`), one import line in `devenv.nix` | Engine changes, bench records |
 | L3 | `stack/3-fixes` | L2b | Small engine fixes, each an upstream candidate | Surgical edits under `crates/*`, `packs/cuda/src/moe/offload.cuh`, with their tests | Features, config, docs |
