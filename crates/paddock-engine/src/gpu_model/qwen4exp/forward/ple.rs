@@ -337,6 +337,59 @@ fn gather_threads(rows: usize) -> usize {
 }
 
 impl Qwen4ExpGpu {
+    /// The GGUF host lane, once the last load has read the file (MTP head,
+    /// tower, expert cache): release everything mapped but the n-gram table,
+    /// then fault the table in.
+    ///
+    /// Every other tensor was copied to the device, yet the mapping kept it
+    /// resident: on GB10 the 38 GB first shard held the page cache while the
+    /// 21.8 GB table the walks read rows from stayed 2-9% resident, so each
+    /// 8K prompt refaulted ~300 MB of 4 KB pages from the disk, and the
+    /// reclaim and compaction behind that made random prompts 5-27% slower.
+    /// Host-mapped experts keep the mapping (their ranges are read at run
+    /// time); `PADDOCK_Q4X_KEEP_MAP` keeps it for A/Bs.
+    pub fn settle_host_mapping(&self) {
+        if self.expert_host_bytes() > 0
+            || std::env::var("PADDOCK_Q4X_KEEP_MAP").is_ok_and(|v| v != "0")
+        {
+            return;
+        }
+        let (map, name) = match &self.st {
+            PleSource::Gguf { map, name, .. } => (map, name),
+            PleSource::St(st) => {
+                // the safetensors lane warmed its table at load; keep its
+                // shards (none when the table went to the device)
+                let host = self.ple_host.iter().any(Option::is_some);
+                let released =
+                    st.release_except(|n| host && n.contains("ple_embedding.ngram_embedding"));
+                eprintln!(
+                    "[q4x-ple] released {:.1} GiB of the load-time mapping",
+                    released as f64 / (1u64 << 30) as f64
+                );
+                return;
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let released = map.release_except(&[name.as_str()]);
+        let table = map.tensor_bytes(name).map_or(0, |(_, b)| b.len() as u64);
+        // warm only a table the box can keep: one that cannot stay cached
+        // would cycle through the cache at load for nothing
+        let room = crate::host_memory::sample().is_some_and(|m| m.available > table + (4 << 30));
+        let warmed = if room {
+            map.warm_tensor(name).unwrap_or(0)
+        } else {
+            0
+        };
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "[q4x-ple] released {:.1} GiB of the load-time mapping; warmed {:.1} of {:.1} GiB of n-gram table in {:.1}s",
+            gib(released),
+            gib(warmed as u64),
+            gib(table),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
     /// Decode the host lane's staged PLE rows on the host instead of on the
     /// device (a gate instrument: the device decode must give the same bits).
     /// Returns whether any layer reads its table on the host lane.
@@ -375,10 +428,36 @@ impl Qwen4ExpGpu {
             let t_ids = t0.elapsed();
             let rows = ids.len();
             let rb = host.row_bytes();
-            self.ple_stage.clear();
-            self.ple_stage.resize(rows * rb, 0);
-            let threads = host.gather(&self.st, &ids, &mut self.ple_stage)?;
+            // gathered ahead while the walk before ran (`ple_prefetch`) for
+            // these very runs over these very tokens - the key is all the rows
+            // are a function of, so a prefetch another staging passes by (a
+            // decode band's rows) waits for its walk
+            let hit = self.ple_pre.as_ref().is_some_and(|(l, key, _)| {
+                *l == li && key.0 == runs && key.1 == ple_stream_hash(&self.stream, runs)
+            });
+            let threads = match self.ple_pre.take() {
+                Some((_, _, pre)) if hit => {
+                    // the staging buffer it replaces is the next prefetch's
+                    let spare = std::mem::replace(&mut self.ple_stage, pre);
+                    self.ple_pre = Some((usize::MAX, (Vec::new(), 0), spare));
+                    0
+                }
+                other => {
+                    self.ple_pre = other;
+                    self.ple_stage.clear();
+                    self.ple_stage.resize(rows * rb, 0);
+                    host.gather(&self.st, &ids, &mut self.ple_stage)?
+                }
+            };
             let t_gather = t0.elapsed();
+            if total > self.slots {
+                tracing::debug!(
+                    rows,
+                    threads,
+                    ms = (t_gather - t_ids).as_secs_f64() * 1e3,
+                    "qwen4exp PLE gather"
+                );
+            }
             if self.exec.has_q4x_ple_rows() && !self.ple_host_decode {
                 self.exec.upload_u8(&self.ple_stage, &mut self.ple_raw)?;
                 self.exec.q4x_ple_rows(
@@ -406,6 +485,68 @@ impl Qwen4ExpGpu {
         }
         Ok(())
     }
+}
+
+impl Qwen4ExpGpu {
+    /// Gather the host-lane PLE rows a walk over `runs` (as `stage_ple`
+    /// takes them) will stage, ahead of it: called while the walk before it
+    /// runs - the host waits on that walk next - so the walk's staging finds
+    /// its rows gathered instead of holding the GPU idle for the gather
+    /// (~35-39 ms a 4096-row walk on GB10, warm). The first host-lane PLE
+    /// layer only (Qwen4 has one); a walk over other runs gathers as before.
+    pub(super) fn ple_prefetch(
+        &mut self,
+        runs: &[(usize, usize, usize)],
+    ) -> Result<(), GpuModelError> {
+        let heads = self.cfg.ple_heads();
+        let total: usize = runs.iter().map(|r| r.2).sum();
+        for li in 0..self.cfg.n_layer {
+            let Some(ple) = self.layers[li].ple.as_ref() else {
+                continue;
+            };
+            let Some(host) = self.ple_host[li].as_ref().filter(|_| ple.table.is_none()) else {
+                return Ok(());
+            };
+            let mut ids = Vec::with_capacity(total * heads);
+            for &(sl, first, n) in runs {
+                ids.extend(ple_row_ids(&self.cfg, ple, &self.stream[sl], first, n)?);
+            }
+            let t0 = std::time::Instant::now();
+            let mut rows = self.ple_pre.take().map(|p| p.2).unwrap_or_default();
+            rows.clear();
+            rows.resize(ids.len() * host.row_bytes(), 0);
+            // as many threads as the walk's own gather: rows the page cache
+            // dropped come off the disk, and two threads took 0.8-3.9 s for
+            // a walk's rows on GB10 where eight took ~80 ms
+            host.gather(&self.st, &ids, &mut rows)?;
+            let key = (runs.to_vec(), ple_stream_hash(&self.stream, runs));
+            self.ple_pre = Some((li, key, rows));
+            tracing::debug!(
+                rows = ids.len(),
+                ms = t0.elapsed().as_secs_f64() * 1e3,
+                "qwen4exp PLE prefetch"
+            );
+            return Ok(());
+        }
+        Ok(())
+    }
+}
+
+/// With its runs, what a walk's PLE rows are a function of: every token of
+/// each run's stream up to the run's end (the n-gram hash reads back from
+/// each row).
+fn ple_stream_hash(streams: &[Vec<i64>], runs: &[(usize, usize, usize)]) -> u64 {
+    let mut h = 0u64;
+    for &(sl, first, n) in runs {
+        let stream = streams
+            .get(sl)
+            .map_or(&[][..], |s| &s[..(first + n).min(s.len())]);
+        for &t in stream {
+            h = (h.rotate_left(5) ^ t as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        h = (h.rotate_left(5) ^ stream.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h
 }
 
 /// Bytes one `width`-wide row occupies in the host row decoder's types.

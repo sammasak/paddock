@@ -22,9 +22,10 @@
 //! and full context for every slot, and holds the rest while it can.
 //!
 //! In-walk checkpoints: a prefill walk writes the state at its cut rows from
-//! inside itself (`CkptSink`) into a flat staging blob per cut - pages are
-//! not contiguous - and the blob commits into the checkpoint's pages after
-//! the walk (`commit_staged`), nemotron's staged cuts.
+//! inside itself (`CkptSink`) into a flat staging slot per cut - pages are
+//! not contiguous - and files each GDN layer's part of every cut into the
+//! checkpoints' pages as soon as that layer has run (`CkptSink::commit_layer`),
+//! so a slot holds one layer, not a whole record.
 //!
 //! The walk continues a sequence mid-way (`walk_span` with `from > 0`):
 //! attention already takes per-row positions against the slot's cache, the
@@ -54,9 +55,20 @@ pub(super) const MIN_SNAPSHOT_LEN: usize = 3 * BLOCK_TOKENS;
 /// A resume must skip at least this much, or the restore costs more than the
 /// rows it saves (two pages).
 const MIN_RESUME: usize = 2 * BLOCK_TOKENS;
-/// In-walk cuts a walk carries at most (a prompt's three: the trailing pair
-/// and the back-off boundary), so staging blobs.
+/// In-walk cuts a prompt takes in one walk at most (the trailing pair and the
+/// back-off boundary).
 pub(super) const STAGED_CUTS: usize = 3;
+
+/// Staging slots for an instance of `slots` seats: every seat's prompt brings
+/// its cuts into one walk, since a burst of short prompts finishes together
+/// (chunked.rs). A slot holds one GDN layer's part of a cut - the walk files
+/// each layer as soon as it has run - so this costs ~2 MB a slot at Qwen4's
+/// shape. It used to stage whole records (~66 MB each), which capped a walk at
+/// four prompts' cuts: a 32-request burst of 159-token prompts finished six a
+/// walk, first tokens spread over 0.3..2.7 s.
+pub(super) fn staged_blobs(slots: usize) -> usize {
+    STAGED_CUTS * slots.max(1)
+}
 
 /// The checkpoint boundaries for a prompt: its last two full page boundaries,
 /// ascending ([0, 0] when the prompt is too short). Two, not one: a re-rendered
@@ -76,8 +88,9 @@ pub(super) fn ckpt_cuts(t_len: usize) -> [usize; 3] {
     [back, b1.saturating_sub(BLOCK_TOKENS), b1]
 }
 
-/// One checkpoint's record, in f32 elements: per GDN layer, in layer order,
-/// the recurrence then its conv window, then the PLE ring.
+/// One checkpoint's record, in f32 words: per GDN layer, in layer order,
+/// the recurrence then its conv window, then the PLE ring. The recurrence
+/// counts the words its state class stores (half its elements in f16).
 #[derive(Clone, Copy)]
 pub(super) struct CkptGeometry {
     pub(super) st_elems: usize,
@@ -93,7 +106,7 @@ impl CkptGeometry {
             .iter()
             .filter(|b| matches!(b, Qwen4ExpBlock::Gdn))
             .count();
-        let st_elems = cfg.gdn_v_heads * cfg.gdn_k_dim * cfg.gdn_v_dim;
+        let st_elems = super::forward::st_words(cfg.gdn_v_heads * cfg.gdn_k_dim * cfg.gdn_v_dim);
         let win_elems = (cfg.gdn_conv - 1) * cfg.gdn_qkv_rows();
         let ple_elems = if cfg.ple_layers.is_empty() {
             0
@@ -111,30 +124,128 @@ impl CkptGeometry {
     pub(super) fn bytes(&self) -> u64 {
         (self.ckpt_f32 * 4) as u64
     }
+
+    /// One GDN layer's part of a record: its recurrence, then its conv window.
+    pub(super) fn layer_f32(&self) -> usize {
+        self.st_elems + self.win_elems
+    }
+
+    /// The staging plane for `slots` seats, in f32: a walk's slots (one GDN
+    /// layer's part each, then each slot's PLE ring) or one whole record (the
+    /// reply checkpoint rebuilds in slot 0), whichever is larger.
+    pub(super) fn staging_f32(&self, slots: usize) -> usize {
+        (staged_blobs(slots) * (self.layer_f32() + self.ple_elems)).max(self.ckpt_f32)
+    }
 }
 
-/// The staging blobs as a prefill walk writes in-walk checkpoints into them
-/// - the checkpoint record's layout, `idx` a staging blob (`STAGED_CUTS`).
+/// The staging plane as checkpoint state is written into it, `idx` a staging
+/// slot (`staged_blobs`): a walk's in-walk cuts (`PrefixCache::walk_sink`),
+/// one GDN layer's part a slot, or whole records in the checkpoint's own
+/// layout (`PrefixCache::ckpt_sink`, the reply checkpoint's rebuild).
 pub(super) struct CkptSink<'a> {
     pub(super) pool: &'a mut CudaSlice<f32>,
-    pub(super) ckpt_f32: usize,
+    ckpt_f32: usize,
     pub(super) st_elems: usize,
     pub(super) win_elems: usize,
+    walk: Option<WalkFiling<'a>>,
+}
+
+/// What a walk's sink files: after each GDN layer that layer's part of every
+/// cut, at the walk's end every cut's PLE ring - batched-copy triples into
+/// each cut's reserved checkpoint pages, worked out before the walk.
+struct WalkFiling<'a> {
+    /// the first PLE ring's element, past every slot's layer part
+    ple_base: usize,
+    ple_elems: usize,
+    layers: Vec<Vec<u64>>,
+    ple: Vec<u64>,
+    descs: &'a mut CudaSlice<u64>,
+    max_descs: usize,
 }
 
 impl CkptSink<'_> {
-    /// Element offset of GDN layer `gdn_ord`'s recurrence in blob `idx`.
+    /// f32-word offset of GDN layer `gdn_ord`'s recurrence in slot `idx`.
     pub(super) fn state_off(&self, idx: u32, gdn_ord: usize) -> usize {
-        idx as usize * self.ckpt_f32 + gdn_ord * (self.st_elems + self.win_elems)
+        let lf = self.st_elems + self.win_elems;
+        match self.walk {
+            Some(_) => idx as usize * lf,
+            None => idx as usize * self.ckpt_f32 + gdn_ord * lf,
+        }
     }
-    /// Element offset of GDN layer `gdn_ord`'s conv window in blob `idx`.
+    /// f32-word offset of GDN layer `gdn_ord`'s conv window in slot `idx`.
     pub(super) fn win_off(&self, idx: u32, gdn_ord: usize) -> usize {
         self.state_off(idx, gdn_ord) + self.st_elems
     }
-    /// Element offset of the PLE ring in blob `idx` (after all `n_gdn`).
+    /// f32-word offset of the PLE ring in slot `idx` (after all `n_gdn`).
     pub(super) fn ple_off(&self, idx: u32, n_gdn: usize) -> usize {
-        idx as usize * self.ckpt_f32 + n_gdn * (self.st_elems + self.win_elems)
+        match &self.walk {
+            Some(w) => w.ple_base + idx as usize * w.ple_elems,
+            None => idx as usize * self.ckpt_f32 + n_gdn * (self.st_elems + self.win_elems),
+        }
     }
+    /// f32 words from one slot's recurrence to the next (the strided writers).
+    pub(super) fn cut_stride(&self) -> usize {
+        match self.walk {
+            Some(_) => self.st_elems + self.win_elems,
+            None => self.ckpt_f32,
+        }
+    }
+    /// File GDN layer `gdn_ord`'s part of every cut into its checkpoint (a
+    /// walk's sink; nothing on a whole-record one) - after the layer's passes
+    /// wrote it and before the next layer's reuse the slots, which stream
+    /// order keeps.
+    pub(super) fn commit_layer(
+        &mut self,
+        exec: &GpuExecutor,
+        gdn_ord: usize,
+    ) -> Result<(), GpuModelError> {
+        let Some(WalkFiling {
+            layers,
+            descs,
+            max_descs,
+            ..
+        }) = self.walk.as_mut()
+        else {
+            return Ok(());
+        };
+        match layers.get(gdn_ord) {
+            Some(d) => run_descs(exec, descs, *max_descs, d),
+            None => Ok(()),
+        }
+    }
+    /// File every cut's PLE ring (a walk's sink, once the walk has run).
+    pub(super) fn commit_ple(&mut self, exec: &GpuExecutor) -> Result<(), GpuModelError> {
+        let Some(WalkFiling {
+            ple,
+            descs,
+            max_descs,
+            ..
+        }) = self.walk.as_mut()
+        else {
+            return Ok(());
+        };
+        run_descs(exec, descs, *max_descs, ple)
+    }
+}
+
+/// Run batched-copy triples through `buf` (`max_descs` triples a launch).
+fn run_descs(
+    exec: &GpuExecutor,
+    buf: &mut CudaSlice<u64>,
+    max_descs: usize,
+    descs: &[u64],
+) -> Result<(), GpuModelError> {
+    for chunk in descs.chunks(3 * max_descs) {
+        let n = chunk.len() / 3;
+        {
+            let mut v = buf.slice_mut(0..chunk.len());
+            exec.stream
+                .memcpy_htod(chunk, &mut v)
+                .map_err(|e| GpuError::Driver(e.to_string()))?;
+        }
+        exec.batched_copy(buf, n)?;
+    }
+    Ok(())
 }
 
 /// FNV-1a over a prompt's ids: which prompt took an in-walk checkpoint.
@@ -180,8 +291,10 @@ pub(super) struct PrefixCache {
     geo: CkptGeometry,
     /// a checkpoint's record over a page's slots in every pool plane
     layout: PageLayout,
-    /// `[STAGED_CUTS][ckpt_f32]`: in-walk cuts before they commit into pages
+    /// `staging_f32` elements: a walk's in-walk cuts before they are filed,
+    /// or the reply checkpoint's record
     stage: CudaSlice<f32>,
+    blobs: usize,
     /// batched-copy descriptors (src, dst, bytes) x max_descs
     descs: CudaSlice<u64>,
     max_descs: usize,
@@ -236,7 +349,8 @@ impl PrefixCache {
         // record part opens and closes
         let parts = 2 * geo.ckpt_f32.max(1) / (geo.st_elems + geo.win_elems).max(1) + 2;
         let max_descs = pages * layout.planes().len() + 2 * parts + 8;
-        let stage = exec.alloc(STAGED_CUTS * geo.ckpt_f32)?;
+        let blobs = staged_blobs(slots);
+        let stage = exec.alloc(geo.staging_f32(slots))?;
         let descs = exec.alloc_u64(3 * max_descs)?;
         tracing::info!(
             "qwen4exp prefix cache: zero-copy radix over the KV pool; a checkpoint is {} MB \
@@ -247,6 +361,7 @@ impl PrefixCache {
             geo,
             layout,
             stage,
+            blobs,
             descs,
             max_descs,
             last_reused: vec![0; slots],
@@ -479,13 +594,72 @@ impl PrefixCache {
         }
     }
 
-    /// The staging blobs as a prefill walk writes in-walk checkpoints.
+    /// How many in-walk cuts one walk can stage.
+    pub(super) fn stage_blobs(&self) -> usize {
+        self.blobs
+    }
+
+    /// The staging plane as whole records in the checkpoint's own layout -
+    /// the reply checkpoint's rebuild in slot 0 (a walk takes `walk_sink`).
     pub(super) fn ckpt_sink(&mut self) -> CkptSink<'_> {
         CkptSink {
             pool: &mut self.stage,
             ckpt_f32: self.geo.ckpt_f32,
             st_elems: self.geo.st_elems,
             win_elems: self.geo.win_elems,
+            walk: None,
+        }
+    }
+
+    /// The staging slots as a walk writes its in-walk cuts: slot `b` files
+    /// into reserved checkpoint `ckpts[b]`, its GDN layers' parts as the walk
+    /// runs them (`CkptSink::commit_layer`) and its PLE ring at the end
+    /// (`CkptSink::commit_ple`). `n_gdn` is the model's GDN layer count.
+    pub(super) fn walk_sink(
+        &mut self,
+        exec: &GpuExecutor,
+        pages: &KvPages,
+        ckpts: &[u32],
+        n_gdn: usize,
+    ) -> CkptSink<'_> {
+        debug_assert!(ckpts.len() <= self.blobs, "more cuts than staging slots");
+        let g = self.geo;
+        let lf = g.layer_f32();
+        let ple_base = self.blobs * lf;
+        let mut layers = vec![Vec::new(); n_gdn];
+        let mut ple = Vec::new();
+        if let Some(radix) = pages.radix.as_ref() {
+            let (sp, _g) = self.stage.device_ptr(&exec.stream);
+            let at = |e: usize| sp + (4 * e) as u64;
+            for (b, &idx) in ckpts.iter().enumerate() {
+                let ck = radix.state_pages(idx);
+                for (ord, out) in layers.iter_mut().enumerate() {
+                    let off = (4 * ord * lf) as u64;
+                    let len = (4 * lf) as u64;
+                    self.layout
+                        .push_copy(ck, off, at(b * lf), len, Dir::ToPages, out);
+                }
+                if g.ple_elems > 0 {
+                    let (off, len) = ((4 * n_gdn * lf) as u64, (4 * g.ple_elems) as u64);
+                    let src = at(ple_base + b * g.ple_elems);
+                    self.layout
+                        .push_copy(ck, off, src, len, Dir::ToPages, &mut ple);
+                }
+            }
+        }
+        CkptSink {
+            pool: &mut self.stage,
+            ckpt_f32: g.ckpt_f32,
+            st_elems: g.st_elems,
+            win_elems: g.win_elems,
+            walk: Some(WalkFiling {
+                ple_base,
+                ple_elems: g.ple_elems,
+                layers,
+                ple,
+                descs: &mut self.descs,
+                max_descs: self.max_descs,
+            }),
         }
     }
 
@@ -546,6 +720,21 @@ impl PrefixCache {
             from: self.walk_from.get(slot).copied().flatten(),
         });
         self.attach_staged(tokens, cut, idx, pages, src, "in-walk cut")
+    }
+
+    /// Attach reserved checkpoint `idx` at `cut` of `tokens` - an in-walk
+    /// cut of a walk that packed several prompts. No walk of this prompt
+    /// alone repeats that one, so a re-send resumes from the checkpoint
+    /// itself (as from a walk-boundary checkpoint); on a miss the index and
+    /// its pages go back.
+    pub(super) fn attach_shared(
+        &mut self,
+        tokens: &[u32],
+        cut: usize,
+        idx: u32,
+        pages: &mut KvPages,
+    ) -> bool {
+        self.attach_staged(tokens, cut, idx, pages, None, "in-walk cut (packed walk)")
     }
 
     /// Attach reserved checkpoint `idx` - a reply checkpoint a speculative
@@ -654,16 +843,6 @@ impl PrefixCache {
     }
 
     fn run_descs(&mut self, exec: &GpuExecutor, descs: &[u64]) -> Result<(), GpuModelError> {
-        for chunk in descs.chunks(3 * self.max_descs) {
-            let n = chunk.len() / 3;
-            {
-                let mut v = self.descs.slice_mut(0..chunk.len());
-                exec.stream
-                    .memcpy_htod(chunk, &mut v)
-                    .map_err(|e| GpuError::Driver(e.to_string()))?;
-            }
-            exec.batched_copy(&self.descs, n)?;
-        }
-        Ok(())
+        run_descs(exec, &mut self.descs, self.max_descs, descs)
     }
 }

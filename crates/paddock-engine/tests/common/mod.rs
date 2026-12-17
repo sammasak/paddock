@@ -171,6 +171,25 @@ pub fn qwen4exp_exact_kv() {
     ONCE.call_once(|| unsafe { std::env::set_var("PADDOCK_Q38FN_KV8", "0") });
 }
 
+/// A recurrent-state plane at the process's state class (`dn_state_esz`):
+/// under the f16 class (`PADDOCK_DN_STATE_F16=1`) two halves a word, so a
+/// walk reads these values rather than an f32 word's halves.
+pub fn state_plane(vals: &[f32]) -> Vec<f32> {
+    if GpuExecutor::dn_state_esz() != 2 {
+        return vals.to_vec();
+    }
+    let h = |x: f32| u32::from(half::f16::from_f32(x).to_bits());
+    vals.chunks(2)
+        .map(|p| f32::from_bits(h(p[0]) | h(p.get(1).copied().unwrap_or(0.0)) << 16))
+        .collect()
+}
+
+/// f32 words `elems` state elements take at the process's state class: host
+/// slices of a state plane count these, kernel offsets count elements.
+pub fn state_words(elems: usize) -> usize {
+    (elems * GpuExecutor::dn_state_esz() as usize).div_ceil(4)
+}
+
 pub fn gpu() -> Option<GpuExecutor> {
     // A `--features static-pack` test build gates the kernels linked INTO it,
     // the same table the release runner ships - not whatever .so is lying in
@@ -318,6 +337,8 @@ pub const KOLIBRI_Q4KM: &[&str] = &[
 ];
 /// The compressed-tensors NVFP4 checkpoint directory.
 pub const KOLIBRI_NVFP4: &[&str] = &["Kolibri-1-NVFP4"];
+/// Aleph Alpha's official Kolibri 1.1 GGUF (the catalog's q4).
+pub const KOLIBRI11_Q4KM: &[&str] = &["Kolibri-1.1-GGUF/Kolibri-1.1-Q4_K_M.gguf"];
 /// Ricursive's Ripple-65B Preview, the official ModelOpt NVFP4 dir.
 pub const RIPPLE_NVFP4: &[&str] = &["Ripple-65B-Preview-NVFP4"];
 /// Its official DFlash2 drafter (BF16 safetensors dir).
