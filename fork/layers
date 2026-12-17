@@ -48,7 +48,8 @@ name = "L3"
 branch = "stack/3-fixes"
 base = "L2b"
 paths = ["crates/*", "packs/cuda/src/moe/offload.cuh"]
-budget = { files = 12, lines = 700 }
+# GPU window 1 added the f16 state-plane bound (deltanet.rs) and the ops/paged_ab test fixes
+budget = { files = 15, lines = 900 }
 class = "fix"
 upstream = "candidate"
 
