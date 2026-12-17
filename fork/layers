@@ -95,9 +95,17 @@ upstream = "later"
 name = "L5"
 branch = "stack/5-hostkv"
 base = "L4"
+# host K/V adds HostMappedBytes and the pinned-bytes counter (host_plane.rs), the cgroup limit
+# (host_limit.rs; S keeps its own in moe_disk.rs) and the slot_cache key (moe_cache.rs, lib.rs, example)
 paths = [
   "crates/paddock-engine/src/gpu_model/qwen4exp/*",
   "crates/paddock-engine/src/gpu/qwen4exp.rs",
+  "crates/paddock-engine/src/gpu/host_plane.rs",
+  "crates/paddock-engine/src/gpu/host_limit.rs",
+  "crates/paddock-engine/src/gpu/mod.rs",
+  "crates/paddock-engine/src/gpu/moe_cache.rs",
+  "crates/paddock-runner/src/lib.rs",
+  "paddock.example.toml",
   "crates/paddock-engine/src/kv_plan.rs",
   "crates/paddock-engine/tests/gpu_qwen4exp_*",
   "crates/paddock-runner/src/config.rs",
