@@ -14,7 +14,7 @@
 //! checked against the dense strips it replaced (the paged kernels are
 //! bit-identical twins). Heavy: `QWEN38FN_GGUF=<first shard>`;
 //! `QWEN38FN_MOE_DEVICE=1` on a unified-memory box; `Q4X_AB_CTX` sizes the
-//! batch walks' context (default 32768; 3328 on an 8 GB card).
+//! batch walks' context (default 32768; 3968 on an 8 GB card).
 
 mod common;
 
@@ -63,7 +63,7 @@ fn gguf_batch_walks_dump() {
     drop(map);
     common::qwen4exp_exact_kv();
     // 4 x 32K does not fit an 8 GB card (qwen4exp refuses a short pool), so
-    // `Q4X_AB_CTX=3328 PADDOCK_KV_STATE_CKPTS=2` sizes it there; below 9200
+    // `Q4X_AB_CTX=3968 PADDOCK_KV_STATE_CKPTS=1` sizes it there (the wave is 3967 rows); below 9200
     // the 9000-token chunked flow is left out (set both arms of an A/B alike)
     let ctx = std::env::var("Q4X_AB_CTX")
         .ok()
