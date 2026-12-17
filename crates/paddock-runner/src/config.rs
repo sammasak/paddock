@@ -23,6 +23,15 @@ pub struct KvOffload {
     pub nvme_path: Option<PathBuf>,
 }
 
+impl KvOffload {
+    /// The RAM tier's budget in bytes: `enabled` with `ram_gb` > 0, else
+    /// none. A qwen4exp load serves its K/V pool from host RAM exactly when
+    /// this is set (`pool_tier::tier_ram_bytes`).
+    pub fn ram_bytes(&self) -> Option<u64> {
+        (self.enabled && self.ram_gb > 0.0).then_some((self.ram_gb * (1u64 << 30) as f64) as u64)
+    }
+}
+
 /// `[moe_offload]` - MoE expert offload: the routed-expert planes of a MoE
 /// model live in page-locked host RAM the GPU reads over PCIe, with a VRAM
 /// slot cache of the hot experts sized from what the KV plan leaves. Lets a
@@ -35,6 +44,9 @@ pub struct KvOffload {
 pub struct MoeOffload {
     pub enabled: bool,
     pub vram_gb: Option<f64>,
+    /// Seat the VRAM slot cache of hot experts. Unset: the family's default
+    /// (on).
+    pub slot_cache: Option<bool>,
 }
 
 /// `[prefix_resume]` - the qwen35 multi-turn resume gate. A cached prefix
@@ -899,6 +911,33 @@ fn bad_env(name: &'static str, value: &str) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_kv_is_armed_only_by_kv_offload_enabled_with_ram_gb() {
+        let kv = |t: &str| {
+            toml::from_str::<Config>(t)
+                .expect("parse")
+                .kv_offload
+                .ram_bytes()
+        };
+        assert_eq!(kv(""), None);
+        assert_eq!(kv("[kv_offload]\nram_gb = 2.5\n"), None);
+        assert_eq!(kv("[kv_offload]\nenabled = true\n"), None);
+        assert_eq!(
+            kv("[kv_offload]\nenabled = true\nram_gb = 2.5\n"),
+            Some(5 << 29)
+        );
+    }
+
+    #[test]
+    fn the_slot_cache_key_parses_and_defaults_to_unset() {
+        let mo = |t: &str| toml::from_str::<Config>(t).expect("parse").moe_offload;
+        assert_eq!(mo("[moe_offload]\nenabled = true\n").slot_cache, None);
+        assert_eq!(
+            mo("[moe_offload]\nenabled = true\nslot_cache = false\n").slot_cache,
+            Some(false)
+        );
+    }
 
     #[test]
     fn a_vram_budget_written_in_gib_is_refused_with_the_mib_reading() {

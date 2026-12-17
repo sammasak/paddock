@@ -191,6 +191,7 @@
 # [moe_offload]
 # enabled = true
 # vram_gb = 6.0
+# slot_cache = false   # the VRAM slot cache of hot experts; unset = on
 
 # Override the fixed 3 GiB "graph/prefill scratch" KV-plan reserve (MiB). The
 # default is sized for 16-48 GB cards; on an 8 GB card it alone eats the whole

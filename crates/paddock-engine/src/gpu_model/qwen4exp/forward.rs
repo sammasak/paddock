@@ -861,6 +861,15 @@ impl Qwen4ExpGpu {
             return Ok(0);
         }
         let cfg = crate::gpu::moe_offload();
+        if !cfg.slot_cache_or(super::SLOT_CACHE_DEFAULT)
+            && crate::gpu::moe_cache_slots_pin().is_none()
+        {
+            tracing::info!(
+                "qwen4exp MoE expert offload: slot cache off ([moe_offload] slot_cache) - experts \
+                 serve zero-copy over PCIe"
+            );
+            return Ok(0);
+        }
         let budget = cfg.vram_bytes.map_or(budget, |cap| budget.min(cap));
         let auto = (budget / price) as usize;
         let slots = crate::gpu::moe_cache_slots_pin().unwrap_or(auto);

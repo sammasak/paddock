@@ -32,6 +32,17 @@ pub const MOE_CACHE_NONE: u32 = u32::MAX;
 pub struct MoeOffloadCfg {
     pub enabled: bool,
     pub vram_bytes: Option<u64>,
+    /// `slot_cache`: seat the VRAM slot cache of hot experts. `None` is the
+    /// family's default ([`Self::slot_cache_or`]).
+    pub slot_cache: Option<bool>,
+}
+
+impl MoeOffloadCfg {
+    /// Whether to seat the slot cache: the operator's `slot_cache`, else
+    /// `family_default`.
+    pub fn slot_cache_or(&self, family_default: bool) -> bool {
+        self.slot_cache.unwrap_or(family_default)
+    }
 }
 
 static MOE_OFFLOAD: std::sync::OnceLock<MoeOffloadCfg> = std::sync::OnceLock::new();

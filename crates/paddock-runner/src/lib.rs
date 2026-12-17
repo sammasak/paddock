@@ -249,7 +249,7 @@ pub async fn run(
              budget and will not arm. Set nvme_gb to the space you want it to use."
         );
     }
-    let ram_armed = kv.enabled && kv.ram_gb > 0.0;
+    let ram_armed = kv.ram_bytes().is_some();
     // The BUDGET is the decision; the location has a sane default. A disk
     // budget with no path used to arm nothing and merely say so, which made
     // the commonest setup ("give it 200 GB") a two-field affair for no
@@ -297,9 +297,7 @@ pub async fn run(
             ),
         }
     }
-    paddock_engine::kv_tier::pool_tier::set_tier_ram_bytes(
-        ram_armed.then_some((kv.ram_gb * (1u64 << 30) as f64) as u64),
-    );
+    paddock_engine::kv_tier::pool_tier::set_tier_ram_bytes(kv.ram_bytes());
     paddock_engine::kv_tier::pool_tier::set_tier_nvme(
         nvme_armed
             .clone()
@@ -323,6 +321,14 @@ pub async fn run(
     // [moe_offload]: armed the same way, read by the MoE families at load
     // (host-map the expert planes) and at enable_batch (seat the slot cache).
     let mo = &cfg.moe_offload;
+    if !mo.enabled && mo.slot_cache.is_some() {
+        return Err(
+            "[moe_offload] slot_cache is set but enabled = false: experts stay \
+                    VRAM-resident and there is no slot cache. Set enabled = true, or drop \
+                    slot_cache"
+                .into(),
+        );
+    }
     if !mo.enabled && mo.vram_gb.is_some() {
         tracing::warn!(
             "[moe_offload] vram_gb is set but enabled = false - experts stay VRAM-resident \
@@ -334,6 +340,7 @@ pub async fn run(
         vram_bytes: mo
             .vram_gb
             .map(|g| (g.max(0.0) * (1u64 << 30) as f64) as u64),
+        slot_cache: mo.slot_cache,
     });
     if mo.enabled {
         tracing::info!(

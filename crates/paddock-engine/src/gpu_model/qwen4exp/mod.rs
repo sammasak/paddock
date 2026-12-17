@@ -957,6 +957,10 @@ pub(crate) fn q8_launch_rows(in_dim: usize, yq_len: usize) -> usize {
     ((yq_len / (in_dim.div_ceil(128) * 144)) & !127).max(KQ_TILE_ROWS)
 }
 
+/// The expert slot cache unless `[moe_offload] slot_cache` says otherwise:
+/// on (upstream's behaviour). asus pins it per deployment in its toml.
+pub(super) const SLOT_CACHE_DEFAULT: bool = true;
+
 /// Prefix-cache checkpoints taken inside the prefill walk (`prefill_from`):
 /// `PADDOCK_Q38FN_INWALK_CKPT=0` walks the cut chunks instead (A/B).
 /// Prompt rows one mixed tick carries while decode rows ride it (see
@@ -2829,4 +2833,20 @@ pub struct Qwen4ExpLayer {
     /// present only on PLE layers (decoder index 1); loaded separately from
     /// the 51 GB table via `load.rs` so partial loads stay cheap
     pub ple: Option<PleW>,
+}
+
+#[cfg(test)]
+mod slot_cache_tests {
+    use crate::gpu::MoeOffloadCfg;
+
+    #[test]
+    fn the_slot_cache_is_on_unless_the_config_turns_it_off() {
+        let unset = MoeOffloadCfg::default();
+        assert!(unset.slot_cache_or(super::SLOT_CACHE_DEFAULT));
+        let off = MoeOffloadCfg {
+            slot_cache: Some(false),
+            ..MoeOffloadCfg::default()
+        };
+        assert!(!off.slot_cache_or(super::SLOT_CACHE_DEFAULT));
+    }
 }
