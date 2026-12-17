@@ -88,28 +88,44 @@ impl GpuQwen35 {
         // cannot seat the configuration beside that scratch, the prefill chunk
         // steps down (8192 -> 4096 -> ...) and the scratch shrinks with it - a
         // smaller chunk is slower prefill, a refused server is no server.
-        let mut chunk = super::chunk_tick_rows();
+        // Only when every chunk refuses, and only when a trade is possible,
+        // does the plan trade the live turns' checkpoint pages for the expert
+        // slot cache, again from the top chunk (kv_plan::next_attempt).
+        let top = super::chunk_tick_rows();
+        let mut chunk = top;
+        let mut trade_ckpts = false;
         loop {
             let rows = self.serving_scratch_rows(chunk, requested);
             self.scratch = None;
             self.exec.trim_mem_pool();
             self.ensure_scratch(rows)?;
-            match self.enable_batch_at(requested, chunk)? {
+            match self.enable_batch_at(requested, chunk, trade_ckpts)? {
                 Ok(width) => {
                     self.cap_picture_at_pass();
                     return Ok(width);
                 }
-                Err(refusal) if chunk > super::PREFILL_CHUNK_ROWS_MIN => {
-                    tracing::warn!(
-                        chunk_rows = chunk,
-                        next = chunk / 2,
-                        "qwen35: {refusal} - stepping the prefill chunk down so its scratch \
-                         stops eating the KV the configuration needs"
+                Err((refusal, tradable)) => {
+                    let next = kv_plan::next_attempt(
+                        chunk,
+                        super::PREFILL_CHUNK_ROWS_MIN,
+                        top,
+                        trade_ckpts,
+                        tradable,
                     );
+                    let Some((next_chunk, next_trade)) = next else {
+                        return Err(GpuModelError::Config(refusal));
+                    };
+                    if next_trade == trade_ckpts {
+                        tracing::warn!(
+                            chunk_rows = chunk,
+                            next = next_chunk,
+                            "qwen35: {refusal} - stepping the prefill chunk down so its \
+                             scratch stops eating the KV the configuration needs"
+                        );
+                    }
                     self.release_batch_attempt();
-                    chunk /= 2;
+                    (chunk, trade_ckpts) = (next_chunk, next_trade);
                 }
-                Err(refusal) => return Err(GpuModelError::Config(refusal)),
             }
         }
     }
@@ -129,13 +145,15 @@ impl GpuQwen35 {
 
     /// One plan-and-allocate attempt with the serving scratch already resident
     /// for a `chunk`-row prefill share. `Ok(Err(refusal))` is the plan's own
-    /// refusal, which the caller may retry at a smaller chunk; `Err` is a real
-    /// failure and propagates.
+    /// refusal, with whether the checkpoint trade could change it, which the
+    /// caller may retry at a smaller chunk or traded; `Err` is a real failure
+    /// and propagates. `trade_ckpts`: the retry pass that trades.
     fn enable_batch_at(
         &mut self,
         max_batch: usize,
         chunk: usize,
-    ) -> Result<Result<usize, String>, GpuModelError> {
+        trade_ckpts: bool,
+    ) -> Result<Result<usize, (String, bool)>, GpuModelError> {
         let (max_batch, spec_live_cap) = self.width_by_vram(max_batch);
         // spec live degraded to buy width (see width_by_vram) - ensure_serve_spec
         // allocates at this cap instead of the env default
@@ -316,6 +334,42 @@ impl GpuQwen35 {
             }
             None => (0, 0),
         };
+        // [moe_offload]: the slot cache is a planned term, not the leftovers.
+        // Its floor is the smallest cache enable_moe_cache seats (plus the
+        // allocator margin it keeps back), so a plan that cannot keep it
+        // refuses instead of serving every expert zero-copy (a 35B-A3B at
+        // max_batch 16: 0 slots, 15.5 tok/s; 16 slots, 26.6). Half of the
+        // pool's optional surplus (prefix retention) goes to it too, up to
+        // every expert resident or the operator's vram_gb. A pinned pool or
+        // slot count keeps the old rule: the cache takes what is left. The
+        // margin is allocator slack; every shape that plans without the
+        // checkpoint trade keeps 256 MiB, so its plan is unchanged. The trade
+        // pass uses the measured slack (a planned cache on the 35B-A3B: 40 MiB
+        // over plan at 8 slots, 0 at 17; the backbone's 835 allocations
+        // 0.08 GB), because there 256 MiB cost two slots, 25.4 vs 26.6 tok/s.
+        let moe_cache_margin: u64 = if trade_ckpts { 64 << 20 } else { 256 << 20 };
+        let slot_price = self.moe_cache_slot_price().map_or(0, |(price, _)| price);
+        let (expert_cache_floor, expert_cache_max) = match self.moe_cache_slot_price() {
+            Some((price, experts))
+                if explicit_pool_pin.is_none()
+                    && crate::gpu::moe_cache_slots_pin().is_none()
+                    && !self.moe_cache_active() =>
+            {
+                let smallest = super::MOE_CACHE_MIN_SLOTS as u64 * price;
+                let floor = smallest + moe_cache_margin;
+                let all = experts as u64 * price;
+                match crate::gpu::moe_offload().vram_bytes {
+                    // a vram_gb below the smallest cache reserves nothing (the
+                    // refusal's way out) and seats no cache
+                    Some(cap) if cap < smallest => (0, 0),
+                    cap => (
+                        floor,
+                        (cap.map_or(all, |c| c.min(all)) + moe_cache_margin).max(floor),
+                    ),
+                }
+            }
+            _ => (0, u64::MAX),
+        };
         let demand = kv_plan::Demand {
             family: "qwen35",
             max_ctx: self.max_ctx,
@@ -358,11 +412,43 @@ impl GpuQwen35 {
             // slot that needed 16 GiB of KV - "only 14.96 fits" - with 26 GiB
             // of grant unspent.
             hedge_fraction: None,
+            expert_cache_floor,
+            expert_cache_share: if expert_cache_floor > 0 { 0.5 } else { 0.0 },
+            expert_cache_max,
+            ckpts_pinned: crate::ckpt_pages::ckpts_pin().is_some(),
+            pages_per_ckpt,
             ..Default::default()
         };
-        let plan = match demand.plan(grant) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e.message)),
+        // On the trade pass (every chunk refused, see enable_batch_sized) a
+        // refused shape with a slot cache floor and mandatory checkpoint pages
+        // is planned again keeping one resumable turn per live session that
+        // fits beside the floor and full context; the other checkpoints join
+        // the evictable want and the cache takes the surplus above the kept
+        // ones (kv_plan::ckpts_yield_to_cache). If not one turn fits, the trade
+        // refuses with the shapes that serve both. A PADDOCK_KV_STATE_CKPTS pin
+        // is never traded.
+        let tradable = demand.tradable();
+        let (demand, plan) = match demand.plan(grant) {
+            Ok(p) => (demand, p),
+            Err(e) => match demand.ckpts_yield_to_cache(grant).filter(|_| trade_ckpts) {
+                Some(Ok(d)) => match d.plan(grant) {
+                    Ok(p) => {
+                        tracing::warn!(
+                            chunk_rows = chunk,
+                            guaranteed_before = demand.ckpt_blocks / pages_per_ckpt.max(1),
+                            guaranteed_after = d.ckpt_blocks / pages_per_ckpt.max(1),
+                            refusal = %e.message,
+                            "qwen35: the live turns' checkpoints are cut to one resumable turn \
+                             per session that fits (the rest are evictable; a lost one \
+                             re-prefills its turn) so the expert slot cache keeps its floor"
+                        );
+                        (d, p)
+                    }
+                    Err(_) => return Ok(Err((e.message, false))),
+                },
+                Some(Err(w)) => return Ok(Err((w.message, false))),
+                None => return Ok(Err((e.message, tradable && !trade_ckpts))),
+            },
         };
         plan.report(&demand, grant);
         self.prefill_chunk_rows = chunk;
@@ -374,13 +460,17 @@ impl GpuQwen35 {
                  the full chunk would not fit beside the KV this configuration needs"
             );
         }
-        // What the plan leaves after its pools and every listed reserve is
-        // the expert-offload slot cache's budget (sized at the end of this
-        // function, once the pools are allocated).
-        let plan_reserved: u64 = demand.reserves.iter().map(|r| r.bytes).sum::<u64>()
-            + plan.pool_bytes
-            + plan.slot_bytes;
-        let moe_cache_budget = grant.saturating_sub(plan_reserved);
+        // The expert-offload slot cache's budget is the plan's cache term
+        // (sized at the end of this function, once the pools are allocated).
+        // A pinned pool (below) is the one allocated, so with a pin the cache
+        // takes what is left beside it.
+        let pool_bytes = explicit_pool_pin.map_or(plan.pool_bytes, |n| n as u64 * block_bytes);
+        let plan_reserved: u64 =
+            demand.reserves.iter().map(|r| r.bytes).sum::<u64>() + pool_bytes + plan.slot_bytes;
+        let moe_cache_budget = match explicit_pool_pin {
+            Some(_) => grant.saturating_sub(plan_reserved),
+            None => plan.expert_cache_bytes,
+        };
         // An explicit pin is a development instrument: it overrides the plan
         // outright, including past the budget, and says so.
         let pool_block_count = match explicit_pool_pin {
@@ -504,8 +594,8 @@ impl GpuQwen35 {
                 pr.set_state_guaranteed((demand.ckpt_blocks / pages_per_ckpt) as u32);
                 tracing::info!(
                     pages_per_checkpoint = pages_per_ckpt,
-                    guaranteed = ckpt_blocks / pages_per_ckpt,
-                    wanted = (ckpt_blocks + ckpt_retention) / pages_per_ckpt,
+                    guaranteed = demand.ckpt_blocks / pages_per_ckpt,
+                    wanted = (demand.ckpt_blocks + demand.retention_blocks) / pages_per_ckpt,
                     "qwen35 paged zero-copy prefix cache active - checkpoints in pool pages"
                 );
                 Some(layout)
@@ -788,12 +878,14 @@ impl GpuQwen35 {
         // during the prefill phase) and cut TTFT p50 2618 -> 616 ms at
         // equal throughput. The scheduler's overlap_ok conditions still
         // guard per tick; PADDOCK_OVERLAP=0 is the A/B kill switch.
-        // [moe_offload]: the slot cache takes what the plan left, less a
-        // 256 MiB allocator margin - the operator's levers stay max_ctx and
+        // [moe_offload]: the slot cache takes the plan's cache term, less the
+        // allocator margin - the operator's levers stay max_ctx and
         // max_batch, exactly as for the KV pool.
-        if !self.moe_cache_active() {
-            self.enable_moe_cache(moe_cache_budget.saturating_sub(256 << 20))?;
-        }
+        let seated = if self.moe_cache_active() {
+            0
+        } else {
+            self.enable_moe_cache(moe_cache_budget.saturating_sub(moe_cache_margin))?
+        };
         let overlap_on = paddock_models::dev_var!("PADDOCK_OVERLAP")
             .map(|v| v != "0")
             .unwrap_or(true);
@@ -818,7 +910,9 @@ impl GpuQwen35 {
         // adds only what that reserve names - graphs, the decode arena, the
         // lazily seated spec state (its own reserve) - so a later reading of
         // the ledger against `expected` is the same check under load.
-        let expected = ledger_at_plan + plan_reserved;
+        // the slot cache this call seated is charged too, at what it holds
+        let cache_term = seated as u64 * slot_price;
+        let expected = ledger_at_plan + plan_reserved + cache_term;
         let actual = self.exec.process_mem_used().unwrap_or(0);
         tracing::info!(
             expected_gib = expected as f64 / (1u64 << 30) as f64,

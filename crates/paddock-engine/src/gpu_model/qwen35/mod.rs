@@ -51,21 +51,26 @@ mod vision_src;
 pub(crate) use ops::*;
 pub(crate) use rotation::{Rotation, rotate_opt};
 
+const MIN_CACHE_PREFIX_DEFAULT: usize = 512;
+const RESUME_LIVE_MAX_DEFAULT: usize = 12;
+
 /// Only resume from a checkpoint at least this deep - below it the state
 /// restore + KV page copies aren't worth skipping the (cheap) short prefill.
 ///
 /// This is the knob wide-batch bimodality turns out to sit on. With the cache
 /// on, a wide cell's median throughput FALLS and its TTFT p50 rises, and a
 /// profile of a stalling window shows no GPU idle at all - so a short-prefix
-/// resume is not saving work, it is ADDING it. PADDOCK_MIN_CACHE_PREFIX
-/// overrides so the threshold can be swept against a real workload instead of
-/// guessed.
+/// resume is not saving work, it is ADDING it. `[prefix_resume]` in the
+/// config, else PADDOCK_MIN_CACHE_PREFIX, overrides so the threshold can be
+/// swept against a real workload instead of guessed.
 fn min_cache_prefix() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        paddock_models::dev_var!("PADDOCK_MIN_CACHE_PREFIX")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        gate_threshold(
+            resume_gate_cfg().min_cache_prefix,
+            paddock_models::dev_var!("PADDOCK_MIN_CACHE_PREFIX")
+                .ok()
+                .as_deref(),
             // 512, not 32. Measured at wide batch with 128-token prompts, so
             // every hit resumed: resumes on runs slower AND bimodal, resumes
             // off via this floor runs faster and tight - while INSERTS still
@@ -74,7 +79,8 @@ fn min_cache_prefix() -> usize {
             // actually worth skipping (~34 ms at this lane's wave rate) and
             // stops it for the short ones where the restore dominates. The
             // pay-off point above 512 is not measured.
-            .unwrap_or(512)
+            MIN_CACHE_PREFIX_DEFAULT,
+        )
     })
 }
 
@@ -91,11 +97,51 @@ fn min_cache_prefix() -> usize {
 fn resume_live_max() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        paddock_models::dev_var!("PADDOCK_RESUME_LIVE_MAX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(12)
+        gate_threshold(
+            resume_gate_cfg().resume_live_max,
+            paddock_models::dev_var!("PADDOCK_RESUME_LIVE_MAX")
+                .ok()
+                .as_deref(),
+            RESUME_LIVE_MAX_DEFAULT,
+        )
     })
+}
+
+/// `[prefix_resume]` from the runner config: the two resume-gate thresholds
+/// a deployment can pin without an env var. `None` = the env var, else the
+/// measured default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResumeGateCfg {
+    pub min_cache_prefix: Option<usize>,
+    pub resume_live_max: Option<usize>,
+}
+
+static RESUME_GATE: std::sync::OnceLock<ResumeGateCfg> = std::sync::OnceLock::new();
+
+/// Arm the gate once before any model loads (the same shape as
+/// `kv_plan::set_prefill_chunk_rows`): both thresholds are read once, at
+/// the first resume.
+pub fn set_resume_gate(cfg: ResumeGateCfg) {
+    let _ = RESUME_GATE.set(cfg);
+}
+
+fn resume_gate_cfg() -> ResumeGateCfg {
+    RESUME_GATE.get().copied().unwrap_or_default()
+}
+
+/// Config value if set, else a parseable env value, else `default`.
+fn gate_threshold(cfg: Option<usize>, env: Option<&str>, default: usize) -> usize {
+    cfg.or_else(|| env.and_then(|v| v.parse().ok()))
+        .unwrap_or(default)
+}
+
+/// Whether a checkpoint at `pos` is worth resuming on a serve with
+/// `slots_cfg` configured slots: never below 32, and otherwise when the
+/// skipped prefill is big (`pos >= min_prefix`) or the serve is narrow
+/// enough (`slots_cfg <= live_max`) that the per-slot restore cost is not
+/// paid many times in one tick. See [`resume_live_max`].
+fn resume_worth_it(pos: usize, slots_cfg: usize, min_prefix: usize, live_max: usize) -> bool {
+    pos >= 32 && (pos >= min_prefix || slots_cfg <= live_max)
 }
 
 /// Don't bother snapshotting checkpoints for prompts shorter than this.
@@ -237,6 +283,8 @@ fn chunk_tick_rows() -> usize {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| (32..=16384).contains(&n))
+            // the config's value is range-checked at startup (runner)
+            .or_else(crate::kv_plan::prefill_chunk_rows_override)
             .unwrap_or(CHUNK_TICK_ROWS_DEFAULT)
     })
 }
@@ -1269,6 +1317,18 @@ fn build_nv4_planes(
     Ok(out)
 }
 
+/// Fewer slots than this and the pinned slot cache is not seated: the experts
+/// serve zero-copy instead.
+pub(super) const MOE_CACHE_MIN_SLOTS: usize = 8;
+
+/// The host-mapped expert planes of a MoE layer, if all three are.
+fn host_seats(m: &MoeFfnWeights) -> Option<(&HostMappedKq, &HostMappedKq, &HostMappedKq)> {
+    match (&m.gate_exps, &m.up_exps, &m.down_exps) {
+        (ExpW::KqHost(g), ExpW::KqHost(u), ExpW::KqHost(d)) => Some((g, u, d)),
+        _ => None,
+    }
+}
+
 /// Routed-expert MoE FFN weights (qwen3.6-A3B class: 256 tiny experts, top-8,
 /// plus a parallel shared expert behind a per-token sigmoid scalar gate -
 /// b9951 qwen35moe.cpp::build_layer_ffn is the reference math: softmax over
@@ -1289,12 +1349,6 @@ impl GpuQwen35 {
     /// slots seated; 0 when nothing is host-mapped or the budget buys too few
     /// to matter, in which case the experts keep serving zero-copy.
     pub fn enable_moe_cache(&mut self, budget: u64) -> Result<usize, GpuModelError> {
-        fn host_seats(m: &MoeFfnWeights) -> Option<(&HostMappedKq, &HostMappedKq, &HostMappedKq)> {
-            match (&m.gate_exps, &m.up_exps, &m.down_exps) {
-                (ExpW::KqHost(g), ExpW::KqHost(u), ExpW::KqHost(d)) => Some((g, u, d)),
-                _ => None,
-            }
-        }
         let mut moe: Vec<&mut MoeFfnWeights> = self
             .layers
             .iter_mut()
@@ -1318,7 +1372,7 @@ impl GpuQwen35 {
         let auto = (budget / price) as usize;
         let slots = crate::gpu::moe_cache_slots_pin().unwrap_or(auto);
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        if slots < 8 {
+        if slots < MOE_CACHE_MIN_SLOTS {
             tracing::warn!(
                 slots,
                 budget_gib = gib(budget),
@@ -1343,6 +1397,31 @@ impl GpuQwen35 {
             "qwen35 MoE expert offload: VRAM slot cache seated (lower max_ctx / max_batch to grow it)"
         );
         Ok(seated)
+    }
+
+    /// What one slot of the pinned slot cache costs across every host-mapped
+    /// MoE layer not yet cached, and the experts per layer (the most slots
+    /// that can be used); `None` when there is nothing to cache.
+    pub(super) fn moe_cache_slot_price(&self) -> Option<(u64, usize)> {
+        if !self.exec.has_moe_cache() {
+            return None;
+        }
+        let seats: Vec<_> = self
+            .layers
+            .iter()
+            .map(|l| &l.ffn)
+            .chain(self.mtp.as_ref().map(|m| &m.ffn))
+            .filter_map(|ffn| match ffn {
+                Ffn::Moe(m) if m.cache.is_none() => host_seats(m),
+                _ => None,
+            })
+            .collect();
+        let price: u64 = seats
+            .iter()
+            .map(|(g, u, d)| ExpertCache::slot_bytes(g, u, d))
+            .sum();
+        let experts = seats.iter().map(|(g, _, _)| g.dims[2]).max()?;
+        (price > 0).then_some((price, experts))
     }
 
     /// True when any layer serves its experts through the offload slot cache.
@@ -1383,21 +1462,22 @@ impl GpuQwen35 {
         self.exec.trim_mem_pool();
     }
 
-    /// Cache counters summed over the layers: `(rows resolved, misses)` since
-    /// load; `None` without a cache. Syncs the stream - for gates and logs.
+    /// Cache counters summed over the layers and the MTP head's own cache:
+    /// `(rows resolved, misses)` since load; `None` without a cache. Syncs
+    /// the stream - for gates and logs.
     pub fn moe_cache_stats(&self) -> Result<Option<(u64, u64)>, GpuModelError> {
-        let mut acc: Option<(u64, u64)> = None;
-        for l in &self.layers {
-            if let Ffn::Moe(m) = &l.ffn
-                && let Some(c) = &m.cache
-            {
-                let (r, m) = c.stats(&self.exec)?;
-                let a = acc.get_or_insert((0, 0));
-                a.0 += r;
-                a.1 += m;
-            }
-        }
-        Ok(acc)
+        let stats = self
+            .layers
+            .iter()
+            .map(|l| &l.ffn)
+            .chain(self.mtp.as_ref().map(|m| &m.ffn))
+            .filter_map(|ffn| match ffn {
+                Ffn::Moe(m) => m.cache.as_ref(),
+                _ => None,
+            })
+            .map(|c| c.stats(&self.exec))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ExpertCache::sum_stats(stats))
     }
 }
 
@@ -3464,5 +3544,79 @@ mod mm_layout_tests {
         assert!(build_mm_layout(&one, &[]).is_err()); // chunk but no grid
         assert!(build_mm_layout(&one, &[(2, 2), (2, 2)]).is_err()); // too many grids
         assert!(build_mm_layout(&[MmChunk::Text(vec![1, 2])], &[]).is_err()); // no image
+    }
+}
+
+#[cfg(test)]
+mod resume_gate_tests {
+    //! CPU pin of the multi-turn resume gate on its shipped defaults.
+    use super::{
+        MIN_CACHE_PREFIX_DEFAULT, RESUME_LIVE_MAX_DEFAULT, gate_threshold, resume_worth_it,
+    };
+
+    fn gate(pos: usize, slots: usize) -> bool {
+        resume_worth_it(
+            pos,
+            slots,
+            MIN_CACHE_PREFIX_DEFAULT,
+            RESUME_LIVE_MAX_DEFAULT,
+        )
+    }
+
+    #[test]
+    fn defaults_are_512_and_12() {
+        assert_eq!(MIN_CACHE_PREFIX_DEFAULT, 512);
+        assert_eq!(RESUME_LIVE_MAX_DEFAULT, 12);
+    }
+
+    #[test]
+    fn a_narrow_serve_resumes_every_position_from_32() {
+        for slots in [1, 8, 11, 12] {
+            for pos in [32, 33, 48, 256, 511, 512, 513, 4096] {
+                assert!(gate(pos, slots), "slots {slots} pos {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_serve_resumes_only_from_512() {
+        for slots in [13, 16, 32, 64] {
+            for pos in [32, 48, 256, 511] {
+                assert!(!gate(pos, slots), "slots {slots} pos {pos}");
+            }
+            for pos in [512, 513, 4096] {
+                assert!(gate(pos, slots), "slots {slots} pos {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn below_32_never_resumes() {
+        for slots in [1, 12, 13, 32] {
+            for pos in [0, 1, 16, 31] {
+                assert!(!gate(pos, slots), "slots {slots} pos {pos}");
+            }
+        }
+        // not even when the thresholds would admit it
+        assert!(!resume_worth_it(31, 1, 0, usize::MAX));
+    }
+
+    #[test]
+    fn non_default_thresholds_move_both_boundaries() {
+        // min 1024, live max 4: slots 4 resumes from 32, slots 5 from 1024
+        assert!(resume_worth_it(32, 4, 1024, 4));
+        assert!(!resume_worth_it(1023, 5, 1024, 4));
+        assert!(resume_worth_it(1024, 5, 1024, 4));
+        assert!(!resume_worth_it(512, 13, 1024, 12));
+    }
+
+    #[test]
+    fn config_beats_env_beats_default() {
+        assert_eq!(gate_threshold(Some(256), Some("1024"), 512), 256);
+        assert_eq!(gate_threshold(None, Some("1024"), 512), 1024);
+        assert_eq!(gate_threshold(None, None, 512), 512);
+        // an unparseable env value falls through to the default, as before
+        assert_eq!(gate_threshold(None, Some("lots"), 512), 512);
+        assert_eq!(gate_threshold(Some(8), Some("lots"), 12), 8);
     }
 }

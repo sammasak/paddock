@@ -341,6 +341,34 @@ pub async fn run(
             "[moe_offload] MoE expert offload armed (slot cache auto-sized from the KV plan's leftover unless vram_gb caps it)"
         );
     }
+    if let Some(rows) = cfg.prefill_chunk_rows {
+        if !(512..=16384).contains(&rows) {
+            return Err(format!(
+                "prefill_chunk_rows = {rows} is outside 512-16384 (qwen35's serving lane steps \
+                 the chunk down from it, never below 512)"
+            )
+            .into());
+        }
+        paddock_engine::kv_plan::set_prefill_chunk_rows(rows);
+        tracing::info!(
+            prefill_chunk_rows = rows,
+            "qwen35 prefill chunk set by the config"
+        );
+    }
+    let pr = cfg.prefix_resume.checked()?;
+    paddock_engine::gpu_model::qwen35::set_resume_gate(
+        paddock_engine::gpu_model::qwen35::ResumeGateCfg {
+            min_cache_prefix: pr.min_cache_prefix,
+            resume_live_max: pr.resume_live_max,
+        },
+    );
+    if pr.min_cache_prefix.is_some() || pr.resume_live_max.is_some() {
+        tracing::info!(
+            min_cache_prefix = pr.min_cache_prefix,
+            resume_live_max = pr.resume_live_max,
+            "qwen35 prefix-resume gate set by the config"
+        );
+    }
     if let Some(mib) = cfg.graph_scratch_mib {
         paddock_engine::kv_plan::set_graph_scratch_mib(mib);
         tracing::info!(
