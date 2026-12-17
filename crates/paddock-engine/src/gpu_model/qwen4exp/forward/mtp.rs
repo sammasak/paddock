@@ -159,6 +159,14 @@ pub(crate) fn spec_rs_on() -> bool {
     *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_SPEC_RS").is_some())
 }
 
+/// One of the MTP head's two dense K/V planes on the card, `[slots, bps * 16,
+/// kv_dim]` in the trunk's `KV()` class: what `attach_mtp_weights` allocates
+/// and what the pool plan reserves for it.
+pub(super) fn mtp_kv_plane_bytes(c: &Qwen4ExpConfig, slots: usize, max_tokens: usize) -> usize {
+    let bps = super::super::pages::blocks_per_slot(max_tokens);
+    slots * bps * crate::kv_pool::BLOCK_TOKENS * c.n_kv_heads * c.head_dim * KV().bytes()
+}
+
 impl Qwen4ExpGpu {
     /// The scheduler-side half of Qwen4's width cap (`spec_live_cap`), elected
     /// at batch enable - after the head attached, before the serve loop reads
@@ -253,8 +261,7 @@ impl Qwen4ExpGpu {
         // whole pages per slot, so the identity table's block s * bps + j is
         // exactly row s * bps * 16 + pos
         let bps = super::super::pages::blocks_per_slot(t);
-        let kv_bytes =
-            slots * bps * crate::kv_pool::BLOCK_TOKENS * c.n_kv_heads * c.head_dim * KV().bytes();
+        let kv_bytes = mtp_kv_plane_bytes(c, slots, t);
         // the head's seat: Q8_0 (a GGUF head, a transcoded FP8 one) or the
         // 128x128 FP8 tile
         let (q8, f8) = match &w.layer.moe.seats {

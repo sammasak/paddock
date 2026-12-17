@@ -71,6 +71,88 @@ pub(super) struct PoolPlan {
     pub(super) ckpt: Option<(u32, usize)>,
 }
 
+impl PoolPlan {
+    pub(super) fn shape(&self) -> KvPoolShape {
+        KvPoolShape {
+            host_kv: self.host_kv,
+            pool_blocks: self.blocks,
+            ckpt_index: self.ckpt.map_or(0, |c| c.0),
+        }
+    }
+}
+
+/// Where a loaded model's K/V pool planes live and the pool its plan sized,
+/// printed as one `kv planes: ...` line so a log can prove which mode ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvPoolShape {
+    /// K and V in page-locked host RAM (`[kv_offload]`), else on the card
+    pub host_kv: bool,
+    /// blocks allocated, the spare included
+    pub pool_blocks: usize,
+    /// checkpoint index space, 0 with the prefix cache off
+    pub ckpt_index: u32,
+}
+
+impl std::fmt::Display for KvPoolShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "kv planes: {} pool_blocks {} ckpt_index {}",
+            if self.host_kv { "host" } else { "device" },
+            self.pool_blocks,
+            self.ckpt_index
+        )
+    }
+}
+
+/// One block across every attention layer: (its K and V bytes, the
+/// checkpoint payload a page holds = K, V and index rows, what the card pays
+/// a block = the payload, or the index rows alone with K/V in host RAM).
+fn block_costs(
+    n_attn: usize,
+    kv_row_bytes: usize,
+    idx_row_bytes: usize,
+    host_kv: bool,
+) -> (u64, u64, u64) {
+    let kv_block_bytes = (n_attn * 2 * BLOCK_TOKENS * kv_row_bytes) as u64;
+    let payload = kv_block_bytes + (n_attn * IDX_ROWS_PER_PAGE * idx_row_bytes) as u64;
+    let card = if host_kv {
+        payload - kv_block_bytes
+    } else {
+        payload
+    };
+    (kv_block_bytes, payload, card)
+}
+
+/// Host memory kept free beside the pinned experts and host K/V for what
+/// cannot be reclaimed either: the CUDA context, the runner heap, pinned
+/// staging (the 50b18c4 review put the edge near 2.5 GiB under 26G).
+const HOST_KV_MARGIN: u64 = 3 << 30;
+
+/// Refuse host K/V of `kv_bytes` when it, the `pinned` bytes already
+/// page-locked (experts) and [`HOST_KV_MARGIN`] pass the memory `limit`
+/// (cgroup `memory.max`, else MemTotal): the alternative is an OOM kill
+/// during allocation with no message.
+fn host_ram_check(pinned: u64, kv_bytes: u64, limit: Option<u64>) -> Result<(), String> {
+    let Some(limit) = limit else { return Ok(()) };
+    let need = pinned + kv_bytes + HOST_KV_MARGIN;
+    if need <= limit {
+        return Ok(());
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    Err(format!(
+        "qwen4exp: K/V in host RAM would pin {:.2} GiB beside {:.2} GiB already page-locked \
+         (experts) and a {:.2} GiB margin = {:.2} GiB, over this process's memory limit of \
+         {:.2} GiB (its cgroup's memory.max, else MemTotal); lower [kv_offload] ram_gb or \
+         max_ctx, or raise MemoryMax",
+        gib(kv_bytes),
+        gib(pinned),
+        gib(HOST_KV_MARGIN),
+        gib(need),
+        gib(limit),
+    ))
+}
+
 /// Plan the pool against the grant: full context for every slot and, with
 /// the prefix cache on (`ckpt`: one checkpoint's size, then the staging
 /// plane's - `CkptGeometry::staging_f32`), the live turns'
@@ -80,7 +162,9 @@ pub(super) struct PoolPlan {
 /// ram_gb`, bytes) K and V are charged to that budget instead of the grant:
 /// the card pays the index rows only, and a pool whose K/V bytes pass the
 /// budget is trimmed to it, down to full context and the live turns'
-/// checkpoints - below that it refuses, with the arithmetic.
+/// checkpoints - below that it refuses, with the arithmetic, as it does when
+/// the pinned bytes pass the process's memory limit. `mtp_kv_bytes` is the
+/// MTP head's dense K/V the runner allocates on the card after the pool.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_pool(
     e: &GpuExecutor,
@@ -91,24 +175,24 @@ pub(super) fn plan_pool(
     idx_row_bytes: usize,
     ckpt: Option<(u64, u64)>,
     host_kv_budget: Option<u64>,
+    mtp_kv_bytes: u64,
 ) -> Result<PoolPlan, GpuModelError> {
     let bps = blocks_per_slot(max_tokens);
-    // one block across every attention layer: its K and V pages and its
-    // index rows - which is also one page's checkpoint payload
-    let kv_block_bytes = (n_attn * 2 * BLOCK_TOKENS * kv_row_bytes) as u64;
-    let payload = kv_block_bytes + (n_attn * IDX_ROWS_PER_PAGE * idx_row_bytes) as u64;
-    // what one block costs the card: everything, or the index rows alone
-    // when K and V live in host RAM
-    let block_bytes = match host_kv_budget {
-        Some(_) => payload - kv_block_bytes,
-        None => payload,
-    };
+    let (kv_block_bytes, payload, block_bytes) = block_costs(
+        n_attn,
+        kv_row_bytes,
+        idx_row_bytes,
+        host_kv_budget.is_some(),
+    );
     let graph_headroom =
         kv_plan::graph_scratch_override_mib().unwrap_or(GRAPH_POOLS_HEADROOM_MIB) << 20;
     let mut reserves = vec![
         kv_plan::Reserve::new("graph pools + headroom", graph_headroom),
         kv_plan::Reserve::new("the pool's spare block", block_bytes.max(1)),
     ];
+    if mtp_kv_bytes > 0 {
+        reserves.push(kv_plan::Reserve::new("the MTP head's K/V", mtp_kv_bytes));
+    }
     let (mut ckpt_blocks, mut retention, mut ppc) = (0, 0, None);
     if let Some((cb, staging)) = ckpt {
         let p = cb.div_ceil(payload.max(1)) as usize;
@@ -159,6 +243,12 @@ pub(super) fn plan_pool(
                 gib(budget),
             ))
         })?;
+        host_ram_check(
+            crate::gpu::host_pinned_bytes(),
+            (pool_blocks + 1) as u64 * kv_block_bytes,
+            crate::gpu::host_memory_limit(),
+        )
+        .map_err(GpuModelError::WontFit)?;
         tracing::info!(
             family = "qwen4exp",
             pool_blocks,
@@ -485,7 +575,56 @@ pub(super) fn checkpoint_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::host_trim;
+    use super::{HOST_KV_MARGIN, KvPoolShape, block_costs, host_ram_check, host_trim};
+
+    #[test]
+    fn host_kv_charges_the_card_the_index_rows_and_pages_the_full_payload() {
+        // Qwen4 at KV8: 10 attention layers, 512-byte K/V rows, 256-byte
+        // index rows - 160 KiB of K/V and 10 KiB of index a block
+        let dev = block_costs(10, 512, 256, false);
+        let host = block_costs(10, 512, 256, true);
+        assert_eq!(dev, (160 << 10, 170 << 10, 170 << 10));
+        assert_eq!(host, (160 << 10, 170 << 10, 10 << 10));
+        // a checkpoint draws the same pages either way
+        let ckpt: u64 = 63 << 20;
+        assert_eq!(ckpt.div_ceil(dev.1), ckpt.div_ceil(host.1));
+        // no indexer: the card pays nothing a block
+        assert_eq!(block_costs(10, 512, 0, true).2, 0);
+    }
+
+    #[test]
+    fn host_kv_past_the_memory_limit_refuses_with_the_numbers() {
+        let gib = 1u64 << 30;
+        assert_eq!(host_ram_check(20 * gib, 3 * gib, None), Ok(()));
+        assert_eq!(
+            host_ram_check(20 * gib, 3 * gib, Some(23 * gib + HOST_KV_MARGIN)),
+            Ok(())
+        );
+        let e = host_ram_check(20 * gib, 3 * gib + 1, Some(23 * gib + HOST_KV_MARGIN))
+            .expect_err("one byte over");
+        assert!(e.contains("20.00 GiB already page-locked"), "{e}");
+        assert!(e.contains("memory limit of 26.00 GiB"), "{e}");
+        // 262144 at ram_gb 4 (3.44 GiB pinned) under the service's 26G
+        assert!(host_ram_check(20 * gib, (344 * gib) / 100, Some(26 * gib)).is_err());
+    }
+
+    #[test]
+    fn the_shape_line_names_the_mode() {
+        let s = KvPoolShape {
+            host_kv: true,
+            pool_blocks: 3204,
+            ckpt_index: 8,
+        };
+        assert_eq!(
+            s.to_string(),
+            "kv planes: host pool_blocks 3204 ckpt_index 8"
+        );
+        let d = KvPoolShape {
+            host_kv: false,
+            ..s
+        };
+        assert!(d.to_string().starts_with("kv planes: device "));
+    }
 
     #[test]
     fn a_host_budget_trims_retention_and_refuses_below_full_context() {

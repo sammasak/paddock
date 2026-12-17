@@ -63,7 +63,9 @@ pub use inkling2::{
     Inkling2Sorted,
 };
 mod host_plane;
-pub use host_plane::{HostMappedBytes, HostMappedKq, HostMirror};
+mod host_limit;
+pub(crate) use host_limit::{host_memory_limit, host_memory_limit_from};
+pub use host_plane::{HostMappedBytes, HostMappedKq, HostMirror, host_pinned_bytes};
 mod moe_cache;
 pub use moe_cache::{
     ExpertCache, MOE_CACHE_NONE, MoeOffloadCfg, moe_cache_slots_pin, moe_offload, set_moe_offload,

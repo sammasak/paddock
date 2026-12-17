@@ -20,6 +20,7 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cudarc::driver::sys as cu;
 use cudarc::driver::{CudaStream, DevicePtr};
@@ -74,6 +75,7 @@ impl HostMirror {
                 "cuMemHostGetDevicePointer for {what}: {rc:?}"
             )));
         }
+        PINNED.fetch_add(len as u64, Ordering::Relaxed);
         Ok(Self {
             host,
             dev,
@@ -118,7 +120,17 @@ impl Drop for HostMirror {
         let _ = self.stream.synchronize();
         // SAFETY: `host` came from cuMemHostAlloc and is freed exactly once.
         let _ = unsafe { cu::cuMemFreeHost(self.host) };
+        PINNED.fetch_sub(self.len as u64, Ordering::Relaxed);
     }
+}
+
+/// Bytes every live [`HostMirror`] in this process holds page-locked.
+static PINNED: AtomicU64 = AtomicU64::new(0);
+
+/// Page-locked host bytes the mirrors hold now (experts, K/V planes): memory
+/// the kernel cannot reclaim, so it counts in full against the cgroup.
+pub fn host_pinned_bytes() -> u64 {
+    PINNED.load(Ordering::Relaxed)
 }
 
 /// A repacked k-quant plane whose bytes live in host-mapped memory. Derefs

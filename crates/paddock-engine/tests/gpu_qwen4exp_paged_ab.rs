@@ -15,6 +15,18 @@
 //! bit-identical twins). Heavy: `QWEN38FN_GGUF=<first shard>`;
 //! `QWEN38FN_MOE_DEVICE=1` on a unified-memory box; `Q4X_AB_CTX` sizes the
 //! batch walks' context (default 32768; 3968 on an 8 GB card).
+//!
+//! Host K/V against device K/V (`[kv_offload]`): run it twice, with and
+//! without `PADDOCK_KV_TIER_RAM_GB`, both arms under `PADDOCK_Q38FN_KV8=1`,
+//! `PADDOCK_KV_STATE_CKPTS=3` (no wanted retention, so both plans are full
+//! context plus three checkpoints) and the same `Q4X_AB_MOE_CACHE_MIB`. Each
+//! load prints `kv planes: host|device pool_blocks N ckpt_index M` and
+//! asserts the mode; the two arms' lines must agree on the pool. On an 8 GiB
+//! RTX 3070 (0.70 GiB for the pool at one slot, after graph pools and
+//! checkpoint staging) only the served shape's device arm fits: at KV8
+//! (~10.6 KiB a token, ~380 pages a ~63 MiB checkpoint) 1 x 32768 is 3189
+//! blocks, 0.52 GiB, plus 0.03 GiB of MTP K/V. The walks' four slots stage
+//! twelve checkpoints (0.74 GiB) before any pool, so they need a bigger card.
 
 mod common;
 
@@ -43,6 +55,43 @@ fn prompt(tok: &GgufTokenizer, text: &str, n: usize) -> Vec<u32> {
     base.iter().copied().cycle().take(n).collect()
 }
 
+/// The KV class: f16 (the exact class the cross-build dumps were taken at)
+/// unless `PADDOCK_Q38FN_KV8` already picks one - the host-vs-device A/B runs
+/// at the served KV8 class, the one an 8 GiB card holds the served shape at.
+fn ab_kv_class() {
+    if std::env::var_os("PADDOCK_Q38FN_KV8").is_none() {
+        common::qwen4exp_exact_kv();
+    }
+}
+
+/// Print where this load put K and V (`kv planes: host|device pool_blocks N
+/// ckpt_index M`, outside the hash dump) and fail when that is not the mode
+/// asked for: host with `PADDOCK_KV_TIER_RAM_GB`, the card without - so an
+/// arm whose switch was not read cannot pass by matching the other.
+fn kv_mode_proof(m: &Qwen4ExpGpu) {
+    let shape = m.kv_pool_shape();
+    eprintln!("{shape}");
+    let want_host = std::env::var_os("PADDOCK_KV_TIER_RAM_GB").is_some();
+    assert_eq!(
+        shape.host_kv,
+        want_host,
+        "{shape}, but PADDOCK_KV_TIER_RAM_GB is {}",
+        if want_host { "set" } else { "unset" }
+    );
+}
+
+/// The expert slot cache from the headroom the load left, capped by
+/// `Q4X_AB_MOE_CACHE_MIB`: host K/V leaves more headroom than device K/V, so
+/// an A/B between the two pins the cap to seat the same experts in both arms.
+fn ab_moe_cache(exec: &paddock_engine::gpu::GpuExecutor, m: &mut Qwen4ExpGpu) {
+    let headroom = exec.vram_headroom().unwrap_or(0).saturating_sub(512 << 20);
+    let cap = std::env::var("Q4X_AB_MOE_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(u64::MAX, |mib| mib << 20);
+    m.enable_moe_cache(headroom.min(cap)).expect("cache");
+}
+
 #[test]
 fn gguf_batch_walks_dump() {
     if !common::heavy() {
@@ -61,7 +110,7 @@ fn gguf_batch_walks_dump() {
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
-    common::qwen4exp_exact_kv();
+    ab_kv_class();
     // 4 x 32K does not fit an 8 GB card (qwen4exp refuses a short pool), so
     // `Q4X_AB_CTX=3968 PADDOCK_KV_STATE_CKPTS=1` sizes it there (the wave is 3967 rows); below 9200
     // the 9000-token chunked flow is left out (set both arms of an A/B alike)
@@ -70,9 +119,8 @@ fn gguf_batch_walks_dump() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(32768);
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, ctx, 4).expect("load gguf");
-    let headroom = exec.vram_headroom().unwrap_or(0);
-    m.enable_moe_cache(headroom.saturating_sub(512 << 20))
-        .expect("cache");
+    kv_mode_proof(&m);
+    ab_moe_cache(&exec, &mut m);
 
     let mut out = String::new();
     let mut line = |tag: &str, v: &[f32]| {
@@ -285,11 +333,10 @@ fn gguf_served_shape_dump() {
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
-    common::qwen4exp_exact_kv();
+    ab_kv_class();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 32768, 1).expect("load gguf");
-    let headroom = exec.vram_headroom().unwrap_or(0);
-    m.enable_moe_cache(headroom.saturating_sub(512 << 20))
-        .expect("cache");
+    kv_mode_proof(&m);
+    ab_moe_cache(&exec, &mut m);
 
     let mut out = String::new();
     let mut line = |tag: &str, v: &[f32]| {
