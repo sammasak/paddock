@@ -84,6 +84,8 @@ def check(stack: Stack, name: str, tip_ref: str | None, base_ref: str | None) ->
         base = resolve(base_ref, branch=False)
     else:
         base = resolve(stack.layers[layer.base].branch) if layer.base else None
+    if base is None and layer.base:
+        return 2, f"| {name} | {layer.branch} | {tip[:8]} | base absent | | | |", [f"base layer {layer.base}: no branch"]
     if base is None:
         base = tip
     problems: list[str] = []
