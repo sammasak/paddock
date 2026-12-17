@@ -80,6 +80,25 @@ struct Node {
     /// The checkpoint here is a USER-TURN anchor (see [`PagedRadix::mark_anchor`]):
     /// stolen only after every plain one.
     anchor: bool,
+    /// The sequence that wrote this node's checkpoint ([`PagedRadix::begin_seq`]);
+    /// 0 when unknown (a tier restore, a family that never names its slot).
+    writer: u64,
+    /// How far (in tokens) a resume must repeat the writer's prompt to
+    /// continue the writer's sequence; one diverging sooner branches off it
+    /// ([`PagedRadix::note_resume`]). Kept on the checkpoint, so it outlives
+    /// the writer's deeper cuts and tail KV going.
+    reach: u32,
+    /// [`hash_block`] of the writer's prompt through `reach`.
+    reach_key: u64,
+    /// Resumes of this checkpoint by a sequence other than its writer.
+    shared_hits: u32,
+    /// The new-sequence count (`PagedRadix::new_seqs`) at its latest shared
+    /// hit: held only while that is within [`SHARED_STALE_SEQS`] of now.
+    shared_seq: u64,
+    /// The checkpoint is SHARED across sequences ([`PagedRadix::note_resume`]):
+    /// never stolen for another checkpoint, given up for a live context only
+    /// after every plain checkpoint and anchor.
+    shared: bool,
     /// KV tier content-chain key for the prefix ending at this node
     /// `parent.tkey.child(tokens)`, rooted in the cache
     /// namespace via [`PagedRadix::set_tier_root`]. `None` when the tier is
@@ -133,6 +152,8 @@ pub struct PagedRadix {
     /// state pool). Empty until `set_state_capacity` - text-only / non-hybrid
     /// models never checkpoint state.
     state_free: Vec<u32>,
+    /// How many checkpoint indices exist: what [`Self::shared_cap`] scales by.
+    state_slots: u32,
     /// Admission control on the state pool: once a checkpoint belongs to a
     /// prefix that has recurred, stop stealing it - let the pool fill and hold.
     ///
@@ -171,7 +192,65 @@ pub struct PagedRadix {
     /// The slots serving background work right now ([`Self::set_slot_low`]);
     /// what [`Self::insert_for`] stamps on the nodes a slot inserts.
     slot_low: Vec<bool>,
+    /// Each slot's current sequence id ([`Self::begin_seq`]); 0 = none yet.
+    slot_seq: Vec<u64>,
+    next_seq: u64,
+    /// Admissions not (yet) known to continue an older sequence: what a
+    /// shared checkpoint ages by, so a busy conversation's own turns do not.
+    new_seqs: u64,
+    /// The slot's admission still counts in `new_seqs`.
+    slot_fresh: Vec<bool>,
+    /// Each slot's admitted prompt ([`Self::begin_seq`]).
+    slot_prompt: Vec<Vec<u32>>,
+    /// The last [`Self::insert_for`], consumed by the next attach. A
+    /// checkpoint attached where its path ends was written by that sequence;
+    /// anywhere else its writer stays unknown.
+    last_insert: Option<Stamp>,
 }
+
+/// Who is writing the next checkpoint ([`PagedRadix::insert_for`]).
+#[derive(Clone, Copy)]
+struct Stamp {
+    seq: u64,
+    /// The node the insert's path ends at.
+    at: u32,
+    /// The checkpoint's `reach` and `reach_key`.
+    reach: u32,
+    key: u64,
+}
+
+/// A next turn re-renders the end of the prompt it follows: past the
+/// generation header's first tokens the template drops the reasoning it had
+/// opened, so the next turn repeats its writer's prompt only up to about
+/// this many tokens before the end. Small, so another session whose first
+/// message differs from the writer's within a few tokens still branches.
+const TAIL_SLACK: usize = 8;
+
+/// How much of `prompt` a resume at its cut `cut` (< `prompt.len()`) must
+/// repeat to continue it: all but the re-rendered tail, and always at least
+/// one token past the cut - a resume there matches the cut's own prefix by
+/// construction, which tells nothing. A cut a token or two before the
+/// prompt end is ambiguous: that token may be one the next turn re-renders,
+/// and then the writer's own next turn counts as a shared hit - the safe
+/// direction, and one the cap's aging bounds.
+fn reach_of(prompt: &[u32], cut: usize) -> usize {
+    prompt
+        .len()
+        .saturating_sub(TAIL_SLACK)
+        .max(cut + 1)
+        .min(prompt.len())
+}
+
+/// At most this many shared checkpoints ([`PagedRadix::note_resume`]) are
+/// protected per radix. A system prompt and tool block shared across agent
+/// sessions needs one; two leave room for a second agent family. A small
+/// pool protects fewer ([`PagedRadix::shared_cap`]).
+pub const SHARED_CKPT_CAP: usize = 2;
+
+/// A shared checkpoint no other sequence resumed while this many new
+/// sequences began (a continuing turn does not count) is held no longer: a
+/// stale shared cut cannot keep its index for ever.
+const SHARED_STALE_SEQS: u64 = 256;
 
 /// Checkpoints as cache, not reservation (issue #33).
 ///
@@ -221,18 +300,31 @@ impl PagedRadix {
                 state_blk: None,
                 ckpt_used: 0,
                 anchor: false,
+                writer: 0,
+                reach: 0,
+                reach_key: 0,
+                shared_hits: 0,
+                shared_seq: 0,
+                shared: false,
                 tkey: None,
                 low: false,
             }],
             free_nodes: Vec::new(),
             clock: 0,
             state_free: Vec::new(),
+            state_slots: 0,
             protect_proven: false,
             st_writes: 0,
             st_steals: 0,
             st_refused: 0,
             paged: None,
             slot_low: Vec::new(),
+            slot_seq: Vec::new(),
+            next_seq: 0,
+            new_seqs: 0,
+            slot_fresh: Vec::new(),
+            slot_prompt: Vec::new(),
+            last_insert: None,
         }
     }
 
@@ -277,8 +369,159 @@ impl PagedRadix {
         blocks: &[BlockId],
         pool: &mut KvPool,
     ) {
-        let low = self.slot_low.get(slot).copied().unwrap_or(false);
+        self.insert_named(slot, tokens, blocks, pool, true);
+    }
+
+    /// [`Self::insert_for`] for a reply's pages: a checkpoint attached at its
+    /// end belongs to the slot's sequence but leaves the prompt cuts above it
+    /// resumable as that sequence's own (a next user turn resumes at its
+    /// prompt-end anchor, below which the reply ran).
+    pub fn insert_reply_for(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        blocks: &[BlockId],
+        pool: &mut KvPool,
+    ) {
+        self.insert_named(slot, tokens, blocks, pool, false);
+    }
+
+    fn insert_named(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        blocks: &[BlockId],
+        pool: &mut KvPool,
+        prompt: bool,
+    ) {
+        let low = self.slot_is_low(slot);
         self.insert_as(tokens, blocks, pool, low);
+        let full = (tokens.len() / BLOCK_TOKENS).min(blocks.len());
+        let seq = self.slot_seq.get(slot).copied().unwrap_or(0);
+        if seq == 0 {
+            self.last_insert = None;
+            return;
+        }
+        let cut = full * BLOCK_TOKENS;
+        let (reach, key) = match self.slot_prompt.get(slot) {
+            Some(p) if prompt && p.len() > cut => {
+                let reach = reach_of(p, cut);
+                (reach, hash_block(&p[..reach]))
+            }
+            // a reply cut, or a prompt the slot never named: only the cut
+            _ => (cut, hash_block(&tokens[..cut])),
+        };
+        self.last_insert = self.node_at(tokens, cut).map(|at| Stamp {
+            seq,
+            at,
+            reach: u32::try_from(reach).unwrap_or(u32::MAX),
+            key,
+        });
+    }
+
+    /// Slot `slot` admits `prompt` under a fresh sequence id: the
+    /// checkpoints it writes ([`Self::insert_for`] then an attach at the
+    /// inserted path's end) carry it, unless its resume continues an older
+    /// sequence ([`Self::note_resume`]).
+    pub fn begin_seq(&mut self, slot: usize, prompt: &[u32]) {
+        if self.slot_seq.len() <= slot {
+            self.slot_seq.resize(slot + 1, 0);
+            self.slot_fresh.resize(slot + 1, false);
+            self.slot_prompt.resize(slot + 1, Vec::new());
+        }
+        self.next_seq += 1;
+        self.slot_seq[slot] = self.next_seq;
+        self.new_seqs += 1;
+        self.slot_fresh[slot] = true;
+        self.slot_prompt[slot].clear();
+        self.slot_prompt[slot].extend_from_slice(prompt);
+    }
+
+    /// Slot `slot` resumed at the checkpoint on boundary `pos` of `tokens`.
+    ///
+    /// A resume whose prompt repeats the checkpoint's writer's prompt as far
+    /// as it went (`Node::reach`) CONTINUES that sequence (the
+    /// next turn of one conversation, a tool turn, a retry): the slot takes
+    /// the writer's id, so its own later cuts stay one sequence. One that
+    /// diverges sooner branches off - a new agent session resuming the
+    /// back-off cut of the system prompt it shares - so the checkpoint is
+    /// SHARED and held against steals while
+    /// it ranks among the [`Self::shared_cap`] most resumed shared ones (ties:
+    /// the most recently used). Past the cap the lowest-ranked one turns
+    /// plain; when that is the newcomer, each held one loses a hit, so a
+    /// prefix nobody resumes any more gives way, and one no other sequence
+    /// resumed for [`SHARED_STALE_SEQS`] sequences is held no longer. A
+    /// checkpoint with no known writer (a tier restore) is claimed by its
+    /// first resumer with a sequence. A
+    /// background slot, or a background checkpoint, changes nothing.
+    pub fn note_resume(&mut self, slot: usize, tokens: &[u32], pos: usize) {
+        if self.slot_is_low(slot) {
+            return;
+        }
+        let Some(node) = self.node_at(tokens, pos) else {
+            return;
+        };
+        if self.nodes[node as usize].state_blk.is_none() {
+            return;
+        }
+        let Some(&seq) = self.slot_seq.get(slot) else {
+            return;
+        };
+        let n = &self.nodes[node as usize];
+        if n.low {
+            return;
+        }
+        if n.writer == 0 {
+            // a tier restore or other unstamped cut: the first resumer
+            // claims it, as if its own prompt had cut there; a slot with no
+            // sequence leaves it unknown, and unknown is never shared
+            if seq != 0 && tokens.len() > pos {
+                let reach = reach_of(tokens, pos);
+                let n = &mut self.nodes[node as usize];
+                n.writer = seq;
+                n.reach = u32::try_from(reach).unwrap_or(u32::MAX);
+                n.reach_key = hash_block(&tokens[..reach]);
+            }
+            return;
+        }
+        let upto = n.reach as usize;
+        if tokens.len() >= upto && hash_block(&tokens[..upto]) == n.reach_key {
+            self.slot_seq[slot] = n.writer;
+            if std::mem::take(&mut self.slot_fresh[slot]) {
+                self.new_seqs -= 1; // a next turn, not a new sequence
+            }
+            return;
+        }
+        let now = self.new_seqs;
+        for n in &mut self.nodes {
+            if n.shared && now.saturating_sub(n.shared_seq) > SHARED_STALE_SEQS {
+                n.shared = false;
+                n.shared_hits = 0;
+            }
+        }
+        let n = &mut self.nodes[node as usize];
+        n.shared_hits = n.shared_hits.saturating_add(1);
+        n.shared_seq = now;
+        n.shared = true;
+        let held: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| {
+                let n = &self.nodes[i];
+                n.alive && n.shared && n.state_blk.is_some()
+            })
+            .collect();
+        if held.len() > self.shared_cap()
+            && let Some(&low) = held
+                .iter()
+                .min_by_key(|&&i| (self.nodes[i].shared_hits, self.nodes[i].ckpt_used))
+        {
+            self.nodes[low].shared = false;
+            if low == node as usize {
+                // a contender that could not get in ages the held ones
+                for &i in held.iter().filter(|&&i| i != low) {
+                    self.nodes[i].shared_hits = self.nodes[i].shared_hits.saturating_sub(1).max(1);
+                }
+            }
+        }
     }
 
     /// Enable checkpoints that live in pool pages (see [`PagedState`]): up to
@@ -287,6 +530,7 @@ impl PagedRadix {
     /// exist at once is whatever the pool can spare.
     pub fn set_state_paged(&mut self, max_ckpts: u32, pages_per_ckpt: usize) {
         self.state_free = (0..max_ckpts).rev().collect();
+        self.state_slots = max_ckpts;
         self.paged = Some(PagedState {
             pages_per_ckpt: pages_per_ckpt.max(1),
             pages: vec![Vec::new(); max_ckpts as usize],
@@ -339,11 +583,33 @@ impl PagedRadix {
         (self.st_writes, self.st_steals, self.st_refused)
     }
 
+    /// Scale the shared cap ([`Self::shared_cap`]) by `n` checkpoints instead
+    /// of the indices: the paged backing's `max_ckpts` only bounds
+    /// bookkeeping, while `n` is what the plan guarantees will fit. Call after
+    /// [`Self::set_state_paged`].
+    pub fn set_state_guaranteed(&mut self, n: u32) {
+        self.state_slots = n;
+    }
+
     /// Enable DeltaNet state checkpoints (hybrid models): `n` state-pool indices
     /// become available for `attach_state`. Idempotent-ish - resets the free-list
     /// to `0..n` (call once at pool setup, alongside the device state pool alloc).
     pub fn set_state_capacity(&mut self, n: u32) {
         self.state_free = (0..n).rev().collect();
+        self.state_slots = n;
+    }
+
+    /// How many shared checkpoints [`Self::note_resume`] holds: a quarter of
+    /// the checkpoint indices, at most [`SHARED_CKPT_CAP`], so most of a small
+    /// pool stays for each session's own cuts (none held below 4 indices).
+    fn shared_cap(&self) -> usize {
+        SHARED_CKPT_CAP.min(self.state_slots as usize / 4)
+    }
+
+    /// A shared checkpoint still held against steals: within
+    /// [`SHARED_STALE_SEQS`] sequences of its latest shared hit.
+    fn holds(&self, n: &Node) -> bool {
+        n.shared && self.new_seqs.saturating_sub(n.shared_seq) <= SHARED_STALE_SEQS
     }
 
     fn tick(&mut self) -> u64 {
@@ -519,6 +785,7 @@ impl PagedRadix {
     /// node is missing (evicted between publication and now) or already
     /// checkpointed.
     pub fn attach_state_at(&mut self, tokens: &[u32], pos: usize, idx: u32) -> bool {
+        let stamp = self.last_insert.take();
         let want = pos / BLOCK_TOKENS;
         if want == 0 || !pos.is_multiple_of(BLOCK_TOKENS) {
             return false;
@@ -538,7 +805,7 @@ impl PagedRadix {
         if node == 0 || self.nodes[node as usize].state_blk.is_some() {
             return false;
         }
-        self.put_state(node, idx);
+        self.put_state(node, idx, stamp);
         let t = self.tick();
         self.nodes[node as usize].ckpt_used = t;
         true
@@ -557,9 +824,10 @@ impl PagedRadix {
         if self.state_free.is_empty() && self.count_state() == 0 {
             return None; // state capacity never enabled
         }
+        let stamp = self.last_insert.take();
         let node = self.checkpointable_node(tokens, pos)?;
         let sb = self.alloc_state()?;
-        self.put_state(node, sb);
+        self.put_state(node, sb, stamp);
         let t = self.tick();
         self.nodes[node as usize].ckpt_used = t;
         Some(sb)
@@ -578,9 +846,10 @@ impl PagedRadix {
         if self.paged.is_none() {
             return self.attach_state(tokens, pos);
         }
+        let stamp = self.last_insert.take();
         let node = self.checkpointable_node(tokens, pos)?;
         let sb = self.alloc_state_paged(pool, node)?;
-        self.put_state(node, sb);
+        self.put_state(node, sb, stamp);
         let t = self.tick();
         self.nodes[node as usize].ckpt_used = t;
         Some(sb)
@@ -735,7 +1004,8 @@ impl PagedRadix {
     }
 
     /// The checkpoint to give up first: never-recurred first under
-    /// `protect_proven`, then least recently written or resumed. The paged
+    /// `protect_proven`, then least recently written or resumed; a shared one
+    /// ([`Self::note_resume`]) never. The paged
     /// backing orders by the checkpoint's own recency (`ckpt_used`); the
     /// flat one keeps the node's path recency it has always used.
     fn state_victim(&self, spare: u32) -> Option<usize> {
@@ -744,7 +1014,9 @@ impl PagedRadix {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(i, n)| *i != 0 && *i as u32 != spare && n.alive && n.state_blk.is_some())
+            .filter(|(i, n)| {
+                *i != 0 && *i as u32 != spare && n.alive && n.state_blk.is_some() && !self.holds(n)
+            })
             .min_by_key(|(_, n)| {
                 (
                     !n.low,
@@ -757,8 +1029,15 @@ impl PagedRadix {
     }
 
     /// Hang checkpoint `idx` on `node`: its pages count as cache from now on.
-    fn put_state(&mut self, node: u32, idx: u32) {
-        self.nodes[node as usize].state_blk = Some(idx);
+    /// `stamp` names the writer when its insert ended at `node`.
+    fn put_state(&mut self, node: u32, idx: u32, stamp: Option<Stamp>) {
+        let stamp = stamp.filter(|s| s.at == node && s.seq != 0);
+        let writer = stamp.map_or(0, |s| s.seq);
+        let n = &mut self.nodes[node as usize];
+        n.state_blk = Some(idx);
+        n.writer = writer;
+        n.reach = stamp.map_or(0, |s| s.reach);
+        n.reach_key = stamp.map_or(0, |s| s.key);
         if let Some(p) = self.paged.as_mut() {
             p.attached[idx as usize] = true;
         }
@@ -766,7 +1045,14 @@ impl PagedRadix {
 
     /// Take `node`'s checkpoint off it (the inverse of [`Self::put_state`]).
     fn pull_state(&mut self, node: usize) -> Option<u32> {
-        let idx = self.nodes.get_mut(node)?.state_blk.take()?;
+        let n = self.nodes.get_mut(node)?;
+        let idx = n.state_blk.take()?;
+        n.writer = 0;
+        n.reach = 0;
+        n.reach_key = 0;
+        n.shared_hits = 0;
+        n.shared_seq = 0;
+        n.shared = false;
         if let Some(p) = self.paged.as_mut() {
             p.attached[idx as usize] = false;
         }
@@ -865,7 +1151,8 @@ impl PagedRadix {
         }
     }
 
-    /// Like [`Self::state_victim`] but blind to `protect_proven`.
+    /// Like [`Self::state_victim`] but blind to `protect_proven`, and taking a
+    /// shared checkpoint too - after every other one.
     fn state_victim_any(&self, spare: u32) -> Option<usize> {
         let paged = self.paged.is_some();
         self.nodes
@@ -875,6 +1162,7 @@ impl PagedRadix {
             .min_by_key(|(_, n)| {
                 (
                     !n.low,
+                    self.holds(n),
                     n.anchor,
                     if paged { n.ckpt_used } else { n.last_used },
                 )
@@ -927,13 +1215,24 @@ impl PagedRadix {
         // turn's stale cut has - so a full pool cycled every session back
         // to the shared prefix (GB10 2026-09-11).
         let protect = self.protect_proven;
-        let victim = self
+        let Some(victim) = self
             .nodes
             .iter()
             .enumerate()
-            .filter(|(i, n)| *i != 0 && n.alive && n.state_blk.is_some())
+            .filter(|(i, n)| *i != 0 && n.alive && n.state_blk.is_some() && !self.holds(n))
             .min_by_key(|(_, n)| (!n.low, n.anchor, protect && n.recurred, n.last_used))
-            .map(|(i, _)| i)?;
+            .map(|(i, _)| i)
+        else {
+            // every resident checkpoint is shared: hold them (see note_resume)
+            if self
+                .nodes
+                .iter()
+                .any(|n| n.alive && self.holds(n) && n.state_blk.is_some())
+            {
+                self.st_refused += 1;
+            }
+            return None;
+        };
         if self.protect_proven && self.nodes[victim].recurred && !self.nodes[victim].low {
             // Every resident checkpoint belongs to a prefix that came back, so
             // stealing one only moves the miss around - the cyclic-thrash
@@ -962,6 +1261,7 @@ impl PagedRadix {
     /// insert never demotes a live node - it only bumps recency, like any use.
     pub fn insert_as(&mut self, tokens: &[u32], blocks: &[BlockId], pool: &mut KvPool, low: bool) {
         self.reclaim(pool);
+        self.last_insert = None; // insert_for names the writer after this
         let full = (tokens.len() / BLOCK_TOKENS).min(blocks.len());
         let mut node = 0u32;
         for bi in 0..full {
@@ -994,6 +1294,12 @@ impl PagedRadix {
                 state_blk: None,
                 ckpt_used: 0,
                 anchor: false,
+                writer: 0,
+                reach: 0,
+                reach_key: 0,
+                shared_hits: 0,
+                shared_seq: 0,
+                shared: false,
                 tkey: self.nodes[node as usize].tkey.map(|k| k.child(chunk)),
                 low,
             });
@@ -1138,6 +1444,7 @@ impl PagedRadix {
         blocks: &[BlockId],
         pool: &mut KvPool,
     ) -> bool {
+        self.last_insert = None;
         if self.chain_depth(tokens) < start_block {
             return false;
         }
@@ -1173,6 +1480,12 @@ impl PagedRadix {
                 state_blk: None,
                 ckpt_used: 0,
                 anchor: false,
+                writer: 0,
+                reach: 0,
+                reach_key: 0,
+                shared_hits: 0,
+                shared_seq: 0,
+                shared: false,
                 tkey,
                 low: false,
             });
@@ -1263,6 +1576,9 @@ impl PagedRadix {
         if let Some(sb) = self.pull_state(victim as usize) {
             self.drop_state_pages(sb, pool);
             self.state_free.push(sb); // reclaim the checkpoint index
+        }
+        if self.last_insert.is_some_and(|s| s.at == victim) {
+            self.last_insert = None; // the id may come back as another node
         }
         self.free_nodes.push(victim);
         pool.release_cached(blk);
@@ -1897,6 +2213,594 @@ mod tests {
         // ...but not against context a slot was promised
         assert!(r.make_room(&mut pool, 6, 0));
         assert!(r.state_pages(ia).is_empty());
+    }
+
+    /// `slot` admits `toks` (seeds, one block each, +1 token) as a new
+    /// request: caches every block from a finished slot and checkpoints at
+    /// each of `cuts` (in blocks), the way a family's tail prefill does.
+    /// Returns the tokens and the indices that attached.
+    fn session(
+        r: &mut PagedRadix,
+        pool: &mut KvPool,
+        slot: usize,
+        seeds: &[u32],
+        cuts: &[usize],
+    ) -> (Vec<u32>, Vec<Option<u32>>) {
+        let toks: Vec<u32> = seeds
+            .iter()
+            .flat_map(|&s| block_toks(s))
+            .chain([7])
+            .collect();
+        r.begin_seq(slot, &toks);
+        let mut t = prefill(pool, seeds.len());
+        let mut got = Vec::new();
+        for &c in cuts {
+            let pos = c * BLOCK_TOKENS;
+            r.insert_for(slot, &toks[..pos], t.blocks(), pool);
+            got.push(r.attach_state_with_pool(&toks, pos, pool));
+        }
+        r.insert_for(slot, &toks, t.blocks(), pool);
+        t.clear(pool);
+        (toks, got)
+    }
+
+    fn shared_held(r: &PagedRadix) -> usize {
+        r.nodes
+            .iter()
+            .filter(|n| n.alive && n.shared && n.state_blk.is_some())
+            .count()
+    }
+
+    #[test]
+    fn a_shared_checkpoint_survives_a_burst_of_steals() {
+        // Session A's first prompt: a 2-block system prompt, then its own
+        // working directory; cut at the back-off (2) and the end (4).
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(4, 1);
+        let (a, ia) = session(&mut r, &mut pool, 0, &[1, 2, 10, 11], &[2, 4]);
+        let x = ia[0].expect("back-off cut");
+        // Session B shares the system prompt only: it resumes A's back-off cut.
+        r.begin_seq(1, &[]);
+        let b: Vec<u32> = [1, 2, 20, 21].iter().flat_map(|&s| block_toks(s)).collect();
+        assert_eq!(r.match_full(&b).ckpt, Some((2 * BLOCK_TOKENS, x)));
+        r.note_resume(1, &b, 2 * BLOCK_TOKENS);
+        assert_eq!(
+            shared_held(&r),
+            1,
+            "a cut another session resumed is shared"
+        );
+        // A burst of per-session checkpoints steals every plain one, the
+        // cut that came after it in A's own prompt included.
+        for seed in 100..110 {
+            let (_, got) = session(&mut r, &mut pool, 2, &[seed, seed + 50], &[2]);
+            assert!(got[0].is_some(), "plain checkpoints still churn");
+        }
+        let (_, steals, refused) = r.state_stats();
+        assert_eq!(steals, 8, "two free indices, then every attach stole");
+        assert_eq!(refused, 0);
+        assert_eq!(
+            r.match_full(&a).ckpt,
+            Some((2 * BLOCK_TOKENS, x)),
+            "A's end cut went"
+        );
+        let c: Vec<u32> = [1, 2, 30].iter().flat_map(|&s| block_toks(s)).collect();
+        assert_eq!(
+            r.match_full(&c).ckpt,
+            Some((2 * BLOCK_TOKENS, x)),
+            "a new session still starts from the shared cut"
+        );
+    }
+
+    #[test]
+    fn a_conversations_next_turn_continues_its_own_sequence() {
+        // Turn 2 resumes turn 1's deepest cut: the same conversation, not a
+        // shared prefix - nothing is protected and the slot takes A's id.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (a, _) = session(&mut r, &mut pool, 0, &[1, 2, 10, 11], &[2, 4]);
+        let writer = r.slot_seq[0];
+        r.begin_seq(3, &[]);
+        let turn2: Vec<u32> = [a.clone(), vec![5; BLOCK_TOKENS]].concat();
+        assert_eq!(
+            r.match_full(&turn2).ckpt.map(|(p, _)| p),
+            Some(4 * BLOCK_TOKENS)
+        );
+        r.note_resume(3, &turn2, 4 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 0);
+        assert_eq!(r.slot_seq[3], writer, "turn 2 continues A");
+        // ...so a later resume of A's back-off cut by that lineage's sibling
+        // branch is still shared: A went deeper than it.
+        r.begin_seq(4, &[]);
+        let b: Vec<u32> = [1, 2, 20].iter().flat_map(|&s| block_toks(s)).collect();
+        r.note_resume(4, &b, 2 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 1);
+    }
+
+    #[test]
+    fn a_writers_deepest_cut_is_shared_once_another_session_branches_off_it() {
+        // A short first task: the only cut A makes is the one inside the
+        // system prompt. A's own next turn continues it; B branches off it.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (a, _) = session(&mut r, &mut pool, 0, &[1, 2, 10], &[2]);
+        let writer = r.slot_seq[0];
+        r.begin_seq(1, &[]);
+        let turn2: Vec<u32> = [&a[..3 * BLOCK_TOKENS], &block_toks(60)[..], &[7]].concat();
+        r.note_resume(1, &turn2, 2 * BLOCK_TOKENS);
+        assert_eq!((shared_held(&r), r.slot_seq[1]), (0, writer));
+        r.insert_for(1, &turn2, prefill(&mut pool, 4).blocks(), &mut pool);
+        r.begin_seq(2, &[]);
+        let b: Vec<u32> = [1, 2, 20].iter().flat_map(|&s| block_toks(s)).collect();
+        r.note_resume(2, &b, 2 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 1);
+        assert_ne!(r.slot_seq[2], writer);
+    }
+
+    #[test]
+    fn a_next_turn_continues_after_the_writers_tail_kv_was_trimmed() {
+        // A's prompt runs a block past its only cut; that dead tail KV goes
+        // first under pressure, and A's next turn still continues A.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (a, _) = session(&mut r, &mut pool, 0, &[1, 2, 10], &[2]);
+        let writer = r.slot_seq[0];
+        let want = pool.free_blocks() + 1;
+        assert_eq!(r.evict_dead_leaves(&mut pool, want, 0), 1);
+        assert!(r.node_at(&a, 3 * BLOCK_TOKENS).is_none(), "tail trimmed");
+        r.begin_seq(1, &[]);
+        let turn2: Vec<u32> = [&a[..3 * BLOCK_TOKENS], &block_toks(60)[..], &[7]].concat();
+        r.note_resume(1, &turn2, 2 * BLOCK_TOKENS);
+        assert_eq!((shared_held(&r), r.slot_seq[1]), (0, writer));
+    }
+
+    #[test]
+    fn a_session_down_another_branchs_deeper_path_still_branches_off() {
+        // D branched off A's cut and cached a long path of its own; E follows
+        // D's path. The tree matches E deeper than A's prompt went, but E is
+        // not A: the cut gains a second shared hit.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (_a, _) = session(&mut r, &mut pool, 0, &[1, 2, 10, 11], &[2]);
+        let writer = r.slot_seq[0];
+        let sys: Vec<u32> = [block_toks(1), block_toks(2)].concat();
+        let x = r.node_at(&sys, 2 * BLOCK_TOKENS).expect("cut");
+        let d: Vec<u32> = [1, 2, 40, 41, 42, 43]
+            .iter()
+            .flat_map(|&s| block_toks(s))
+            .chain([7])
+            .collect();
+        r.begin_seq(1, &[]);
+        r.note_resume(1, &d, 2 * BLOCK_TOKENS);
+        r.insert_for(1, &d, prefill(&mut pool, 6).blocks(), &mut pool);
+        r.begin_seq(2, &[]);
+        let e: Vec<u32> = [&d[..6 * BLOCK_TOKENS], &block_toks(44)[..], &[7]].concat();
+        r.note_resume(2, &e, 2 * BLOCK_TOKENS);
+        assert_eq!(r.nodes[x as usize].shared_hits, 2);
+        assert_ne!(r.slot_seq[2], writer);
+    }
+
+    #[test]
+    fn a_tier_restored_checkpoint_is_claimed_by_its_first_resumer() {
+        // The tier demotes A's cut and restores it unstamped; A's next turn
+        // claims it rather than counting a shared hit, and B, diverging
+        // inside that turn's prompt, still branches off it.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (a, _) = session(&mut r, &mut pool, 0, &[1, 2, 10], &[2]);
+        let x = r.node_at(&a, 2 * BLOCK_TOKENS).expect("cut");
+        let idx = r.take_state(x).expect("demoted");
+        assert!(r.attach_state_at(&a, 2 * BLOCK_TOKENS, idx), "restored");
+        assert_eq!(r.nodes[x as usize].writer, 0);
+        r.begin_seq(1, &[]);
+        let turn2: Vec<u32> = [&a[..3 * BLOCK_TOKENS], &block_toks(60)[..], &[7]].concat();
+        r.note_resume(1, &turn2, 2 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 0);
+        assert_eq!(r.nodes[x as usize].writer, r.slot_seq[1]);
+        assert_eq!(
+            r.nodes[x as usize].reach as usize,
+            turn2.len() - TAIL_SLACK,
+            "the claimer's prompt sets it, no insert needed"
+        );
+        r.begin_seq(2, &[]);
+        let b: Vec<u32> = [1, 2, 20].iter().flat_map(|&s| block_toks(s)).collect();
+        r.note_resume(2, &b, 2 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 1);
+    }
+
+    #[test]
+    fn a_cut_at_the_prompts_last_boundary_tells_a_next_turn_from_a_new_session() {
+        // qwen35's placement: the last cut is the last boundary before the
+        // prompt end, here the end of the system prompt. A short first
+        // message follows it: the user-turn template (7, 8, 9), the task,
+        // the generation header.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let sys: Vec<u32> = [block_toks(1), block_toks(2)].concat();
+        let a: Vec<u32> = [&sys[..], &[7, 8, 9, 30, 31, 32, 33, 34, 35, 36, 5, 6, 4]].concat();
+        let cut = (a.len() - 1) / BLOCK_TOKENS * BLOCK_TOKENS;
+        assert_eq!(cut, 2 * BLOCK_TOKENS);
+        r.begin_seq(0, &a);
+        let mut t = prefill(&mut pool, 3);
+        r.insert_for(0, &a[..cut], t.blocks(), &mut pool);
+        r.attach_state_with_pool(&a, cut, &mut pool).expect("cut");
+        r.insert_for(0, &a, t.blocks(), &mut pool);
+        t.clear(&mut pool);
+        let writer = r.slot_seq[0];
+        // A's next turn re-renders the header's end and goes on
+        let turn2: Vec<u32> = [&a[..a.len() - 2], &[60, 61, 62]].concat();
+        r.begin_seq(1, &turn2);
+        r.note_resume(1, &turn2, cut);
+        assert_eq!((shared_held(&r), r.slot_seq[1]), (0, writer));
+        // B shares the system prompt and the template, not the task
+        let b: Vec<u32> = [&sys[..], &[7, 8, 9, 40, 41, 42, 43, 5, 6, 4]].concat();
+        r.begin_seq(2, &b);
+        r.note_resume(2, &b, cut);
+        assert_eq!(shared_held(&r), 1);
+        assert_ne!(r.slot_seq[2], writer);
+    }
+
+    #[test]
+    fn the_branch_point_stays_shared_after_its_writers_deeper_cut_is_stolen() {
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (a, ia) = session(&mut r, &mut pool, 0, &[1, 2, 10, 11], &[2, 4]);
+        // the burst got A's end cut before any second session came
+        let end = r.detach_state_at(&a, 4 * BLOCK_TOKENS).expect("end cut");
+        assert_eq!(Some(end), ia[1]);
+        r.recycle_state(end);
+        r.begin_seq(1, &[]);
+        let b: Vec<u32> = [1, 2, 20].iter().flat_map(|&s| block_toks(s)).collect();
+        r.note_resume(1, &b, 2 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 1, "A had gone past it: B branches off");
+    }
+
+    #[test]
+    fn a_reply_checkpoint_leaves_the_prompt_end_the_conversations_own() {
+        // Turn 1 cuts its prompt end, its reply checkpoints below it; turn 2
+        // re-renders the reply and resumes at the prompt end: one sequence.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (p, _) = session(&mut r, &mut pool, 0, &[1, 2], &[2]);
+        let reply: Vec<u32> = [
+            &p[..2 * BLOCK_TOKENS],
+            &block_toks(40)[..],
+            &block_toks(41)[..],
+        ]
+        .concat();
+        let t = prefill(&mut pool, 4);
+        let idx = r.reserve_state_slot_with_pool(&mut pool).expect("room");
+        r.insert_reply_for(0, &reply, t.blocks(), &mut pool);
+        assert!(r.attach_state_at(&reply, 4 * BLOCK_TOKENS, idx));
+        let writer = r.slot_seq[0];
+        r.begin_seq(1, &[]);
+        let turn2: Vec<u32> = [&p[..2 * BLOCK_TOKENS + 1], &block_toks(50)[..]].concat();
+        r.note_resume(1, &turn2, 2 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 0);
+        assert_eq!(r.slot_seq[1], writer, "turn 2 continues turn 1");
+    }
+
+    #[test]
+    fn a_live_context_takes_a_shared_checkpoint_last_and_its_flags_go_with_it() {
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        // shared: cut at block 1 of a prompt its writer went past, resumed by
+        // one that diverges after block 1
+        let (s1, _) = session(&mut r, &mut pool, 0, &[1, 11], &[1, 2]);
+        let end = r.detach_state_at(&s1, 2 * BLOCK_TOKENS).expect("end cut");
+        r.recycle_state(end);
+        r.begin_seq(1, &[]);
+        r.note_resume(1, &s1[..BLOCK_TOKENS], BLOCK_TOKENS);
+        let (n2, _) = session(&mut r, &mut pool, 2, &[2], &[1]);
+        assert_eq!(r.mark_anchor(&n2, BLOCK_TOKENS), Some(BLOCK_TOKENS));
+        let (p3, _) = session(&mut r, &mut pool, 3, &[3], &[1]);
+        let at = |r: &PagedRadix, t: &[u32]| r.node_at(t, BLOCK_TOKENS).unwrap();
+        for want in [&p3, &n2, &s1] {
+            let v = r.stalest_state().expect("a checkpoint").node;
+            assert_eq!(v, at(&r, want), "plain, then anchor, then shared");
+            let idx = r.take_state(v).expect("held");
+            r.recycle_state(idx);
+        }
+        // a new writer re-cuts the shared node: it starts plain
+        r.begin_seq(4, &s1);
+        let t = prefill(&mut pool, 1);
+        r.insert_for(4, &s1[..BLOCK_TOKENS], t.blocks(), &mut pool);
+        r.attach_state_with_pool(&s1, BLOCK_TOKENS, &mut pool)
+            .expect("room");
+        let n = &r.nodes[at(&r, &s1) as usize];
+        assert!(!n.shared && n.shared_hits == 0);
+        assert_eq!(n.reach as usize, 2 * BLOCK_TOKENS + 1 - TAIL_SLACK);
+        assert_eq!(n.writer, r.slot_seq[4]);
+    }
+
+    #[test]
+    fn a_tool_turn_leaves_the_user_turns_anchor_the_conversations_own() {
+        // Turn 1 cuts its prompt end Z, its reply checkpoints R; the tool
+        // turn resumes at R and cuts its own prompt W. Turn 2 re-renders the
+        // reasoning away and resumes at Z: still one conversation.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (p, _) = session(&mut r, &mut pool, 0, &[1, 2], &[2]);
+        let conv: Vec<u32> = [1, 2, 40, 41, 42, 43]
+            .iter()
+            .flat_map(|&s| block_toks(s))
+            .chain([7])
+            .collect();
+        let t = prefill(&mut pool, 6);
+        let idx = r.reserve_state_slot_with_pool(&mut pool).expect("room");
+        r.insert_reply_for(0, &conv[..4 * BLOCK_TOKENS], t.blocks(), &mut pool);
+        assert!(r.attach_state_at(&conv, 4 * BLOCK_TOKENS, idx));
+        let writer = r.slot_seq[0];
+        // the tool turn
+        r.begin_seq(1, &conv);
+        r.note_resume(1, &conv, 4 * BLOCK_TOKENS);
+        assert_eq!(r.slot_seq[1], writer);
+        r.insert_for(1, &conv[..6 * BLOCK_TOKENS], t.blocks(), &mut pool);
+        r.attach_state_with_pool(&conv, 6 * BLOCK_TOKENS, &mut pool)
+            .expect("tool turn cut");
+        // turn 2
+        r.begin_seq(2, &[]);
+        let turn2: Vec<u32> = [&p[..2 * BLOCK_TOKENS + 1], &block_toks(50)[..]].concat();
+        r.note_resume(2, &turn2, 2 * BLOCK_TOKENS);
+        assert_eq!(shared_held(&r), 0);
+        assert_eq!(r.slot_seq[2], writer);
+    }
+
+    /// A prompt `sys` cut by its first session at blocks 1 and 2, its
+    /// back-off cut then resumed by `hits` other sessions. Returns its node.
+    fn shared_prompt(r: &mut PagedRadix, pool: &mut KvPool, sys: u32, hits: u32) -> u32 {
+        let (_, got) = session(r, pool, 0, &[sys, sys + 10], &[1, 2]);
+        assert!(got.iter().all(Option::is_some));
+        hit(r, sys, hits);
+        r.node_at(&block_toks(sys), BLOCK_TOKENS).expect("cached")
+    }
+
+    fn hit(r: &mut PagedRadix, sys: u32, hits: u32) {
+        for _ in 0..hits {
+            r.begin_seq(1, &[]);
+            r.note_resume(1, &block_toks(sys), BLOCK_TOKENS);
+        }
+    }
+
+    #[test]
+    fn a_much_resumed_prefix_holds_against_one_hit_contenders() {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(16, 1);
+        let s = shared_prompt(&mut r, &mut pool, 1, 3);
+        let _t = shared_prompt(&mut r, &mut pool, 2, 1);
+        for sys in [3, 4] {
+            shared_prompt(&mut r, &mut pool, sys, 1);
+        }
+        assert!(r.nodes[s as usize].shared);
+        assert_eq!(
+            r.nodes[s as usize].shared_hits, 3,
+            "fresher one-hit ones never aged it"
+        );
+        assert_eq!(shared_held(&r), SHARED_CKPT_CAP);
+    }
+
+    #[test]
+    fn a_prefix_nobody_resumes_any_more_gives_way() {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(16, 1);
+        let old = shared_prompt(&mut r, &mut pool, 1, 3);
+        let other = shared_prompt(&mut r, &mut pool, 2, 3);
+        let new = shared_prompt(&mut r, &mut pool, 3, 1);
+        assert!(
+            !r.nodes[new as usize].shared,
+            "one hit cannot displace three"
+        );
+        // the new prompt keeps coming back; each failed try ages the held ones
+        hit(&mut r, 3, 2);
+        assert!(r.nodes[new as usize].shared, "it got in");
+        assert!(!r.nodes[old as usize].shared || !r.nodes[other as usize].shared);
+        assert_eq!(shared_held(&r), SHARED_CKPT_CAP);
+    }
+
+    #[test]
+    fn shared_checkpoints_are_capped() {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(16, 1);
+        // three system prompts, each cut by its first session at the back-off
+        // (block 1) and the end (block 2), then resumed by other sessions:
+        // prompt 1 by three of them, 2 and 3 by one each
+        let mut nodes = Vec::new();
+        for (sys, resumes) in [(1u32, 3u32), (2, 1), (3, 1)] {
+            let (_, got) = session(&mut r, &mut pool, 0, &[sys, sys + 10], &[1, 2]);
+            assert!(got.iter().all(Option::is_some));
+            for k in 0..resumes {
+                r.begin_seq(1, &[]);
+                let other: Vec<u32> = [sys, 100 + 10 * sys + k]
+                    .iter()
+                    .flat_map(|&s| block_toks(s))
+                    .collect();
+                r.note_resume(1, &other, BLOCK_TOKENS);
+            }
+            nodes.push(r.node_at(&block_toks(sys), BLOCK_TOKENS).expect("cached"));
+        }
+        assert_eq!(shared_held(&r), SHARED_CKPT_CAP);
+        let shared = |i: usize| r.nodes[nodes[i] as usize].shared;
+        assert!(shared(0), "the most resumed prefix stays held");
+        assert!(
+            !shared(1) && shared(2),
+            "of the one-hit ones the older turned plain"
+        );
+    }
+
+    #[test]
+    fn with_every_checkpoint_shared_an_admission_is_refused_not_stolen() {
+        // Eight indices hold two shared cuts; the pool has pages for no more
+        // and nothing else to free, so a third prompt's cut is refused.
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let mut held = Vec::new();
+        for sys in [1u32, 2] {
+            let (toks, got) = session(&mut r, &mut pool, 0, &[sys, sys + 10], &[1]);
+            r.begin_seq(1, &[]);
+            r.note_resume(1, &block_toks(sys), BLOCK_TOKENS);
+            // a live slot still reads the prompt's tail: not a dead leaf
+            pool.retain(r.block_at(&toks, 2 * BLOCK_TOKENS).expect("tail"));
+            held.push((toks, got[0].expect("room")));
+        }
+        assert_eq!(shared_held(&r), 2);
+        let t = prefill(&mut pool, 1);
+        let c: Vec<u32> = [block_toks(9), vec![7]].concat();
+        r.insert(&c, t.blocks(), &mut pool);
+        let _rest: Vec<BlockId> = (0..pool.free_blocks())
+            .map(|_| pool.alloc().expect("free"))
+            .collect();
+        assert!(
+            r.attach_state_with_pool(&c, BLOCK_TOKENS, &mut pool)
+                .is_none()
+        );
+        let (_, steals, refused) = r.state_stats();
+        assert_eq!((steals, refused), (0, 1));
+        for (toks, idx) in &held {
+            assert_eq!(r.match_full(toks).ckpt, Some((BLOCK_TOKENS, *idx)));
+        }
+    }
+
+    /// Three prompts, each cut once by its first session and resumed by
+    /// another: how many of their cuts are held.
+    fn shared_of_three(paged: bool, slots: u32) -> usize {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        if paged {
+            r.set_state_paged(slots, 1);
+        } else {
+            r.set_state_capacity(slots);
+        }
+        for sys in [1u32, 2, 3] {
+            let (_, got) = session(&mut r, &mut pool, 0, &[sys, sys + 10], &[1]);
+            assert!(got[0].is_some());
+            hit(&mut r, sys, 1);
+        }
+        shared_held(&r)
+    }
+
+    #[test]
+    fn the_shared_cap_is_a_quarter_of_the_checkpoints_at_most_two() {
+        for paged in [false, true] {
+            assert_eq!(shared_of_three(paged, 3), 0, "3 protect nothing");
+            assert_eq!(shared_of_three(paged, 4), 1, "4 protect one");
+            assert_eq!(shared_of_three(paged, 8), 2, "8 protect two");
+            assert_eq!(shared_of_three(paged, 64), SHARED_CKPT_CAP);
+        }
+    }
+
+    #[test]
+    fn per_session_checkpoints_still_admit_with_the_shared_cap_reached() {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_capacity(8);
+        let a = shared_prompt(&mut r, &mut pool, 1, 2);
+        let b = shared_prompt(&mut r, &mut pool, 2, 2);
+        assert_eq!(shared_held(&r), 2);
+        for seed in 100..120 {
+            let (_, got) = session(&mut r, &mut pool, 2, &[seed, seed + 50], &[1]);
+            assert!(got[0].is_some(), "a session's own cut is admitted");
+        }
+        let (_, steals, refused) = r.state_stats();
+        assert!(steals > 0);
+        assert_eq!(refused, 0);
+        assert!(r.nodes[a as usize].state_blk.is_some() && r.nodes[b as usize].state_blk.is_some());
+    }
+
+    #[test]
+    fn a_shared_cut_nobody_resumes_for_long_ages_out() {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_capacity(8);
+        let old = shared_prompt(&mut r, &mut pool, 1, 3);
+        let kept = shared_prompt(&mut r, &mut pool, 2, 3);
+        // other sequences run; only `kept` is resumed again, halfway
+        for k in 0..SHARED_STALE_SEQS {
+            if k == SHARED_STALE_SEQS / 2 {
+                hit(&mut r, 2, 1);
+            }
+            r.begin_seq(5, &[]);
+        }
+        assert!(
+            r.holds(&r.nodes[kept as usize]),
+            "resumed within the window"
+        );
+        assert!(!r.holds(&r.nodes[old as usize]), "stale: no longer held");
+        assert_eq!(
+            r.nodes[kept as usize].shared_hits, 4,
+            "a refresh, not a reset"
+        );
+        // a newcomer takes the stale one's place in the cap...
+        let new = shared_prompt(&mut r, &mut pool, 3, 1);
+        assert!(r.nodes[new as usize].shared, "one hit gets in");
+        assert!(!r.nodes[old as usize].shared && r.nodes[old as usize].shared_hits == 0);
+        assert_eq!(shared_held(&r), SHARED_CKPT_CAP);
+        // ...and its index goes to the sessions' own cuts
+        for seed in 100..120 {
+            session(&mut r, &mut pool, 2, &[seed, seed + 50], &[1]);
+        }
+        assert!(r.nodes[old as usize].state_blk.is_none(), "stolen");
+        assert!(
+            r.nodes[kept as usize].state_blk.is_some() && r.nodes[new as usize].state_blk.is_some()
+        );
+    }
+
+    #[test]
+    fn a_conversations_own_turns_do_not_age_a_shared_cut() {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_capacity(8);
+        let kept = shared_prompt(&mut r, &mut pool, 1, 2);
+        let (a, _) = session(&mut r, &mut pool, 3, &[50, 51, 52], &[2]);
+        let writer = r.slot_seq[3];
+        let turn: Vec<u32> = [&a[..], &block_toks(60)[..]].concat();
+        for _ in 0..2 * SHARED_STALE_SEQS {
+            r.begin_seq(3, &turn);
+            r.note_resume(3, &turn, 2 * BLOCK_TOKENS);
+        }
+        assert_eq!(r.slot_seq[3], writer, "every turn continued A");
+        assert!(r.holds(&r.nodes[kept as usize]), "next turns are not new");
+    }
+
+    #[test]
+    fn a_paged_pool_scales_the_cap_by_its_guaranteed_checkpoints() {
+        let mut pool = KvPool::with_blocks(256);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(64, 1);
+        r.set_state_guaranteed(3);
+        for sys in [1u32, 2] {
+            shared_prompt(&mut r, &mut pool, sys, 1);
+        }
+        assert_eq!(shared_held(&r), 0, "3 guaranteed protect nothing");
+    }
+
+    #[test]
+    fn an_unstamped_checkpoint_resumed_by_a_slot_without_a_sequence_is_not_shared() {
+        let mut pool = KvPool::with_blocks(64);
+        let mut r = PagedRadix::new();
+        r.set_state_paged(8, 1);
+        let (a, _) = session(&mut r, &mut pool, 3, &[1, 2, 10], &[2]);
+        let x = r.node_at(&a, 2 * BLOCK_TOKENS).expect("cut");
+        let idx = r.take_state(x).expect("demoted");
+        assert!(r.attach_state_at(&a, 2 * BLOCK_TOKENS, idx), "restored");
+        assert_eq!(r.slot_seq[1], 0, "slot 1 never began a sequence");
+        let b: Vec<u32> = [1, 2, 20].iter().flat_map(|&s| block_toks(s)).collect();
+        r.note_resume(1, &b, 2 * BLOCK_TOKENS);
+        let n = &r.nodes[x as usize];
+        assert_eq!((shared_held(&r), n.shared_hits, n.writer), (0, 0, 0));
     }
 
     #[test]
