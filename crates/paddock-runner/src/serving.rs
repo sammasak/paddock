@@ -3436,7 +3436,11 @@ fn build_generator(
                     Some(_) => true,
                     None => model.config().qwen4,
                 };
-                if model.has_in_file_mtp() && want_head {
+                // with spec off the head stays unloaded, as on the GGUF lane below
+                let spec_off = std::env::var_os("PADDOCK_NO_SPEC").is_some();
+                if qwen4exp_mtp_source(None, model.has_in_file_mtp() && want_head, spec_off, path)
+                    .is_some()
+                {
                     match model.attach_mtp_in_file() {
                         Ok(()) => {}
                         Err(e) => eprintln!(
