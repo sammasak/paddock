@@ -527,3 +527,38 @@ fn queue_gauge_counts_submitted_requests_until_admission_or_refusal() {
         .count();
     assert_eq!(errors, 1, "only the empty prompt is refused");
 }
+
+/// A pool reported to the gauges only, its pages taken by the prefill.
+struct GaugeOnlyPool(bool);
+impl Generator for GaugeOnlyPool {
+    fn reset(&mut self) {}
+    fn vocab(&self) -> usize {
+        2
+    }
+    fn forward(&mut self, _: u32) -> Result<Vec<f32>, GenError> {
+        Ok(vec![0., 1.])
+    }
+    fn forward_prefill_batch(
+        &mut self,
+        items: &[(usize, Vec<u32>)],
+    ) -> Result<Vec<Vec<f32>>, GenError> {
+        self.0 = true;
+        Ok(items.iter().map(|_| vec![0., 1.]).collect())
+    }
+    fn pool_gauge_free_blocks(&self) -> Option<usize> {
+        Some(if self.0 { 60 } else { 100 })
+    }
+}
+
+#[test]
+fn kv_page_gauges_follow_a_pool_that_does_not_drive_admission() {
+    let (send, requests) = std::sync::mpsc::channel();
+    send.send(request(vec![0; 16], 8, false).0).unwrap();
+    drop(send);
+    let metrics = Arc::new(EngineMetrics::default());
+    let mut g = GaugeOnlyPool(false);
+    run_batched(&mut g, &requests, 2, 2, &metrics, &ShutdownCtl::new(), None);
+    assert_eq!(g.pool_free_blocks(), None);
+    let kv = |a: &std::sync::atomic::AtomicU32| a.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!((kv(&metrics.kv_total), kv(&metrics.kv_used)), (100, 40));
+}

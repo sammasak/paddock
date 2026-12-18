@@ -296,8 +296,9 @@ fn host_trim(planned: usize, must: usize, kv_block_bytes: u64, budget: u64) -> R
     Ok(planned.min(fits as usize))
 }
 
-/// The pool's bookkeeping and the table the walks read.
-pub(super) struct KvPages {
+/// The pool's bookkeeping and the table the walks read (`T`: its device copy;
+/// the bookkeeping never touches it, so a CPU test passes `()`).
+pub(super) struct KvPages<T = CudaSlice<u32>> {
     pool: KvPool,
     tables: Vec<BlockTable>,
     /// host mirror of `d_tab`, `[slots * bps]`. An entry a slot has not
@@ -310,7 +311,7 @@ pub(super) struct KvPages {
     /// Address-stable for the whole serve: captured decode graphs bake the
     /// pointer and read the contents at replay, so a table that grew is
     /// uploaded before the walk or replay that needs it (`sync`).
-    pub(super) d_tab: CudaSlice<u32>,
+    pub(super) d_tab: T,
     pub(super) bps: usize,
     dirty: bool,
     /// the entry an unbacked table slot names (see `host`)
@@ -327,11 +328,32 @@ impl KvPages {
         max_tokens: usize,
         plan: &PoolPlan,
     ) -> Result<Self, GpuModelError> {
+        KvPages::with_table(slots, max_tokens, plan, |host| Ok(e.to_device_u32(host)?))
+    }
+
+    /// Upload the table if a `back` grew it. Called by every walk's staging,
+    /// after its `back`s and before the walk or replay reads the table.
+    pub(super) fn sync(&mut self, e: &GpuExecutor) -> Result<(), GpuModelError> {
+        if self.dirty {
+            e.upload_u32(&self.host, &mut self.d_tab)?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+}
+
+impl<T> KvPages<T> {
+    fn with_table(
+        slots: usize,
+        max_tokens: usize,
+        plan: &PoolPlan,
+        table: impl FnOnce(&[BlockId]) -> Result<T, GpuModelError>,
+    ) -> Result<Self, GpuModelError> {
         let bps = blocks_per_slot(max_tokens);
         let mut pool = KvPool::with_blocks(plan.blocks as u32);
         let spare = pool.alloc().map_err(|_| GpuModelError::PoolExhausted)?;
         let host = vec![spare; slots * bps];
-        let d_tab = e.to_device_u32(&host)?;
+        let d_tab = table(&host)?;
         let radix = plan.ckpt.map(|(n, ppc)| {
             let mut r = PagedRadix::new();
             r.set_state_paged(n, ppc);
@@ -447,14 +469,8 @@ impl KvPages {
         }
     }
 
-    /// Upload the table if a `back` grew it. Called by every walk's staging,
-    /// after its `back`s and before the walk or replay reads the table.
-    pub(super) fn sync(&mut self, e: &GpuExecutor) -> Result<(), GpuModelError> {
-        if self.dirty {
-            e.upload_u32(&self.host, &mut self.d_tab)?;
-            self.dirty = false;
-        }
-        Ok(())
+    pub(super) fn free_blocks(&self) -> usize {
+        self.pool.free_blocks()
     }
 
     /// `slot`'s pool blocks in page order - the pages its positions
@@ -586,7 +602,9 @@ pub(super) fn checkpoint_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::{HOST_KV_MARGIN, KvPoolShape, block_costs, host_ram_check, host_trim};
+    use super::{
+        HOST_KV_MARGIN, KvPages, KvPoolShape, PoolPlan, block_costs, host_ram_check, host_trim,
+    };
 
     #[test]
     fn host_kv_charges_the_card_the_index_rows_and_pages_the_full_payload() {
@@ -650,5 +668,20 @@ mod tests {
         assert_eq!(host_trim(150, 100, b, 121 << 20), Ok(120));
         assert_eq!(host_trim(150, 100, b, 101 << 20), Ok(100));
         assert_eq!(host_trim(150, 100, b, 100 << 20), Err(101 << 20));
+    }
+
+    #[test]
+    fn free_blocks_counts_the_pool_less_the_spare_and_what_slots_back() {
+        let plan = PoolPlan {
+            blocks: 9,
+            host_kv: false,
+            ckpt: None,
+        };
+        let mut pages = KvPages::with_table(2, 64, &plan, |_| Ok(())).unwrap();
+        assert_eq!(pages.free_blocks(), 8, "the spare is never free");
+        pages.back(0, 33).unwrap();
+        assert_eq!(pages.free_blocks(), 5, "33 positions take 3 pages");
+        pages.release(0);
+        assert_eq!(pages.free_blocks(), 8);
     }
 }

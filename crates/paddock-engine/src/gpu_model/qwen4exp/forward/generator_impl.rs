@@ -50,6 +50,12 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         self.pages.set_slot_low(slot, on);
     }
 
+    /// Gauges only: the pool is planned for full context per slot, so admission
+    /// stays slot-bound.
+    fn pool_gauge_free_blocks(&self) -> Option<usize> {
+        Some(self.pages.free_blocks())
+    }
+
     fn release_inactive_slots(&mut self, occupied: &[bool]) {
         Qwen4ExpGpu::release_inactive_slots(self, occupied);
     }
