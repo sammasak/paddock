@@ -2,7 +2,6 @@
 
     python3 -I fork/check_layer.py NAME [--tip REF] [--base REF] [--layers FILE]
     python3 -I fork/check_layer.py all
-    FORK_BASE=stack/4-serving devenv tasks run fork:check-layer   # HEAD (or FORK_HEAD) as a PR into that branch
 
 For layer NAME from fork/layers: the base layer's tip is an ancestor of NAME's tip; the diff base..tip touches only
 NAME's `paths` (each file outside them is named with the layer that owns it) and stays within its `budget`; and

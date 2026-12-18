@@ -120,9 +120,7 @@ class CheckLayer(unittest.TestCase):
         rc, err = self.run_check("nix", "--tip", "pr")
         self.assertEqual(rc, 1)
         self.assertIn("perf/b.py: outside N, owned by P", err)
-
-    def test_a_head_with_all_cannot_be_checked(self) -> None:
-        self.assertEqual(self.run_check("all", "--tip", "perf")[0], 2)
+        self.assertEqual(self.run_check("all", "--tip", "pr")[0], 2)
 
     def test_over_budget_fails(self) -> None:
         self.commit("perf/big.py", "".join(f"x{i} = {i}\n" for i in range(20)))

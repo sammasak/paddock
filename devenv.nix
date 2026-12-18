@@ -49,8 +49,7 @@ in
     '';
     "paddock:studio".exec = "cd studio && npm ci && npm run build && npm test";
     "paddock:pack".exec = "nix build .#paddock-cuda-pack";
-    # The fork's layer stack (docs/fork/STACK.md): FORK_BASE (a PR's base branch) checks FORK_HEAD, default HEAD,
-    # as that branch's layer; FORK_LAYER checks one layer's own branch; else every layer's branch.
+    # docs/fork/STACK.md: FORK_BASE=<PR base branch> checks FORK_HEAD (default HEAD) as that layer; else FORK_LAYER/all.
     "fork:check-layer".exec = ''
       tip=''${FORK_HEAD:-''${FORK_BASE:+HEAD}}
       ${pkgs.python3}/bin/python3 -I fork/check_layer.py "''${FORK_BASE:-''${FORK_LAYER:-all}}" ''${tip:+--tip "$tip"}
