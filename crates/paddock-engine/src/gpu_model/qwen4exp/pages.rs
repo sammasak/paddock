@@ -297,6 +297,10 @@ impl KvPages {
         Ok(())
     }
 
+    pub(super) fn free_blocks(&self) -> usize {
+        self.pool.free_blocks()
+    }
+
     /// `slot`'s pool blocks in page order - the pages its positions
     /// `[0, 16 * len)` live in.
     pub(super) fn blocks(&self, slot: usize) -> &[BlockId] {
