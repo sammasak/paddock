@@ -3100,3 +3100,32 @@ impl GpuExecutor {
         })
     }
 }
+
+/// Whether a state plane of `words` f32 words holds the elements up to
+/// `elem_end` at `esz` bytes per element (the kernels address the plane in
+/// elements of the state class, `GpuExecutor::dn_state_esz`).
+pub(crate) fn state_plane_holds(words: usize, elem_end: usize, _esz: u64) -> bool {
+    elem_end <= words
+}
+
+#[cfg(test)]
+mod state_plane_tests {
+    use super::state_plane_holds;
+
+    // Qwen4-35B-A3B's GDN: 32 value heads of 128 x 128, one slot
+    const ELEMS: usize = 32 * 128 * 128;
+
+    #[test]
+    fn an_f16_plane_sized_in_words_holds_its_state() {
+        // qwen4exp sizes the plane as st_words(elems) = elems * 2 / 4
+        let words = (ELEMS * 2).div_ceil(4);
+        assert!(state_plane_holds(words, ELEMS, 2));
+        assert!(state_plane_holds(2 * words, 2 * ELEMS, 2), "slot 1 of a 2-slot plane");
+    }
+
+    #[test]
+    fn a_plane_one_element_short_is_refused() {
+        assert!(!state_plane_holds(ELEMS - 1, ELEMS, 4));
+        assert!(!state_plane_holds((ELEMS * 2).div_ceil(4), ELEMS + 2, 2));
+    }
+}
