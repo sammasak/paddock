@@ -77,3 +77,4 @@ logs/
 
 # devenv (devenv.nix)
 .devenv*
+fork/__pycache__/
