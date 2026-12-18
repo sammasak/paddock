@@ -112,6 +112,16 @@ class CheckLayer(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("perf/bench.py: since M, owned by upper layer P", err)
 
+    def test_a_pr_head_is_checked_against_the_layer_its_base_branch_names(self) -> None:
+        self.git("checkout", "-q", "-b", "pr", "nix")
+        self.commit("nix/b.nix", "{ x = 1; }\n")
+        self.assertEqual(self.run_check("nix", "--tip", "pr")[0], 0)
+        self.commit("perf/b.py", "pass\n")
+        rc, err = self.run_check("nix", "--tip", "pr")
+        self.assertEqual(rc, 1)
+        self.assertIn("perf/b.py: outside N, owned by P", err)
+        self.assertEqual(self.run_check("all", "--tip", "pr")[0], 2)
+
     def test_over_budget_fails(self) -> None:
         self.commit("perf/big.py", "".join(f"x{i} = {i}\n" for i in range(20)))
         rc, err = self.run_check("P")

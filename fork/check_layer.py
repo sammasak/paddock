@@ -143,12 +143,17 @@ def check(stack: Stack, name: str, tip_ref: str | None, base_ref: str | None) ->
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("name")
+    p.add_argument("name", help="a layer, or its branch (a PR's base branch: that layer is checked at --tip)")
     p.add_argument("--tip", help="check this ref as the layer's tip (default: its branch)")
     p.add_argument("--base", help="check against this ref as the base tip (default: the base layer's branch)")
     p.add_argument("--layers", type=Path, default=Path(__file__).resolve().parent / "layers")
     a = p.parse_args(argv)
     stack = load(a.layers)
+    by_branch = {layer.branch: layer.name for layer in stack.layers.values()}
+    a.name = by_branch.get(a.name.removeprefix("origin/"), a.name)
+    if a.name == "all" and (a.tip or a.base):
+        print("--tip and --base need one layer, not all", file=sys.stderr)
+        return 2
     names = list(stack.layers) if a.name == "all" else [a.name]
     if a.name != "all" and a.name not in stack.layers:
         print(f"no layer {a.name!r}; layers: {', '.join(stack.layers)}", file=sys.stderr)
@@ -157,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     print("|---|---|---|---|---|---|---|")
     worst = 0
     for name in names:
-        status, row, problems = check(stack, name, *((None, None) if a.name == "all" else (a.tip, a.base)))
+        status, row, problems = check(stack, name, a.tip, a.base)
         print(row)
         for problem in problems:
             print(f"  {name}: {problem}", file=sys.stderr)
