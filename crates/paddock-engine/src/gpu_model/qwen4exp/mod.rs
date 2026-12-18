@@ -649,14 +649,10 @@ pub(crate) fn moe_tile_enabled() -> bool {
 /// The two are bit-identical by construction, so this exists to price the
 /// grouping and to bisect a pack, not to pick a regime.
 pub(crate) fn moe_grp_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PADDOCK_Q38FN_MOE_GRP").ok().as_deref(),
-            Some("0") | Some("off")
-        )
-    })
+    !matches!(
+        std::env::var("PADDOCK_Q38FN_MOE_GRP").ok().as_deref(),
+        Some("0") | Some("off")
+    )
 }
 
 /// A/B arm for the MXFP8 dense decode band: route batch 1 through the K-split
