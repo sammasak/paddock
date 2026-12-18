@@ -34,8 +34,8 @@ Fork `main` is not a layer: it cannot fast-forward to upstream and must not be f
    empty.
 8. SSD expert backing: S.
 
-Branch from that layer, not from the deploy branch, and run `FORK_LAYER=<L> devenv tasks run fork:check-layer`
-before every push.
+Branch from that layer, not from the deploy branch, and run `FORK_BASE=<that layer's branch> devenv tasks run
+fork:check-layer` on the branch before every push: it checks HEAD (or `FORK_HEAD`) as that layer.
 
 ## Integration rules (#65)
 
