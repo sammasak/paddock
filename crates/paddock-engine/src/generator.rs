@@ -954,6 +954,12 @@ pub trait Generator: Send {
         None
     }
 
+    /// Physically free pool blocks for the `paddock_kv_pages_*` gauges only. A
+    /// backend whose pool must not drive admission reports it here alone.
+    fn pool_gauge_free_blocks(&self) -> Option<usize> {
+        self.pool_free_blocks()
+    }
+
     /// Blocks available to admission, including cache-only pages the backend
     /// guarantees it can reclaim before allocating. Never include active/shared
     /// sequence pages. Kept separate from physical-free telemetry and async
