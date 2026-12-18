@@ -48,6 +48,9 @@
             "flake.nix"
             "flake.lock"
             "nix"
+            "devenv.nix"
+            "devenv.yaml"
+            "devenv.lock"
           ])
           && !(lib.hasPrefix "nix/" relative)
           && !(lib.any (ext: lib.hasSuffix ext relative) [

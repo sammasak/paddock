@@ -1,0 +1,156 @@
+# The fork's layer stack (docs/fork/STACK.md). One [[layer]] per layer branch, lowest first.
+# paths: the globs a layer's own diff (base tip..layer tip) may touch; `*` also matches `/`.
+# A file outside them is owned by the first other layer whose globs match it, else by none.
+# budget: at most this many files and added+removed lines against the base layer.
+
+mirror = "L0"
+
+[[layer]]
+name = "L0"
+branch = "upstream/main-mirror"
+base = ""
+paths = []
+budget = { files = 0, lines = 0 }
+class = "mirror"
+upstream = "is upstream"
+
+[[layer]]
+name = "L1"
+branch = "upstream/nix"
+base = "L0"
+paths = ["flake.nix", "flake.lock", "nix/*", "README.md", ".gitignore", ".github/REVIEW_RUBRIC.md"]
+budget = { files = 15, lines = 700 }
+class = "local"
+upstream = "submitted"
+
+[[layer]]
+name = "L2"
+branch = "upstream/devenv-v2"
+base = "L1"
+# #59 also documents the shell in README.md and keeps devenv files out of the flake's source filter
+paths = ["devenv.nix", "devenv.yaml", "devenv.lock", ".gitignore", "README.md", "flake.nix", "fork/*", "docs/fork/*"]
+budget = { files = 12, lines = 700 }
+class = "local"
+upstream = "hold"
+
+[[layer]]
+name = "L2b"
+branch = "stack/2b-perf"
+base = "L2"
+# perf/devenv.nix is imported by one line in devenv.nix; devenv.yaml permits the unfree Nsight profilers
+paths = ["perf/*", "devenv.nix", "devenv.yaml", ".gitignore"]
+budget = { files = 6, lines = 1200 }
+class = "local"
+upstream = "never"
+
+[[layer]]
+name = "L3"
+branch = "stack/3-fixes"
+base = "L2b"
+paths = ["crates/*", "packs/cuda/src/moe/offload.cuh"]
+# GPU window 1 added the f16 state-plane bound (deltanet.rs) and the ops/paged_ab test fixes
+budget = { files = 15, lines = 900 }
+class = "fix"
+upstream = "candidate"
+
+[[layer]]
+name = "L4"
+branch = "stack/4-serving"
+base = "L3"
+# the topics also edit qwen35 batch.rs/mod.rs (slot-cache plan, resume gate), moe_cache.rs (wrap-safe slot
+# counters) and qwen4exp generator_impl.rs (slot counters); measured 27 files / 3742 lines
+paths = [
+  "crates/paddock-engine/src/paged_radix.rs",
+  "crates/paddock-engine/src/service.rs",
+  "crates/paddock-engine/src/service/*",
+  "crates/paddock-engine/src/kv_plan.rs",
+  "crates/paddock-engine/src/ckpt_pages.rs",
+  "crates/paddock-engine/src/metrics.rs",
+  "crates/paddock-engine/src/generator.rs",
+  "crates/paddock-engine/src/gpu_model/qwen35/prefix.rs",
+  "crates/paddock-engine/src/gpu_model/qwen4exp/prefix.rs",
+  "crates/paddock-engine/src/gpu_model/qwen35/batch.rs",
+  "crates/paddock-engine/src/gpu_model/qwen35/mod.rs",
+  "crates/paddock-engine/src/gpu/moe_cache.rs",
+  "crates/paddock-engine/src/gpu_model/qwen4exp/forward/generator_impl.rs",
+  "crates/paddock-engine/src/gpu_model/qwen35/batch/pipe.rs",
+  "crates/paddock-engine/src/gpu_model/nemotron/batch.rs",
+  "crates/paddock-engine/tests/gpu_embedding_gemma2.rs",
+  "crates/paddock-runner/src/metrics.rs",
+  "crates/paddock-runner/src/chat.rs",
+  "crates/paddock-runner/src/completions.rs",
+  "crates/paddock-runner/src/events.rs",
+  "crates/paddock-runner/src/messages*.rs",
+  "crates/paddock-runner/src/responses.rs",
+  "crates/paddock-runner/src/generation_residency.rs",
+  "crates/paddock-runner/src/config.rs",
+  "crates/paddock-runner/src/lib.rs",
+  "studio/src/components/manage/ServerForm.vue",
+  "paddock.example.toml",
+]
+# #79 (06c23390) holds the qwen4exp walk origin past its own cuts: a prefix-cache fix, L4 by the coordinator
+budget = { files = 29, lines = 3900 }
+class = "feature"
+upstream = "later"
+
+[[layer]]
+name = "L5"
+branch = "stack/5-hostkv"
+base = "L4"
+# host K/V adds HostMappedBytes and the pinned-bytes counter (host_plane.rs), the cgroup limit
+# (host_limit.rs; S keeps its own in moe_disk.rs) and the slot_cache key (moe_cache.rs, lib.rs, example)
+paths = [
+  "crates/paddock-engine/src/gpu_model/qwen4exp/*",
+  "crates/paddock-engine/src/gpu/qwen4exp.rs",
+  "crates/paddock-engine/src/gpu/host_plane.rs",
+  "crates/paddock-engine/src/gpu/host_limit.rs",
+  "crates/paddock-engine/src/gpu/mod.rs",
+  "crates/paddock-engine/src/gpu/moe_cache.rs",
+  "crates/paddock-runner/src/lib.rs",
+  "paddock.example.toml",
+  "crates/paddock-engine/src/kv_plan.rs",
+  "crates/paddock-engine/tests/gpu_qwen4exp_*",
+  "crates/paddock-runner/src/config.rs",
+]
+budget = { files = 20, lines = 1100 }
+class = "feature"
+upstream = "after an A/B"
+
+[[layer]]
+name = "L6"
+branch = "stack/6-asus"
+base = "L5"
+paths = []
+budget = { files = 0, lines = 0 }
+class = "local"
+upstream = "never"
+
+[[layer]]
+name = "S"
+branch = "pool/cli-08d03546f2b7ede8"
+base = "L3"
+# generator.rs/service.rs: serial_only (61989b0); qwen4exp forward.rs/load_gguf.rs: callers of the typed moe_offload backing (9564b7c)
+paths = [
+  "crates/paddock-engine/src/generator.rs",
+  "crates/paddock-engine/src/service.rs",
+  "crates/paddock-engine/src/gpu_model/qwen4exp/forward.rs",
+  "crates/paddock-engine/src/gpu_model/qwen4exp/load_gguf.rs",
+  "crates/paddock-engine/src/gpu/moe_disk.rs",
+  "crates/paddock-engine/src/gpu/expert_store.rs",
+  "crates/paddock-engine/src/gpu/moe_backing.rs",
+  "crates/paddock-engine/src/gpu/moe_cache.rs",
+  "crates/paddock-engine/src/gpu/host_plane.rs",
+  "crates/paddock-engine/src/gpu/kquant.rs",
+  "crates/paddock-engine/src/gpu/error.rs",
+  "crates/paddock-engine/src/gpu/mod.rs",
+  "crates/paddock-engine/src/gpu_model/qwen35/*",
+  "crates/paddock-engine/src/kv_tier/io.rs",
+  "crates/paddock-engine/tests/gpu_qwen36_moe_disk.rs",
+  "crates/paddock-runner/src/config.rs",
+  "crates/paddock-runner/src/lib.rs",
+  "crates/paddock-runner/src/serving.rs",
+  "paddock.example.toml",
+]
+budget = { files = 25, lines = 5200 }
+class = "held"
+upstream = "hold"
