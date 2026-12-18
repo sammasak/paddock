@@ -62,8 +62,8 @@ pub use inkling2::{
     INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
     Inkling2Sorted,
 };
-mod host_plane;
 mod host_limit;
+mod host_plane;
 pub(crate) use host_limit::host_memory_limit_from;
 pub use host_plane::{HostMappedBytes, HostMappedKq, HostMirror, host_pinned_bytes};
 mod moe_cache;
