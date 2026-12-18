@@ -77,3 +77,6 @@ logs/
 
 # devenv (devenv.nix)
 .devenv*
+
+# perf:* task output: bench records and profiles
+/perf/runs/

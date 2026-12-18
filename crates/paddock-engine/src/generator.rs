@@ -22,9 +22,12 @@ pub trait Generator: Send {
     }
 
     /// Enable batched decode over up to `max_batch` concurrent sequences, each
-    /// pinned to a KV slot (batch row). Returns the capacity actually enabled;
-    /// the default `Ok(1)` means this backend can't batch and the engine falls
-    /// back to the serial loop.
+    /// pinned to a KV slot (batch row). `Ok(c)` is a built batch lane at width
+    /// `c` (a backend may narrow below `max_batch`, down to 1), and the engine
+    /// serves it through the batched loop at any width; a backend that cannot
+    /// batch returns an error, and the engine runs the serial loop only when
+    /// every width failed. The default `Ok(1)` therefore suits only a backend
+    /// whose batched entry points work at width 1.
     fn enable_batch(&mut self, _max_batch: usize) -> Result<usize, GenError> {
         Ok(1)
     }
@@ -35,6 +38,13 @@ pub trait Generator: Send {
     /// single-stream speedup, only runs there. Default false (no drafter).
     fn spec_capable(&self) -> bool {
         false
+    }
+
+    /// Why this backend serves only the serial loop, by design rather than
+    /// for lack of room (the service then skips the batched lane and says
+    /// so). Default None.
+    fn serial_only(&self) -> Option<String> {
+        None
     }
 
     /// Measured device bytes this generator holds (weights + KV/state pools),
@@ -68,7 +78,8 @@ pub trait Generator: Send {
 
     /// One batched decode step: `tokens[i]` at `positions[i]` drives KV slot i.
     /// Returns [rows, vocab] logits (row i = slot i's next-token logits). Only
-    /// valid after `enable_batch` returned > 1.
+    /// valid after `enable_batch` returned `Ok` (a lane of any width, 1
+    /// included).
     fn forward_batch(&mut self, _tokens: &[u32], _positions: &[u32]) -> Result<Vec<f32>, GenError> {
         Err(GenError::Backend("batched decode not supported".into()))
     }
@@ -1609,6 +1620,13 @@ impl Generator for crate::gpu_model::qwen35::GpuQwen35 {
 
     fn release_idle_memory(&mut self) {
         crate::gpu_model::qwen35::GpuQwen35::trim_idle(self);
+    }
+    fn serial_only(&self) -> Option<String> {
+        self.moe_disk_stats().map(|_| {
+            "its MoE experts are served from a disk artifact ([moe_offload] artifact), which \
+             runs one sequence on the eager serial loop"
+                .to_string()
+        })
     }
     fn enable_batch(&mut self, max_batch: usize) -> Result<usize, GenError> {
         // to_gen_err so a Config reject stays typed (fatal at startup, never
