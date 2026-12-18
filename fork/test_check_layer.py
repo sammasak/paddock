@@ -74,10 +74,10 @@ class CheckLayer(unittest.TestCase):
         self.git("add", path)
         self.git("commit", "-q", "-m", path)
 
-    def run_check(self, name: str) -> tuple[int, str]:
+    def run_check(self, name: str, *args: str) -> tuple[int, str]:
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            rc = check_layer.main([name, "--layers", str(self.layers)])
+            rc = check_layer.main([name, *args, "--layers", str(self.layers)])
         return rc, err.getvalue()
 
     def test_a_layer_with_only_its_own_paths_passes(self) -> None:
@@ -104,6 +104,13 @@ class CheckLayer(unittest.TestCase):
         rc, err = self.run_check("P")
         self.assertEqual(rc, 1)
         self.assertIn("src.txt: conflicts with M", err)
+
+    def test_a_branch_cut_from_an_upper_layer_fails_against_a_base_that_hides_it(self) -> None:
+        self.git("checkout", "-q", "-b", "fix", "perf")
+        self.commit("nix/b.nix", "{ x = 1; }\n")
+        rc, err = self.run_check("N", "--tip", "fix", "--base", "perf")
+        self.assertEqual(rc, 1)
+        self.assertIn("perf/bench.py: since M, owned by upper layer P", err)
 
     def test_over_budget_fails(self) -> None:
         self.commit("perf/big.py", "".join(f"x{i} = {i}\n" for i in range(20)))

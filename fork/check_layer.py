@@ -5,9 +5,10 @@
 
 For layer NAME from fork/layers: the base layer's tip is an ancestor of NAME's tip; the diff base..tip touches only
 NAME's `paths` (each file outside them is named with the layer that owns it) and stays within its `budget`; and
-`git merge-tree` of the tip with the mirror layer has no conflicts. Branch tips are `origin/<branch>`, else the local
-branch. Prints one table row per layer; exits 1 when a named layer fails, 2 when it cannot be checked. `all` checks
-every layer whose branch exists and fails if any of them does.
+`git merge-tree` of the tip with the mirror layer has no conflicts. Whatever `--base` says, the diff from the base
+layer's own tip touches no file an upper layer owns. Branch tips are `origin/<branch>`, else the local branch. Prints
+one table row per layer; exits 1 when a named layer fails, 2 when it cannot be checked. `all` checks every layer whose
+branch exists and fails if any of them does.
 """
 
 from __future__ import annotations
@@ -74,6 +75,18 @@ def owner(stack: Stack, path: str, exclude: str) -> str:
     return best[0]
 
 
+def above(stack: Stack, name: str) -> set[str]:
+    """The layers stacked on `name`, directly or through others."""
+    upper: set[str] = set()
+    for layer in stack.layers.values():
+        base = layer.base
+        while base and base != name:
+            base = stack.layers[base].base
+        if base == name:
+            upper.add(layer.name)
+    return upper
+
+
 def check(stack: Stack, name: str, tip_ref: str | None, base_ref: str | None) -> tuple[int, str, list[str]]:
     """(status 0 pass / 1 fail / 2 not checkable, table row, problems)."""
     layer = stack.layers[name]
@@ -102,6 +115,13 @@ def check(stack: Stack, name: str, tip_ref: str | None, base_ref: str | None) ->
         lines += (int(added) if added != "-" else 0) + (int(removed) if removed != "-" else 0)
         if not any(fnmatch.fnmatchcase(path, glob) for glob in layer.paths):
             problems.append(f"{path}: outside {name}, owned by {owner(stack, path, name)}")
+    declared = resolve(stack.layers[layer.base].branch) if layer.base else None
+    if declared is not None:
+        upper = above(stack, name)
+        for path in git("diff", "--name-only", "--no-renames", f"{declared}...{tip}").stdout.splitlines():
+            mine = any(fnmatch.fnmatchcase(path, glob) for glob in layer.paths)
+            if not mine and (by := owner(stack, path, name)) in upper:
+                problems.append(f"{path}: since {layer.base}, owned by upper layer {by}")
     if files > layer.files or lines > layer.lines:
         problems.append(f"over budget: {files} files / {lines} lines against {layer.files} / {layer.lines}")
     mirror = resolve(stack.layers[stack.mirror].branch)
