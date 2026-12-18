@@ -3433,7 +3433,7 @@ fn run_batched(
             .phase
             .store(if active > 0 { PHASE_DECODE } else { PHASE_IDLE }, Relaxed);
         refresh_model_mem(generator, metrics, &mut mem_seen, MODEL_MEM_REFRESH);
-        if let Some(free) = generator.pool_free_blocks() {
+        if let Some(free) = generator.pool_gauge_free_blocks() {
             let free = free as u32;
             // First idle tick sees free == capacity; latch it as the total.
             if metrics.kv_total.load(Relaxed) < free {
