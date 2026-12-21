@@ -642,7 +642,9 @@ impl Engine {
                     }
                 };
                 // Try to turn on batched decode. `enable_batch` returns the real
-                // capacity (1 = unsupported); a failure also means serial.
+                // capacity: `Ok(c)` is a built lane at width c, served through
+                // the batched loop at any width (1 included); the serial loop is
+                // for an `enable_batch` that failed at every width.
                 // Always attempt it, even at max_batch<=1 (it used to be
                 // gated behind `spec_capable() || device_sampling&&decode_pipe`,
                 // which silently skipped the call entirely for any family/config
@@ -664,7 +666,10 @@ impl Engine {
                 // the same `enable_batch`; a width of 1 (or a pool that does
                 // not fit) keeps the serial loop.
                 let diffusion = generator.canvas_width() > 0;
-                let (cap, batched) = if diffusion {
+                let (cap, batched) = if let Some(why) = generator.serial_only() {
+                    tracing::info!("paddock: serving the SERIAL loop by design - {why}");
+                    (1, false)
+                } else if diffusion {
                     let cap = if max_batch > 1 {
                         match generator.enable_batch(max_batch) {
                             Ok(c) => c,
@@ -694,10 +699,15 @@ impl Engine {
                     // themselves (qwen35's clamp), but if an allocation still
                     // OOMs, halve and retry instead of cliff-dropping straight
                     // to the serial engine - a narrower batch beats no batch.
+                    // Ok(c) is a built batch lane, even when the model narrowed
+                    // it to c = 1: it serves through the batched loop, as a
+                    // max_batch = 1 serve does. The serial loop would decode
+                    // with the token spine while `forward_prefill_stream` put
+                    // the prompt into the lane's slot 0.
                     let mut w = max_batch;
-                    let c = loop {
+                    let built = loop {
                         match generator.enable_batch(w) {
-                            Ok(c) => break c,
+                            Ok(c) => break Some(c.max(1)),
                             Err(GenError::Config(msg)) => {
                                 // provably infeasible config: fail startup with the
                                 // actionable message - halving the width (or serial
@@ -709,7 +719,7 @@ impl Engine {
                             Err(e) => {
                                 tracing::warn!("paddock: enable_batch({w}) failed: {e}");
                                 if w <= 2 {
-                                    break 1;
+                                    break None;
                                 }
                                 w /= 2;
                                 tracing::info!(
@@ -719,14 +729,20 @@ impl Engine {
                             }
                         }
                     };
-                    if c <= 1 {
-                        tracing::warn!(
+                    match built {
+                        Some(1) => tracing::warn!(
+                            "paddock: continuous batching narrowed to width 1 at this config - \
+                             concurrent requests queue. Lower --max-ctx or PADDOCK_MAX_BATCH so the \
+                             batched KV fits."
+                        ),
+                        Some(_) => {}
+                        None => tracing::warn!(
                             "paddock: continuous batching unavailable at this config - running the \
                              SERIAL engine (concurrent requests won't batch, though long prompts still \
                              bulk-prefill). Lower --max-ctx or PADDOCK_MAX_BATCH so the batched KV fits."
-                        );
+                        ),
                     }
-                    (c, c > 1)
+                    (built.unwrap_or(1), built.is_some())
                 } else {
                     // Single-user width (max_batch<=1): try the batched loop
                     // unconditionally rather than only when a drafter or
@@ -3397,12 +3413,19 @@ fn run_batched(
         // while a live request does). Each needs room for its
         // recompute prefill (history[0..pos]); gate on the same watermark and a
         // free slot, else leave it queued and retry as completions free blocks.
+        // With no slot occupied there are no completions to wait for: the
+        // watermark (growth room for in-flight sequences) protects nobody, and
+        // a sequence that does not fit even without it never will, so it is
+        // refused (retryable) instead of held forever.
+        let mut resumed = 0;
         while let Some(i) = admission::next_resume(&preempted, rx) {
             let need = preempted[i]
                 .prompt
                 .len()
                 .div_ceil(crate::kv_pool::BLOCK_TOKENS);
-            let fits = admit_budget.is_none_or(|b| need + POOL_WATERMARK_BLOCKS <= b);
+            let alone = slots.iter().all(Option::is_none);
+            let margin = if alone { 0 } else { POOL_WATERMARK_BLOCKS };
+            let fits = admit_budget.is_none_or(|b| need + margin <= b);
             let free = slots.iter().position(Option::is_none);
             match (fits, free) {
                 (true, Some(k)) => {
@@ -3412,13 +3435,24 @@ fn run_batched(
                     let slot = preempted.remove(i);
                     generator.set_slot_background(k, slot.background);
                     slots[k] = Some(slot);
+                    resumed += 1;
                     if pool_stats {
                         tracing::warn!("pool: RESUMED preempted seq into slot {k} ({need} blocks)");
                     }
                 }
+                (false, Some(_)) if alone => {
+                    let slot = preempted.remove(i);
+                    let _ = slot.events.send(TokenEvent::Error(EngineError::overloaded(
+                        "the KV pool cannot hold this preempted request's recompute; retry",
+                    )));
+                }
                 _ => break,
             }
         }
+        // `active` was counted before the resume: without what it seated, the
+        // engine waits for traffic with a resumed sequence in its slot (never
+        // decoding it) and drops the next request `admit` finds no slot for.
+        let active = active + resumed;
         let mut admitted_now: u32 = 0;
         if active == 0
             && let Some(req) = mm_pending.take()
@@ -7357,6 +7391,80 @@ mod usage_tests {
             serial_prefilled_rows(0, vec![1, 2, 3, 4, 5], false),
             Some(5)
         );
+    }
+
+    /// A generator that builds its batch lane at width 1 whatever width is
+    /// asked (qwen35's width-by-VRAM clamp does this when the asked width does
+    /// not fit), and logs which entry points serve.
+    struct NarrowsToOne(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl Generator for NarrowsToOne {
+        fn reset(&mut self) {}
+        fn vocab(&self) -> usize {
+            2
+        }
+        fn enable_batch(&mut self, _max_batch: usize) -> Result<usize, GenError> {
+            Ok(1)
+        }
+        fn forward(&mut self, _token: u32) -> Result<Vec<f32>, GenError> {
+            self.0.lock().unwrap().push("serial step");
+            Ok(vec![0.0, 1.0])
+        }
+        fn forward_prefill_stream(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, GenError> {
+            self.0.lock().unwrap().push("stream prefill");
+            Ok(vec![0.0, 1.0])
+        }
+        fn forward_prefill_batch(
+            &mut self,
+            items: &[(usize, Vec<u32>)],
+        ) -> Result<Vec<Vec<f32>>, GenError> {
+            self.0.lock().unwrap().push("batched prefill");
+            Ok(items.iter().map(|_| vec![0.0, 1.0]).collect())
+        }
+        fn forward_batch(&mut self, tokens: &[u32], _: &[u32]) -> Result<Vec<f32>, GenError> {
+            self.0.lock().unwrap().push("batched decode");
+            Ok(tokens.iter().flat_map(|_| [0.0, 1.0]).collect())
+        }
+    }
+
+    /// A lane built narrower than `max_batch` asked is still a built lane: it
+    /// serves through the batched loop, as a `max_batch = 1` serve does. The
+    /// serial loop would decode with the token spine while the prompt went
+    /// into the batch lane's slot 0, and so continue from a state that never
+    /// saw the prompt.
+    #[test]
+    fn a_lane_narrowed_to_one_serves_through_the_batched_loop() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = NarrowsToOne(log.clone());
+        let engine =
+            Engine::spawn(4, move || Ok(Box::new(g) as Box<dyn Generator>)).expect("engine starts");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        engine
+            .submit(GenRequest {
+                prompt: vec![1, 1, 1],
+                max_tokens: 3,
+                sampler: SamplingParams::default(),
+                stop_tokens: Vec::new(),
+                events: tx,
+                mm_chunks: None,
+                constraint: None,
+                logprobs: None,
+                submitted: None,
+                canvas_read: None,
+                user_turn: false,
+                background: false,
+            })
+            .expect("submit");
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                TokenEvent::Done(..) => break,
+                TokenEvent::Error(e) => panic!("request failed: {e:?}"),
+                _ => {}
+            }
+        }
+        let log = log.lock().unwrap().clone();
+        assert!(log.contains(&"batched decode"), "{log:?}");
+        assert!(!log.contains(&"serial step"), "{log:?}");
     }
 }
 

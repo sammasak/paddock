@@ -42,6 +42,10 @@ pub enum GpuError {
     /// no-silent-failures principle applied to bring-up.
     #[error("{0}")]
     Unsupported(String),
+    /// An expert artifact could not be written or read (missing, short,
+    /// corrupt, or produced from different weights).
+    #[error("expert artifact: {0}")]
+    ExpertIo(std::io::Error),
 }
 
 /// Convert AND CLASSIFY a cudarc driver error - the short name the op modules

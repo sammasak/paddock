@@ -15,6 +15,7 @@ let
   '';
 in
 {
+  imports = [ ./perf/devenv.nix ];
   packages = [
     support.toolchain
     pkgs.nodejs

@@ -501,12 +501,14 @@ fn kq_moe_routed_waves(
     // block input -> int8 per 32, once for every wave
     e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;
     let ng = needs(g.ty) || needs(u.ty);
-    if ng {
-        e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
-    }
     let nd = needs(d.ty);
     e.zero_region(&mut sc.d_mix, 0, n * h)?;
     for w in 0..cc.n_waves {
+        // gate/up's activation sums share `d_ssums` with down's, which the
+        // previous wave left there: compute them again for this wave
+        if ng {
+            e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
+        }
         e.moe_wave_resolve(cc, w)?;
         e.moe_cache_fill(cc, cc.slots)?;
         e.moe_wave_mask(cc, &sc.d_idx, rows, k, w)?;

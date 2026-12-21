@@ -99,7 +99,11 @@ const GOOD_READ_GBS: f64 = 1.0;
 
 /// Alignment candidates for the discovery ladder. Never assume 4 KiB -
 /// volumes reporting 512 B logical are common.
-const ALIGN_CANDIDATES: [u64; 3] = [512, 4096, 65536];
+const ALIGN_CANDIDATES: [u64; 3] = [512, 4096, MAX_ALIGN];
+
+/// The largest alignment the probe can elect: a file laid out on this
+/// boundary reads unbuffered on every device.
+pub const MAX_ALIGN: u64 = 65536;
 
 pub fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -193,8 +197,14 @@ fn pwrite_all(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
 
 /// Open a segment file, unbuffered when the device allows it.
 pub fn open_segment(path: &Path, unbuffered: bool) -> io::Result<File> {
+    open_file(path, unbuffered, true)
+}
+
+/// `open_segment`, or with `writable` false an existing file opened for
+/// reading only (never created).
+fn open_file(path: &Path, unbuffered: bool, writable: bool) -> io::Result<File> {
     let mut o = OpenOptions::new();
-    o.read(true).write(true).create(true);
+    o.read(true).write(writable).create(writable);
     #[cfg(windows)]
     if unbuffered {
         o.custom_flags(FILE_FLAG_NO_BUFFERING);
@@ -266,6 +276,8 @@ const SLOTS: usize = if cfg!(windows) {
 struct Handles {
     path: PathBuf,
     unbuffered: bool,
+    /// Opened by [`Backend::open_input`]: read-only, never created.
+    input: bool,
     slots: [std::sync::OnceLock<File>; SLOTS],
 }
 
@@ -278,7 +290,7 @@ impl Handles {
         }
         // two threads may race to open the slot; one handle wins, the other
         // closes - either way the slot ends up with a live handle
-        let _ = cell.set(open_segment(&self.path, self.unbuffered)?);
+        let _ = cell.set(open_file(&self.path, self.unbuffered, !self.input)?);
         Ok(cell.get().expect("set above"))
     }
 }
@@ -515,7 +527,19 @@ impl Backend {
         per_slot.clamp(READ_CHUNK_MIN, READ_CHUNK_MAX)
     }
 
+    /// Register an existing file this backend only reads (an immutable
+    /// input such as a MoE expert artifact, not a segment it writes): its
+    /// handles open read-only and never create it. Opens it now, so a
+    /// missing file fails here; [`Backend::forget`] closes it.
+    pub fn open_input(&self, path: &Path) -> io::Result<()> {
+        self.register(path, true).map(|_| ())
+    }
+
     fn handles(&self, path: &Path) -> io::Result<Arc<Handles>> {
+        self.register(path, false)
+    }
+
+    fn register(&self, path: &Path, input: bool) -> io::Result<Arc<Handles>> {
         let mut g = self.handles.lock().expect("segment handles");
         if let Some(f) = g.get(path) {
             return Ok(Arc::clone(f));
@@ -523,6 +547,7 @@ impl Backend {
         let f = Arc::new(Handles {
             path: path.to_path_buf(),
             unbuffered: self.class.unbuffered,
+            input,
             slots: std::array::from_fn(|_| std::sync::OnceLock::new()),
         });
         // the first write creates the file: open the caller's slot now so an
