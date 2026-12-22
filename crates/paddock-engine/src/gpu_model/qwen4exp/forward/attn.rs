@@ -293,9 +293,12 @@ pub(super) fn attn_pass(
                     // the even position before the line, since the pair
                     // kernel pairs (even, even + 1) by position and the first
                     // deep row's partner sits just below it (a runs walk
-                    // keeps every row, so the pair forms there too)
-                    below.then(|| match phase {
-                        Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
+                    // keeps every row, so the pair forms there too). Without
+                    // that dense route every row stays on the pair route.
+                    (stage.inv && !kv4).then(|| match phase {
+                        Phase::Prefill if below => {
+                            (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n)
+                        }
                         _ => 0,
                     }),
                 )?;
