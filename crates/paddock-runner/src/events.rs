@@ -444,6 +444,8 @@ impl Pending {
             model: cells.model.as_deref(),
             duration,
             ttft,
+            queue_ms: cells.queue_ms,
+            prefill_ms: cells.prefill_ms,
             decode_ms: cells.decode_ms,
             input_tokens: cells.input_tokens,
             output_tokens: cells.output_tokens,
