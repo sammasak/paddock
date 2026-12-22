@@ -39,6 +39,10 @@ pub(super) fn attn_pass(
     // product is the cache (the same kernels in the same order up to the
     // appends, so the cached bytes are the full pass's)
     kv_only: bool,
+    // the walk's card-side K/V staging and this layer's index: a prompt walk
+    // over host K/V attends to this layer's copy (kv_stage.rs); None reads
+    // `kc` / `vc` where they live
+    kv_stage: Option<(&mut super::kv_stage::KvStage, usize)>,
 ) -> Result<(), GpuModelError> {
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let (kv_dim, q_dim) = (nkv * hd, nh * hd);
@@ -247,6 +251,19 @@ pub(super) fn attn_pass(
     if kv_only {
         return Ok(());
     }
+    // from here on K/V is only read: from the staged copy - the appends above
+    // in it - through its table, or from the pool through the pool's
+    let staged = match kv_stage {
+        Some((st, li)) => st.layer(e, li)?,
+        None => None,
+    };
+    let (kc, vc, kv_tab) = match staged {
+        Some(planes) => {
+            pm_lap(e, "attn-kv-stage");
+            planes
+        }
+        None => (&*kc, &*vc, tab),
+    };
     let scale = 1.0 / (hd as f32).sqrt();
     // the rows below the QSA line skip QSA only where the dense kernel then
     // covers them: else they would keep whatever d_attn held
@@ -265,6 +282,7 @@ pub(super) fn attn_pass(
                     vc,
                     max_ctx,
                     tab,
+                    kv_tab,
                     bps,
                     n,
                     scale,
@@ -288,7 +306,7 @@ pub(super) fn attn_pass(
         None => false,
     };
     if sparse && below {
-        dense_below_qsa(e, c, sc, kc, vc, tab, bps, n, phase, runs, row0, scale)?;
+        dense_below_qsa(e, c, sc, kc, vc, kv_tab, bps, n, phase, runs, row0, scale)?;
     }
     if kv4 && !sparse {
         return Err(GpuModelError::Unsupported(
@@ -311,7 +329,7 @@ pub(super) fn attn_pass(
             kc,
             vc,
             max_ctx,
-            tab,
+            kv_tab,
             bps,
             n,
             Phase::DecodeBatch,
@@ -332,7 +350,7 @@ pub(super) fn attn_pass(
             kc,
             vc,
             max_ctx,
-            tab,
+            kv_tab,
             bps,
             lead,
             Phase::DecodeBatch,
@@ -340,10 +358,14 @@ pub(super) fn attn_pass(
             scale,
         )?;
         if !runs.is_empty() {
-            attn_core(e, c, sc, kc, vc, max_ctx, tab, bps, n, phase, runs, scale)?;
+            attn_core(
+                e, c, sc, kc, vc, max_ctx, kv_tab, bps, n, phase, runs, scale,
+            )?;
         }
     } else {
-        attn_core(e, c, sc, kc, vc, max_ctx, tab, bps, n, phase, runs, scale)?;
+        attn_core(
+            e, c, sc, kc, vc, max_ctx, kv_tab, bps, n, phase, runs, scale,
+        )?;
     }
     pm_lap(e, "attn-core");
     // the gate lands as the o projection's rows (bi_q.rs): the multiply was a

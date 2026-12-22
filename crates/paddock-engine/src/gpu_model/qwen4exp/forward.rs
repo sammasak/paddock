@@ -219,6 +219,9 @@ pub struct Qwen4ExpGpu {
     pages: super::pages::KvPages,
     /// where the pool's K/V planes live and how big the plan made it
     kv_shape: super::pages::KvPoolShape,
+    /// the card-side K/V prompt walks read under `[kv_offload]`
+    /// (kv_stage.rs); None with K/V on the card
+    kv_stage: Option<kv_stage::KvStage>,
     /// per-GDN-layer conv window: the last `k-1` PRE-conv rows, oldest first
     /// (`conv_step`'s contract - it shifts the window itself)
     gdn_win: Vec<Option<CudaSlice<f32>>>,
@@ -1223,6 +1226,14 @@ impl Qwen4ExpGpu {
             0 => 0,
             _ => 2 * mtp::mtp_kv_plane_bytes(&cfg, slots, max_tokens) as u64,
         };
+        // prompt walks over host K/V read it from one slot's card-side copy
+        // (kv_stage.rs), charged to the grant beside the pool
+        let bps = super::pages::blocks_per_slot(max_tokens);
+        let kv_stage_bytes = if kv_stage::KvStage::wanted(exec, host_kv.is_some()) {
+            kv_stage::KvStage::bytes(slots, bps, kv_row_bytes, n_attn)
+        } else {
+            0
+        };
         let plan = super::pages::plan_pool(
             exec,
             max_tokens,
@@ -1233,6 +1244,7 @@ impl Qwen4ExpGpu {
             geo.map(|g| (g.bytes(), 4 * g.staging_f32(slots) as u64)),
             host_kv,
             mtp_kv,
+            kv_stage_bytes,
         )?;
         let (kv_k, kv_v, idx_cache) = super::pages::alloc_pool_planes(
             exec,
@@ -1243,6 +1255,18 @@ impl Qwen4ExpGpu {
             plan.host_kv,
         )?;
         let pages = super::pages::KvPages::new(exec, slots, max_tokens, &plan)?;
+        let kv_stage = if plan.host_kv && kv_stage_bytes > 0 {
+            let st = kv_stage::KvStage::new(exec, &kv_k, &kv_v, slots, bps, kv_row_bytes)?;
+            tracing::info!(
+                family = "qwen4exp",
+                mib = kv_stage_bytes as f64 / (1u64 << 20) as f64,
+                "prompt walks stage host K/V on the card, one layer of one slot at a time \
+                 (PADDOCK_Q4X_NO_KV_STAGE=1 reads it from RAM)"
+            );
+            Some(st)
+        } else {
+            None
+        };
         let kv_shape = plan.shape();
         tracing::info!(family = "qwen4exp", "{kv_shape}");
         let prefix = match (geo, plan.ckpt) {
@@ -1285,6 +1309,7 @@ impl Qwen4ExpGpu {
             idx_ring,
             pages,
             kv_shape,
+            kv_stage,
             gdn_win,
             ple_win,
             slots,
@@ -1476,6 +1501,9 @@ impl Qwen4ExpGpu {
         self.walk_row0 = from;
         self.walk_qsa = self.qsa_for(to - 1);
         self.walk_splice = multimodal::splices(self.mm[slot].as_deref(), from, to);
+        if let Some(st) = self.kv_stage.as_mut() {
+            st.arm(slot);
+        }
         let walked = self.device_walk(n, Phase::Prefill);
         self.walk_splice.clear();
         self.walk_row0 = 0;
@@ -2442,9 +2470,14 @@ impl Qwen4ExpGpu {
             pages,
             walk_splice,
             trunk_wide,
+            kv_stage,
             ..
         } = self;
         let row0 = *walk_row0;
+        // first, so the walk `walk_span_dev` armed is the one that takes it
+        if let Some(st) = kv_stage.as_mut() {
+            st.begin(e, &pages.d_tab, pages.bps, phase, row0, n)?;
+        }
         // a mixed walk's decode rows lead; the per-run arms see the prompts
         let lead = if matches!(phase, Phase::PrefillRuns) {
             (*walk_lead).min(cur_runs.len())
@@ -2743,6 +2776,7 @@ impl Qwen4ExpGpu {
                         row0,
                         fork_ok,
                         false,
+                        kv_stage.as_mut().map(|s| (s, li)),
                     )?;
                     pm_lap(e, "attn");
                     pm.lap(e, "attn");
@@ -4016,6 +4050,7 @@ mod gdn_runs;
 mod gdn_state;
 mod hc;
 mod inv;
+mod kv_stage;
 mod moe_kq;
 mod moe_layer;
 mod moe_q8;
