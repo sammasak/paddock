@@ -407,6 +407,15 @@ fn kq_moe_grouped(
     }
     if mma {
         let mb = grp_align_blocks(rows, n_expert, 32);
+        if mb * 32 > sc.d_srow32.len() || mb * 32 > sc.d_sslot32.len() || mb > sc.d_bexp32.len() {
+            return Err(GpuModelError::Unsupported(format!(
+                "moe_align: {rows} pairs over {n_expert} experts need {} sorted entries and \
+                 {mb} blocks; the scratch holds {} and {}",
+                mb * 32,
+                sc.d_srow32.len().min(sc.d_sslot32.len()),
+                sc.d_bexp32.len()
+            )));
+        }
         e.moe_align(
             idx,
             &mut sc.d_srow32,
