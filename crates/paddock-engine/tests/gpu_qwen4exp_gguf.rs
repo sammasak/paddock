@@ -971,10 +971,6 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         common::missing("pack slot 1092 (moe_part_fold_wave) - rebuild packs/cuda");
         return;
     }
-    assert!(
-        std::env::var_os("PADDOCK_Q38FN_WAVE_MMA_MIN_ROWS").is_none(),
-        "this gate's widths assume the default 256-token floor"
-    );
     moe_lane();
     let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
     common::qwen4exp_exact_kv();
