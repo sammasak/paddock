@@ -115,7 +115,8 @@ pub(super) fn kq_moe_routed(
     // a batch-invariant prompt walk (`DenseStage::inv`): the 16-row group at
     // every width, so the register-tiled pair (or the tensor-core pair on a
     // non-i-quant seat) serves every row - one association whatever walks
-    // beside it, where the group size by fill switched classes mid-band
+    // beside it, where the group size by fill switched classes mid-band;
+    // the cached lane (rows <= slots) keeps the pair kernels
     inv: bool,
 ) -> Result<(), GpuModelError> {
     let (h, k, ff) = (c.hidden, c.n_active, c.moe_ff);
