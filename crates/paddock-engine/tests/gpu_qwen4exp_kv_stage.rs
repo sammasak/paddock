@@ -5,6 +5,8 @@
 //! after it, which read the K/V either walk appended. The prompt is 5000
 //! tokens in 2048-row walks: one dense walk inside the window, one crossing
 //! the QSA line (its first rows re-attend on the dense kernel), one past it.
+//! A packed wave (`PrefillRuns`) does not stage, and a load with
+//! `PADDOCK_Q4X_NO_KV_STAGE=1` has no staging and gives the RAM walk's bits.
 //! Own binary: host K/V is a load-time switch (`PADDOCK_KV_TIER_RAM_GB`).
 //! Heavy: `QWEN38FN_GGUF=<first shard>`; `QWEN38FN_MOE_DEVICE=1` on a
 //! unified-memory box.
@@ -79,8 +81,8 @@ fn gguf_staged_host_kv_walks_match_the_ram_walks_bit_for_bit() {
         return;
     }
     let headroom = exec.vram_headroom().unwrap_or(0);
-    m.enable_moe_cache(headroom.saturating_sub(512 << 20))
-        .expect("cache");
+    let budget = headroom.saturating_sub(512 << 20);
+    m.enable_moe_cache(budget).expect("cache");
     m.cap_walk_rows(2048).expect("cap");
     let n_attn = m
         .config()
@@ -149,4 +151,52 @@ fn gguf_staged_host_kv_walks_match_the_ram_walks_bit_for_bit() {
         .filter(|(a, b)| same_bits(a, b))
         .count();
     eprintln!("KV STAGE: slot 1's decode ticks bit-equal to slot 0's: {ticks}/4");
+
+    // the scheduler's packed wave reads RAM, staging on or not
+    let s4 = m.kv_stage_layers();
+    let short = p[..900].to_vec();
+    m.prefill_slots(&[(0, short.clone()), (1, short)])
+        .expect("runs walk");
+    assert_eq!(m.kv_stage_layers(), s4, "a PrefillRuns walk staged");
+
+    // the kill switch is a dev switch, inert under `hardened`
+    if cfg!(feature = "hardened") {
+        return;
+    }
+    drop(m);
+    // SAFETY: as above, around the load that reads them
+    unsafe {
+        std::env::set_var("PADDOCK_Q4X_NO_KV_STAGE", "1");
+        std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1");
+    }
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, 2).expect("load gguf");
+    unsafe {
+        std::env::remove_var("PADDOCK_Q4X_NO_KV_STAGE");
+        std::env::remove_var("PADDOCK_NO_PREFIX_CACHE");
+    }
+    assert!(
+        m.kv_pool_shape().host_kv,
+        "the kill-switch load left host RAM"
+    );
+    assert!(
+        !m.set_kv_stage(true),
+        "PADDOCK_Q4X_NO_KV_STAGE=1 at load left staging on"
+    );
+    // the first load's budget, so the same slot count and the same waves
+    let free = exec.vram_headroom().unwrap_or(0).saturating_sub(512 << 20);
+    if free < budget {
+        common::missing("the kill-switch load has less headroom than the staged one");
+        return;
+    }
+    m.enable_moe_cache(budget).expect("cache");
+    m.cap_walk_rows(2048).expect("cap");
+    let off = walk(&mut m, 0, &p);
+    assert_eq!(m.kv_stage_layers(), 0, "the kill-switch load staged");
+    for (i, (a, b)) in off.iter().zip(&ram).enumerate() {
+        assert!(
+            same_bits(a, b),
+            "row {i} (0 = the prompt, then decode ticks): the kill-switch load vs the RAM \
+             walk in slot 0 differ"
+        );
+    }
 }
