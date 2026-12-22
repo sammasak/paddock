@@ -198,6 +198,10 @@ pub struct Observation<'a> {
     /// every success has one sample - the manager's overflow bucket is
     /// `successes - sum(ttft_h)`.
     pub ttft: Option<Duration>,
+    /// Engine-measured scheduler wait, submit to slot admission.
+    pub queue_ms: Option<u64>,
+    /// Engine-measured prefill, admission to prompt prefilled.
+    pub prefill_ms: Option<u64>,
     /// Engine-measured decode wall clock - TPOT's numerator.
     pub decode_ms: Option<u64>,
     pub input_tokens: Option<u64>,
@@ -313,6 +317,8 @@ struct Reg {
     duration: HashMap<DurKey, Hist>,
     ttft: HashMap<TtftKey, Hist>,
     tpot: HashMap<ReqKey, Hist>,
+    queue: HashMap<TtftKey, Hist>,
+    prefill: HashMap<TtftKey, Hist>,
     prompt_tokens: HashMap<ReqKey, u64>,
     cached_tokens: HashMap<ReqKey, u64>,
     generation_tokens: HashMap<ReqKey, u64>,
@@ -463,12 +469,13 @@ impl Metrics {
                 .or_insert(0) += 1;
         } else {
             // Success-only latency shape: a 401's ~0 ms TTFT is not a latency.
+            let ttft_key = TtftKey {
+                base: key.clone(),
+                resumed: o.cached_tokens.is_some_and(|n| n > 0),
+            };
             if let Some(t) = o.ttft {
                 reg.ttft
-                    .entry(TtftKey {
-                        base: key.clone(),
-                        resumed: o.cached_tokens.is_some_and(|n| n > 0),
-                    })
+                    .entry(ttft_key.clone())
                     .or_default()
                     .observe(t.as_secs_f64(), o.trace.as_ref());
             }
@@ -479,6 +486,18 @@ impl Metrics {
                     .entry(key.clone())
                     .or_default()
                     .observe(d as f64 / 1000.0 / out as f64, o.trace.as_ref());
+            }
+            if let Some(ms) = o.queue_ms {
+                reg.queue
+                    .entry(ttft_key.clone())
+                    .or_default()
+                    .observe(ms as f64 / 1000.0, o.trace.as_ref());
+            }
+            if let Some(ms) = o.prefill_ms {
+                reg.prefill
+                    .entry(ttft_key)
+                    .or_default()
+                    .observe(ms as f64 / 1000.0, o.trace.as_ref());
             }
         }
         if let Some(n) = o.input_tokens {
@@ -993,6 +1012,26 @@ impl Metrics {
         keys.sort();
         for k in keys {
             write_hist(out, name, &req_labels(k), &reg.tpot[k], om);
+        }
+        for (name, help, map) in [
+            (
+                "paddock_request_queue_seconds",
+                "Engine scheduler wait, submit to slot admission",
+                &reg.queue,
+            ),
+            (
+                "paddock_request_prefill_seconds",
+                "Engine prefill, slot admission to prompt prefilled",
+                &reg.prefill,
+            ),
+        ] {
+            meta(out, name, "histogram", help, Some("seconds"), om);
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                let labels = format!("{},prompt=\"{}\"", req_labels(&k.base), k.prompt_label());
+                write_hist(out, name, &labels, &map[k], om);
+            }
         }
     }
 
@@ -1887,6 +1926,56 @@ mod tests {
             ttft_count, 0,
             "no ttft was measured, so none may be observed"
         );
+    }
+
+    #[test]
+    fn queue_and_prefill_histograms_observe_successes_only() {
+        let m = Metrics::new("i5".into(), ModelIds::default(), None);
+        let timed = |status, disconnected| Observation {
+            ttft: Some(Duration::from_millis(600)),
+            queue_ms: Some(30),
+            prefill_ms: Some(500),
+            disconnected,
+            ..obs("/v1/chat/completions", status, 900)
+        };
+        m.observe(&timed(200, false));
+        m.observe(&timed(503, false));
+        m.observe(&timed(200, true));
+        let s = m.render(Format::Classic, 0);
+        let line = |prefix: &str| -> &str {
+            let mut hits = s.lines().filter(|l| l.starts_with(prefix));
+            let hit = hits
+                .next()
+                .unwrap_or_else(|| panic!("no {prefix} in:\n{s}"));
+            assert!(hits.next().is_none(), "one series per name: {prefix}");
+            hit
+        };
+        let labels = |l: &str| {
+            l.split_once('{')
+                .map(|(_, r)| r.split_once('}').map(|(a, _)| a.to_owned()))
+        };
+        let ttft = labels(line("gen_ai_server_time_to_first_token_seconds_count{"));
+        for (name, sum, below, at) in [
+            ("paddock_request_queue_seconds", "0.03", "0.02", "0.04"),
+            ("paddock_request_prefill_seconds", "0.5", "0.32", "0.64"),
+        ] {
+            assert!(s.contains(&format!("# TYPE {name} histogram")));
+            let count = line(&format!("{name}_count{{"));
+            assert!(count.ends_with(" 1"), "successes only: {count}");
+            assert_eq!(labels(count), ttft, "same labels as TTFT");
+            assert!(line(&format!("{name}_sum{{")).ends_with(&format!(" {sum}")));
+            let bucket = |le: &str| {
+                s.lines()
+                    .find(|l| {
+                        l.starts_with(&format!("{name}_bucket{{"))
+                            && l.contains(&format!("le=\"{le}\""))
+                    })
+                    .unwrap_or_else(|| panic!("no {name} le={le}"))
+                    .to_owned()
+            };
+            assert!(bucket(below).ends_with(" 0"));
+            assert!(bucket(at).ends_with(" 1"));
+        }
     }
 
     /// The safety invariant: metadata only, never payload. No label may
