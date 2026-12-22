@@ -1784,10 +1784,11 @@ int pd_kquant_moe_down_list(const void* down_data, const void* down_scales,
 // slot 1092: pd_moe_part_fold_at for one wave of the expert-major prefill, after
 // a grouped down over the wave's CSR (moe_align over its slot routing):
 // ACCUMULATES into `out` over the tokens in rows/n_rows, each token's
-// in-wave slots (idx < n_slots, the range moe_align keeps) in ascending
-// order - the other slots' partials belong to another wave or are stale. One
-// writer per (token, column) per wave and the waves in sequence: slot 584's
-// class. `batch` (the walk's tokens) bounds the device count and the grid.
+// in-wave slots (idx < n_slots; the absent ones are PD_MOE_CACHE_NONE, which
+// moe_align skips) in ascending order - the other slots' partials belong to
+// another wave or are stale. One writer per (token, column) per wave and the
+// waves in sequence: slot 584's class. `batch` (the walk's tokens) bounds the
+// device count, the token ids and the grid.
 __global__ void pd_moe_part_fold_wave_kernel(const float* __restrict__ part,
                                              const unsigned int* __restrict__ idx,
                                              const unsigned int* __restrict__ rows_list,

@@ -10548,11 +10548,9 @@ pub struct KernelTableV1 {
     /// depend on the rows beside it (a packed prompt walk's bf16 planes).
     /// -2 = declined (in_dim % 16).
     pub bf16_gemm_mma_inv: Option<Bf16GemmF32Fn>,
-    /// Slot 1092: `pd_moe_part_fold_wave` - [`Self::moe_part_fold_at`] for
-    /// one wave of the expert-major prefill (part, idx, rows, n_rows, out,
-    /// embd, o0, ocols, n_active, n_slots, batch, stream): ACCUMULATES into
-    /// out over the wave's device-counted token list (at most `batch`), each
-    /// token's in-wave slots (idx < n_slots) in ascending order.
+    /// Slot 1092: `pd_moe_part_fold_wave` (part, idx, rows, n_rows, out,
+    /// embd, o0, ocols, n_active, n_slots, batch, stream) - the expert-cache
+    /// wave's fold; contract at the kernel (packs/cuda/src/moe/kquant.cuh).
     pub moe_part_fold_wave: Option<MoePartFoldWaveFn>,
 }
 

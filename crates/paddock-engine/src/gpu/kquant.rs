@@ -1940,10 +1940,8 @@ impl GpuExecutor {
         self.kernels.moe_part_fold_wave.is_some()
     }
 
-    /// [`Self::moe_part_fold_at`] for one expert-cache wave (slot 1092):
-    /// ACCUMULATES into `out` over the wave's token list (`rows` / device
-    /// count `n_rows`, at most `batch`), each token's slots that `idx` (the
-    /// wave's routing) holds in `0..n_slots`, in ascending order.
+    /// [`Self::moe_part_fold_at`] for one expert-cache wave (slot 1092; the
+    /// contract is the kernel's, `pd_moe_part_fold_wave` in moe/kquant.cuh).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_part_fold_wave(
         &self,
