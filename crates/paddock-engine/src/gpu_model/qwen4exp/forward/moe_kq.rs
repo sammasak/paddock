@@ -486,7 +486,8 @@ pub(super) fn kq_moe_routed(
 /// deterministic. Waves are a fixed count so the launch sequence is
 /// capture-stable; an empty wave resolves nothing, its lists are empty and
 /// its LIST launches return at the count. From `WAVE_GRP_MIN_ROWS`
-/// tokens a wave runs its grouped arms instead ([`kq_moe_wave_grouped`]).
+/// tokens, and on every prompt walk (`inv`), a wave runs its grouped arms
+/// instead ([`kq_moe_wave_grouped`]).
 fn kq_moe_routed_waves(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
@@ -499,7 +500,7 @@ fn kq_moe_routed_waves(
     let rows = n * k;
     let needs = crate::gpu::kq_needs_sums;
     let (g, u, d) = (&cc.gate, &cc.up, &cc.down);
-    let grp = (n >= super::super::WAVE_GRP_MIN_ROWS
+    let grp = ((inv || n >= super::super::WAVE_GRP_MIN_ROWS)
         && super::super::moe_wave_grp_enabled()
         && super::super::moe_grp_enabled()
         && e.has_kquant_moe_grp()

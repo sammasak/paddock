@@ -947,15 +947,17 @@ fn gguf_slot_cache_wave_block_matches_pair() {
 /// 35B-A3B's three layer classes (IQ4_XS/Q5_K, Q4_K/Q5_K, Q5_K/Q6_K). The
 /// widths serving takes them at: the full 4096-token walk (16-row groups,
 /// tiled down), 320 tokens just past the 256-token floor (8-row groups,
-/// grouped down) and 320 as a prompt walk (`inv`: 16-row groups at any
-/// width). Both sides run the tensor-core gate/up on a k-quant pair (the
-/// tiled or grouped one on an i-quant pair) and the same down over the same
-/// expert bytes, and differ only in the order a row's experts are summed
-/// (wave order against slot order): rel L2 < 1e-5, the bound of the LIST
-/// block gate above. The cache's group-height counter proves the grouped
-/// arm ran at the group the walk elects, and `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give the LIST class back. Below
-/// the floor (128 tokens) the waves must stay on the LIST kernels, bit for
-/// bit.
+/// grouped down), and prompt walks (`inv`: the grouped arms and 16-row
+/// groups at any width) at 320 and on both sides of the floor, 256 and 255,
+/// where the class must not switch. Both sides run the tensor-core gate/up
+/// on a k-quant pair (the tiled or grouped one on an i-quant pair) and the
+/// same down over the same expert bytes, and differ only in the order a
+/// row's experts are summed (wave order against slot order): rel L2 < 1e-5,
+/// the bound of the LIST block gate above. The cache's group-height counter
+/// proves the grouped arm ran at the group the walk elects, and
+/// `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give the LIST class back. Below the
+/// floor (255 tokens, not a prompt walk) the waves must stay on the LIST
+/// kernels, bit for bit.
 #[test]
 fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
     if !common::heavy() {
@@ -999,8 +1001,9 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         (4096usize, false),
         (320, false),
         (320, true),
-        (128, false),
-        (128, true),
+        (256, true),
+        (255, true),
+        (255, false),
     ] {
         let x: Vec<f32> = (0..n * h)
             .map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0)
@@ -1018,7 +1021,7 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         let topw: Vec<f32> = (0..n * k)
             .map(|i| (1 + i % k) as f32 / (k * (k + 1) / 2) as f32)
             .collect();
-        let grouped_arm = n >= 256;
+        let grouped_arm = inv || n >= 256;
         let bm = match inv {
             true => GpuExecutor::KQ_MOE_TILE_BM,
             false => GpuExecutor::kq_moe_group_for(n * k, n_expert),

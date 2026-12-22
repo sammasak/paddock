@@ -815,9 +815,10 @@ pub(crate) fn moe_wave_grp_enabled() -> bool {
 }
 
 /// Walk tokens from which the expert-cache waves take the grouped arms: a
-/// grouped wave is ~20 launches, 32 waves a layer on an 8-slot card, which
-/// a short prompt or a verify walk has no rows to pay back, so those keep the
-/// LIST kernels.
+/// grouped wave is ~20 launches, 32 waves a layer on an 8-slot card, which a
+/// verify, spec or decode walk has no rows to pay back, so those keep the
+/// LIST kernels. A prompt walk (`DenseStage::inv`) takes the grouped arms at
+/// any width: its class must not depend on what walks beside it.
 pub(crate) const WAVE_GRP_MIN_ROWS: usize = 256;
 
 /// `PADDOCK_Q38FN_MOE_DOWN_MMA=0|off` keeps the routed down on the register
