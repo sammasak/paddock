@@ -91,6 +91,13 @@ impl KvStage {
         })
     }
 
+    /// Card bytes this load's staging holds ([`Self::bytes`] of its shape).
+    pub(super) fn card_bytes(&self) -> u64 {
+        let tables = (self.tab.len() + self.ids.len()) * size_of::<u32>();
+        let descs = self.desc.iter().flatten().count() * 2 * 4 * size_of::<u64>();
+        (self.k.len() + self.v.len() + tables + descs) as u64
+    }
+
     /// The next walk is `slot`'s prompt walk (`walk_span_dev`).
     pub(super) fn arm(&mut self, slot: usize) {
         self.armed = Some(slot);

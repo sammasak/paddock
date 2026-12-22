@@ -875,10 +875,39 @@ impl Qwen4ExpGpu {
             );
             return Ok(0);
         }
-        let budget = cfg.vram_bytes.map_or(budget, |cap| budget.min(cap));
+        let capped = |b: u64| cfg.vram_bytes.map_or(b, |cap| b.min(cap));
+        let given = budget;
+        let budget = capped(given);
         let auto = (budget / price) as usize;
-        let slots = crate::gpu::moe_cache_slots_pin().unwrap_or(auto);
+        let pin = crate::gpu::moe_cache_slots_pin();
+        let slots = pin.unwrap_or(auto);
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        // the K/V staging was allocated at load, so the headroom the budget
+        // came from is already short of it
+        let stage = self
+            .kv_stage
+            .as_ref()
+            .map_or(0, kv_stage::KvStage::card_bytes);
+        if stage > 0 {
+            let floor = 8 * price;
+            eprintln!(
+                "[q4x-moe] K/V staging holds {:.2} GiB; the slot cache budget of {:.2} GiB is \
+                 {:+.2} GiB over its 8-slot floor of {:.2} GiB",
+                gib(stage),
+                gib(budget),
+                gib(budget) - gib(floor),
+                gib(floor)
+            );
+            if pin.is_none() && auto < 8 && capped(given.saturating_add(stage)) / price >= 8 {
+                tracing::warn!(
+                    staging_gib = gib(stage),
+                    budget_gib = gib(budget),
+                    floor_gib = gib(floor),
+                    "qwen4exp MoE expert offload: the K/V staging reserve is what leaves no room \
+                     for 8 slots (PADDOCK_Q4X_NO_KV_STAGE=1 loads without it)"
+                );
+            }
+        }
         if slots < 8 {
             tracing::warn!(
                 slots,
