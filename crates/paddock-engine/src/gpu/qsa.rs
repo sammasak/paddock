@@ -9,7 +9,7 @@
 
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 
-use super::error::check;
+use super::error::{check, oob};
 use super::types::KvDtype;
 use super::{GpuError, GpuExecutor};
 
@@ -535,14 +535,38 @@ impl GpuExecutor {
         hd: usize,
         splits: usize,
     ) -> Result<(), GpuError> {
+        self.q4x_qsa_combine_at(part_o, part_ml, out, (0, rows), nh, nkv, hd, splits)
+    }
+
+    /// [`Self::q4x_qsa_combine`] into rows `[row0, row0 + rows)` of `out`,
+    /// from the partials of a [`Self::q4x_qsa_attn_paged_at`] over the same
+    /// rows (its partials start at the range's first row). A row's merge is
+    /// its own CTAs, so its output is the same bits in either launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_combine_at(
+        &self,
+        part_o: &CudaSlice<f32>,
+        part_ml: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        (row0, rows): (usize, usize),
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        splits: usize,
+    ) -> Result<(), GpuError> {
         let f = self
             .kernels
             .q4x_qsa_combine
             .ok_or(GpuError::MissingOp("q4x_qsa_combine"))?;
+        if out.len() < (row0 + rows) * nh * hd {
+            return Err(oob("q4x_qsa_combine_at: rows past the output"));
+        }
         let (op, _g1) = part_o.device_ptr(&self.stream);
         let (mp, _g2) = part_ml.device_ptr(&self.stream);
         let (dp, _g3) = out.device_ptr_mut(&self.stream);
+        let dp = dp + (row0 * nh * hd * std::mem::size_of::<f32>()) as u64;
         // SAFETY: ABI contract; shapes are the caller's, buffers sized by it
+        // (the output's row range checked above)
         check(unsafe {
             f(
                 op as *const _,
@@ -701,6 +725,61 @@ impl GpuExecutor {
         scale: f32,
         kv_dtype: KvDtype,
     ) -> Result<(), GpuError> {
+        self.q4x_qsa_attn_paged_at(
+            route,
+            q,
+            pool_k,
+            pool_v,
+            pos,
+            slots,
+            block_tables,
+            blocks_per_slot,
+            sel,
+            cnt,
+            part_o,
+            part_ml,
+            (0, rows),
+            nh,
+            nkv,
+            hd,
+            k,
+            cr,
+            splits,
+            scale,
+            kv_dtype,
+        )
+    }
+
+    /// [`Self::q4x_qsa_attn_paged`] over rows `[row0, row0 + rows)` of the
+    /// walk's planes (q / positions / slots / the selection), the partials
+    /// from their start - [`Self::q4x_qsa_combine_at`] over the same range
+    /// merges them. A row is its own CTAs, so its output is the same bits in
+    /// either launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_attn_paged_at(
+        &self,
+        route: QsaRoute,
+        q: &CudaSlice<f32>,
+        pool_k: &CudaSlice<u8>,
+        pool_v: &CudaSlice<u8>,
+        pos: &CudaSlice<u32>,
+        slots: &CudaSlice<u32>,
+        block_tables: &CudaSlice<u32>,
+        blocks_per_slot: usize,
+        sel: &CudaSlice<u32>,
+        cnt: &CudaSlice<u32>,
+        part_o: &mut CudaSlice<f32>,
+        part_ml: &mut CudaSlice<f32>,
+        (row0, rows): (usize, usize),
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        k: usize,
+        cr: usize,
+        splits: usize,
+        scale: f32,
+        kv_dtype: KvDtype,
+    ) -> Result<(), GpuError> {
         let f = match route {
             QsaRoute::Simt => self
                 .kernels
@@ -711,6 +790,15 @@ impl GpuExecutor {
                 .q4x_qsa_attn_mma_paged
                 .ok_or(GpuError::MissingOp("q4x_qsa_attn_mma_paged"))?,
         };
+        let end = row0 + rows;
+        if q.len() < end * nh * hd
+            || pos.len() < end
+            || slots.len() < end
+            || cnt.len() < end
+            || sel.len() < end * k
+        {
+            return Err(oob("q4x_qsa_attn_paged_at: rows past the walk's planes"));
+        }
         let (qp, _g1) = q.device_ptr(&self.stream);
         let (kp, _g2) = pool_k.device_ptr(&self.stream);
         let (vp, _g3) = pool_v.device_ptr(&self.stream);
@@ -721,7 +809,17 @@ impl GpuExecutor {
         let (np, _g8) = cnt.device_ptr(&self.stream);
         let (op, _g9) = part_o.device_ptr_mut(&self.stream);
         let (mp, _g10) = part_ml.device_ptr_mut(&self.stream);
-        // SAFETY: ABI contract (slots 695 / 696); shapes are the caller's
+        // the rows' own slices of the per-row planes
+        let (f4, u4) = (4u64, 4u64);
+        let qp = qp + (row0 * nh * hd) as u64 * f4;
+        let (pp, lp, np) = (
+            pp + row0 as u64 * u4,
+            lp + row0 as u64 * u4,
+            np + row0 as u64 * u4,
+        );
+        let sp = sp + (row0 * k) as u64 * u4;
+        // SAFETY: ABI contract (slots 695 / 696); the row range checked above,
+        // the partials sized by the caller
         check(unsafe {
             f(
                 qp as *const _,

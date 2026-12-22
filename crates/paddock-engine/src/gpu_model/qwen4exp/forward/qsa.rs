@@ -227,6 +227,13 @@ pub(super) fn qsa_attend(
             .clamp(1, 16)
             .min(sc.d_qsa_cnt.len() / n.max(1))
     };
+    // the per-row kernel starts at `first` like the pair one: the rows below
+    // it have no selection of their own, and the dense kernel re-attends them
+    // after this (`dense_below_qsa`); `first` is 0 for an NVFP4 pool
+    if first == n {
+        return Ok(());
+    }
+    let span = (first, n - first);
     if kv4 {
         e.q4x_qsa_attn_nvf4_paged(
             attn_route,
@@ -251,7 +258,7 @@ pub(super) fn qsa_attend(
             scale,
         )?;
     } else {
-        e.q4x_qsa_attn_paged(
+        e.q4x_qsa_attn_paged_at(
             attn_route,
             &sc.d_qn,
             kc,
@@ -264,7 +271,7 @@ pub(super) fn qsa_attend(
             &sc.d_qsa_cnt,
             &mut sc.d_qsa_po,
             &mut sc.d_qsa_pml,
-            n,
+            span,
             nh,
             nkv,
             hd,
@@ -275,11 +282,11 @@ pub(super) fn qsa_attend(
             KV(),
         )?;
     }
-    e.q4x_qsa_combine(
+    e.q4x_qsa_combine_at(
         &sc.d_qsa_po,
         &sc.d_qsa_pml,
         &mut sc.d_attn,
-        n,
+        span,
         nh,
         nkv,
         hd,
