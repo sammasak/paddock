@@ -955,10 +955,14 @@ fn gguf_slot_cache_wave_block_matches_pair() {
 /// block over a pseudo-random top-k routing, 8 slots (32 waves), on the
 /// 35B-A3B's three layer classes (IQ4_XS/Q5_K, Q4_K/Q5_K, Q5_K/Q6_K). The
 /// widths serving takes them at: the full 4096-token walk (16-row groups,
-/// tiled down), 320 tokens just past the 256-token floor (8-row groups,
-/// grouped down), and prompt walks (`inv`: the grouped arms and 16-row
-/// groups at any width) at 320 and on both sides of the floor, 256 and 255,
-/// where the class must not switch. Both sides run the tensor-core gate/up
+/// tiled down), 320 tokens just past the 256-token floor and 256 on it
+/// (8-row groups, grouped down), and prompt walks (`inv`: the grouped arms
+/// and 16-row groups at any width) at 320 and on both sides of the floor,
+/// 256 and 255, where the class must not switch. The one place a prompt
+/// walk's class does switch is the slot count: routed rows that fit the 8
+/// slots (a 1-token walk) take the cached lane's pair kernels, one token
+/// more takes the grouped waves, and each side must match the uncached lane
+/// of its class. Both sides run the tensor-core gate/up
 /// on a k-quant pair (the tiled or grouped one on an i-quant pair) and the
 /// same tiled or grouped down over the same expert bytes - the tested downs
 /// are k-quants, asserted, because a flat-32 down takes the expert-major
@@ -1004,7 +1008,9 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         }
     }
     let _lane = moe_lane();
-    let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
+    const SLOTS: usize = 8;
+    let pin = SLOTS.to_string();
+    let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", &pin)]);
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
     let headroom = exec
@@ -1029,13 +1035,22 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         (num.sqrt() / den.sqrt().max(1e-12)) as f32
     };
     let kill_switch = !cfg!(feature = "hardened");
+    // the widest walk whose routed rows the 8 slots hold
+    let fit = SLOTS / k;
+    assert!(
+        fit > 0,
+        "top-{k} routes more rows than the {SLOTS} slots hold"
+    );
     for (n, inv) in [
         (4096usize, false),
         (320, false),
+        (256, false),
         (320, true),
         (256, true),
         (255, true),
         (255, false),
+        (fit, true),
+        (fit + 1, true),
     ] {
         let x: Vec<f32> = (0..n * h)
             .map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0)
@@ -1053,7 +1068,8 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         let topw: Vec<f32> = (0..n * k)
             .map(|i| (1 + i % k) as f32 / (k * (k + 1) / 2) as f32)
             .collect();
-        let grouped_arm = inv || n >= 256;
+        // rows within the slots never reach the waves (`kq_moe_routed`)
+        let grouped_arm = n * k > SLOTS && (inv || n >= 256);
         let bm = match inv {
             true => GpuExecutor::KQ_MOE_TILE_BM,
             false => GpuExecutor::kq_moe_group_for(n * k, n_expert),
@@ -1078,7 +1094,10 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                 list
             });
             if !grouped_arm {
-                assert_eq!(ran, 0, "{at}: grouped arm below the floor");
+                assert_eq!(
+                    ran, 0,
+                    "{at}: grouped arm below the floor or within the slots"
+                );
                 if let Some(list) = &list {
                     let n_diff = waves.iter().zip(list).filter(|(a, b)| a != b).count();
                     assert_eq!(
@@ -1092,14 +1111,14 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                         .expect("uncached pair lane")
                 };
                 let r = rel(&waves, &pair);
-                eprintln!("SLOT CACHE LIST waves, {at}: rel {r:.2e} vs the uncached pair lane");
+                eprintln!("SLOT CACHE pair class, {at}: rel {r:.2e} vs the uncached pair lane");
                 assert!(
                     pair.iter().all(|v| v.is_finite()) && pair.iter().any(|v| *v != 0.0),
                     "{at}: the uncached pair lane gave no output"
                 );
                 assert!(
                     r < 1e-5,
-                    "{at}: LIST waves vs the uncached pair lane rel {r:.2e}"
+                    "{at}: cached pair class vs the uncached pair lane rel {r:.2e}"
                 );
                 continue;
             }
