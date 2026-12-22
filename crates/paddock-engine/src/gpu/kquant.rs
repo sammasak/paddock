@@ -1942,8 +1942,8 @@ impl GpuExecutor {
 
     /// [`Self::moe_part_fold_at`] for one expert-cache wave (slot 1092):
     /// ACCUMULATES into `out` over the wave's token list (`rows` / device
-    /// count `n_rows`), each token's slots that `idx` (the wave's routing)
-    /// does not mark absent, in ascending order.
+    /// count `n_rows`, at most `batch`), each token's slots that `idx` (the
+    /// wave's routing) holds in `0..n_slots`, in ascending order.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_part_fold_wave(
         &self,
@@ -1956,6 +1956,8 @@ impl GpuExecutor {
         o0: usize,
         ocols: usize,
         n_active: usize,
+        n_slots: usize,
+        batch: usize,
     ) -> Result<(), GpuError> {
         let f = self
             .kernels
@@ -1979,6 +1981,8 @@ impl GpuExecutor {
                 o0 as u32,
                 ocols as u32,
                 n_active as u32,
+                n_slots as u32,
+                batch as u32,
                 self.stream_ptr(),
             )
         })

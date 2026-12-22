@@ -784,8 +784,9 @@ impl Qwen4ExpGpu {
     /// One layer's routed experts over `x` (`[n, hidden]` block input) with a
     /// given routing (`idx`, `topw`: `[n, n_active]`), through the slot cache
     /// when `cached` (the wave path once `n * n_active` passes the slots) or
-    /// zero-copy otherwise, the walk's own `kq_moe_routed` either way. Returns
-    /// the `[n, hidden]` output. A test seam: the parity test feeds both paths
+    /// zero-copy otherwise, the walk's own `kq_moe_routed` either way, `inv`
+    /// as a prompt walk passes it (`DenseStage::inv`). Returns the
+    /// `[n, hidden]` output. A test seam: the parity test feeds both paths
     /// the same input, which no end-to-end walk can.
     #[doc(hidden)]
     pub fn routed_experts_probe(
@@ -795,6 +796,7 @@ impl Qwen4ExpGpu {
         idx: &[u32],
         topw: &[f32],
         cached: bool,
+        inv: bool,
     ) -> Result<Vec<f32>, GpuModelError> {
         let (h, k) = (self.cfg.hidden, self.cfg.n_active);
         let n = x.len() / h;
@@ -824,7 +826,7 @@ impl Qwen4ExpGpu {
             ));
         };
         let cache = cache.as_deref().filter(|_| cached);
-        kq_moe_routed(&e, &self.cfg, gate, up, down, cache, &mut self.sc, n, false)?;
+        kq_moe_routed(&e, &self.cfg, gate, up, down, cache, &mut self.sc, n, inv)?;
         Ok(e.to_host_len(&self.sc.d_mix, n * h)?)
     }
 
@@ -917,6 +919,18 @@ impl Qwen4ExpGpu {
             gib(budget)
         );
         Ok(seated)
+    }
+
+    /// MoE launches the grouped wave arms served, summed over the layers'
+    /// slot caches (the parity gates' proof that the arm ran).
+    pub fn moe_wave_grouped_launches(&self) -> u64 {
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.moe.seats {
+                ExpertSeats::Kq { cache: Some(c), .. } => Some(c.grouped_launches()),
+                _ => None,
+            })
+            .sum()
     }
 
     /// Slot-cache counters summed over the layers: (rows resolved, misses).

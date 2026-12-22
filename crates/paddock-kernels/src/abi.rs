@@ -10550,9 +10550,9 @@ pub struct KernelTableV1 {
     pub bf16_gemm_mma_inv: Option<Bf16GemmF32Fn>,
     /// Slot 1092: `pd_moe_part_fold_wave` - [`Self::moe_part_fold_at`] for
     /// one wave of the expert-major prefill (part, idx, rows, n_rows, out,
-    /// embd, o0, ocols, n_active, stream): ACCUMULATES into out over the
-    /// wave's device-counted token list, each token's in-wave slots (idx not
-    /// absent) in ascending order.
+    /// embd, o0, ocols, n_active, n_slots, batch, stream): ACCUMULATES into
+    /// out over the wave's device-counted token list (at most `batch`), each
+    /// token's in-wave slots (idx < n_slots) in ascending order.
     pub moe_part_fold_wave: Option<MoePartFoldWaveFn>,
 }
 
@@ -14825,6 +14825,8 @@ pub type MoePartFoldWaveFn = unsafe extern "C" fn(
     *const core::ffi::c_void,
     *const core::ffi::c_void,
     *mut core::ffi::c_void,
+    u32,
+    u32,
     u32,
     u32,
     u32,

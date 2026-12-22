@@ -485,9 +485,8 @@ pub(super) fn kq_moe_routed(
 /// has one writer per wave and the waves run in sequence, so the result is
 /// deterministic. Waves are a fixed count so the launch sequence is
 /// capture-stable; an empty wave resolves nothing, its lists are empty and
-/// its LIST launches return at the count. At the widths `kq_moe_routed`
-/// groups (`rows > n_expert`, or a prompt walk) a wave runs its grouped arms
-/// instead ([`kq_moe_wave_grouped`]).
+/// its LIST launches return at the count. From `moe_wave_grp_min_rows`
+/// tokens a wave runs its grouped arms instead ([`kq_moe_wave_grouped`]).
 fn kq_moe_routed_waves(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
@@ -500,7 +499,7 @@ fn kq_moe_routed_waves(
     let rows = n * k;
     let needs = crate::gpu::kq_needs_sums;
     let (g, u, d) = (&cc.gate, &cc.up, &cc.down);
-    let grp = ((rows > c.n_expert || inv)
+    let grp = (n >= super::super::moe_wave_grp_min_rows()
         && super::super::moe_wave_grp_enabled()
         && super::super::moe_grp_enabled()
         && e.has_kquant_moe_grp()
@@ -511,6 +510,9 @@ fn kq_moe_routed_waves(
         true => GpuExecutor::KQ_MOE_TILE_BM,
         false => GpuExecutor::kq_moe_group_for(rows, c.n_expert),
     });
+    if grp.is_some() {
+        cc.note_grouped_launch();
+    }
     e.moe_wave_plan(cc, &sc.d_idx, rows)?;
     // block input -> int8 per 32, once for every wave
     e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;
@@ -743,7 +745,19 @@ fn kq_moe_wave_grouped(
                 bm,
             )?;
         }
-        e.moe_part_fold_wave(&sc.d_dpart, idx, rws, n_rws, &mut sc.d_mix, h, o0, ocols, k)?;
+        e.moe_part_fold_wave(
+            &sc.d_dpart,
+            idx,
+            rws,
+            n_rws,
+            &mut sc.d_mix,
+            h,
+            o0,
+            ocols,
+            k,
+            cc.slots,
+            n,
+        )?;
         o0 += ocols;
     }
     Ok(())

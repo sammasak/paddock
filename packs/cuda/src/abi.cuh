@@ -4868,9 +4868,11 @@ struct KernelTableV1 {
     int (*bf16_gemm_mma_inv)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
                              uint32_t, void*);
     // 1092 moe_part_fold_at for one expert-cache wave, ACCUMULATING over its token list:
-    // (part, idx, rows, n_rows, out, embd, o0, ocols, n_active, stream); absent slots skipped
+    // (part, idx, rows, n_rows, out, embd, o0, ocols, n_active, n_slots, batch, stream);
+    // slots with idx >= n_slots (absent from the wave) skipped
     int (*moe_part_fold_wave)(const void*, const void*, const void*, const void*, void*,
-                              uint32_t, uint32_t, uint32_t, uint32_t, void*);
+                              uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                              void*);
 };
 
 } // extern "C"

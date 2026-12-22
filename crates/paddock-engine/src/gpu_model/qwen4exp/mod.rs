@@ -808,9 +808,26 @@ pub(crate) fn moe_mma_enabled() -> bool {
 
 /// `PADDOCK_Q38FN_NO_WAVE_MMA=1`: the expert-cache waves of a prompt-width
 /// MoE launch run the LIST pair kernels again instead of the grouped and
-/// tensor-core arms (A/B). Read per launch, so a test can switch it.
+/// tensor-core arms (A/B). Read per launch: the parity gate runs both arms
+/// in one process.
 pub(crate) fn moe_wave_grp_enabled() -> bool {
     !paddock_models::dev_on!("PADDOCK_Q38FN_NO_WAVE_MMA")
+}
+
+/// Walk tokens from which the expert-cache waves take the grouped arms: a
+/// grouped wave is ~20 launches, 32 waves a layer on an 8-slot card, which
+/// a short prompt or a verify walk has no rows to pay back, so those keep the
+/// LIST kernels. `PADDOCK_Q38FN_WAVE_MMA_MIN_ROWS` overrides (A/B sweeps).
+const WAVE_GRP_MIN_ROWS: usize = 256;
+pub(crate) fn moe_wave_grp_min_rows() -> usize {
+    use std::sync::OnceLock;
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q38FN_WAVE_MMA_MIN_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(WAVE_GRP_MIN_ROWS)
+    })
 }
 
 /// `PADDOCK_Q38FN_MOE_DOWN_MMA=0|off` keeps the routed down on the register
