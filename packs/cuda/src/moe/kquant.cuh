@@ -1800,6 +1800,7 @@ __global__ void pd_moe_part_fold_wave_kernel(const float* __restrict__ part,
     const uint32_t i_hi = min(*n_rows, batch);
     for (uint32_t i = blockIdx.y; i < i_hi; i += gridDim.y) {
         const size_t b = rows_list[i];
+        if (b >= batch) continue;
         float v = 0.0f;
         for (uint32_t s = 0; s < n_active; ++s)
             if (idx[b * n_active + s] < n_slots) v += part[(b * n_active + s) * ocols + c];
@@ -1814,7 +1815,7 @@ int pd_moe_part_fold_wave(const void* part, const void* idx, const void* rows,
                           void* stream) {
     if (ocols == 0 || n_active == 0 || batch == 0) return 0;
     if (part == nullptr || idx == nullptr || rows == nullptr || n_rows == nullptr ||
-        n_slots == 0 || o0 >= embd || ocols > embd - o0)
+        out == nullptr || n_slots == 0 || o0 >= embd || ocols > embd - o0)
         return cudaErrorInvalidValue;
     dim3 grid((ocols + 255u) / 256u, batch < 65535u ? batch : 65535u);
     pd_moe_part_fold_wave_kernel<<<grid, 256u, 0, (cudaStream_t)stream>>>(

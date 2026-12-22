@@ -2312,8 +2312,9 @@ __global__ void pd_mxfp4_repack_kernel(const unsigned char* __restrict__ src,
 //   block_expert[max_blocks]   : expert id per BM-block (PD_MOE_PAD = unused block)
 // The body runs in any block size over `ash` (3 * n_expert u32 of shared
 // memory); the W16 class's fused router (moe/nvf4_w16.cuh) runs it in its
-// last CTA. Ids >= n_expert are skipped: an expert-cache wave's routing
-// marks its absent pairs PD_MOE_CACHE_NONE (moe/offload.cuh).
+// last CTA. PD_MOE_PAD ids are skipped: an expert-cache wave's routing marks
+// its absent pairs PD_MOE_CACHE_NONE, the same value (moe/offload.cuh). Any
+// other id past n_expert is not masked.
 __device__ __forceinline__ void pd_moe_align_body(
     const unsigned int* __restrict__ idx, unsigned int* __restrict__ sorted_row,
     unsigned int* __restrict__ sorted_slot, unsigned int* __restrict__ block_expert,
@@ -2341,7 +2342,7 @@ __device__ __forceinline__ void pd_moe_align_body(
     __syncthreads();
     for (uint32_t p = tid; p < npairs; p += nth) {
         const unsigned int e = idx[p];
-        if (e < n_expert) atomicAdd(&count[e], 1u);
+        if (e != PD_MOE_PAD) atomicAdd(&count[e], 1u);
     }
     __syncthreads();
 
@@ -2383,7 +2384,7 @@ __device__ __forceinline__ void pd_moe_align_body(
     __syncthreads();
     for (uint32_t p = tid; p < npairs; p += nth) {
         unsigned int e = idx[p];
-        if (e >= n_expert) continue;
+        if (e == PD_MOE_PAD) continue;
         unsigned int pos = boff[e] * bm + atomicAdd(&fill[e], 1u);
         sorted_row[pos] = p / n_active;
         sorted_slot[pos] = p % n_active;
