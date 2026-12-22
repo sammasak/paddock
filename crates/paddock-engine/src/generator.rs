@@ -22,12 +22,9 @@ pub trait Generator: Send {
     }
 
     /// Enable batched decode over up to `max_batch` concurrent sequences, each
-    /// pinned to a KV slot (batch row). `Ok(c)` is a built batch lane at width
-    /// `c` (a backend may narrow below `max_batch`, down to 1), and the engine
-    /// serves it through the batched loop at any width; a backend that cannot
-    /// batch returns an error, and the engine runs the serial loop only when
-    /// every width failed. The default `Ok(1)` therefore suits only a backend
-    /// whose batched entry points work at width 1.
+    /// pinned to a KV slot (batch row). Returns the capacity actually enabled;
+    /// the default `Ok(1)` means this backend can't batch and the engine falls
+    /// back to the serial loop.
     fn enable_batch(&mut self, _max_batch: usize) -> Result<usize, GenError> {
         Ok(1)
     }
@@ -71,8 +68,7 @@ pub trait Generator: Send {
 
     /// One batched decode step: `tokens[i]` at `positions[i]` drives KV slot i.
     /// Returns [rows, vocab] logits (row i = slot i's next-token logits). Only
-    /// valid after `enable_batch` returned `Ok` (a lane of any width, 1
-    /// included).
+    /// valid after `enable_batch` returned > 1.
     fn forward_batch(&mut self, _tokens: &[u32], _positions: &[u32]) -> Result<Vec<f32>, GenError> {
         Err(GenError::Backend("batched decode not supported".into()))
     }
@@ -867,6 +863,15 @@ pub trait Generator: Send {
     /// drains its own demotes (found live on the first granite probe).
     fn tier_pump(&mut self) {}
 
+    /// Idle upkeep: called on every idle scheduler wake (about every 250 ms
+    /// with nothing in flight) with the time since the scheduler went quiet.
+    /// For devices that lose state while idle and charge the next request
+    /// for it - Metal: Apple silicon parks a quiet GPU, and the first pass
+    /// after a pause stalls (+0.4 s TTFT on a 76-token Qwen4 prompt after
+    /// 3 s idle). The backend bounds its own cadence and window. Default
+    /// no-op.
+    fn idle_upkeep(&mut self, _quiet: std::time::Duration) {}
+
     /// KV-tier shutdown: copy what only the GPU still holds into the tier
     /// and write it to disk, before the device is dropped (`PoolTier::
     /// flush_live`). Called once as the scheduler leaves; default no-op.
@@ -1100,6 +1105,15 @@ pub trait Generator: Send {
         &mut self,
     ) -> Result<(Option<Vec<u32>>, Vec<(usize, FinishSample, usize)>), GenError> {
         Err(GenError::Backend("no mixed spec round in flight".into()))
+    }
+
+    /// The mixed spec round's decode rows are the backend's own verify
+    /// round, stop masks and all (`set_stop_masks` before it, the pressure
+    /// after), so a row inside an open reasoning block may ride it. Default
+    /// false: a mixed round that dropped the masks would let a masked stop
+    /// through, so those rows take the plain mixed tick there.
+    fn mixed_spec_stop_masks(&self) -> bool {
+        false
     }
 
     /// True unified prefill+decode tick: decode rows + one queued prompt fused

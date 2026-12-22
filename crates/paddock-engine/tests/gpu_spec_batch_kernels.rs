@@ -664,7 +664,7 @@ fn runs_slots_walk_matches_per_row_slots_gn() {
     let beta: Vec<f32> = det(rows * h, 25).iter().map(|x| x + 0.5).collect();
     let z = det(rows * hd, 26);
     let w: Vec<f32> = det(d, 27).iter().map(|x| 1.0 + x).collect();
-    let states0 = det(n_slots * h * d * d, 28);
+    let states0 = common::state_plane(&det(n_slots * h * d * d, 28));
 
     let dq = exec.to_device(&q).expect("q");
     let dk = exec.to_device(&k).expect("k");
@@ -787,6 +787,175 @@ fn runs_slots_walk_matches_per_row_slots_gn() {
             (0, 0),
             "runs walk vs per-row slots{} (norm {with_norm}): {do_} output / {ds} state elements differ",
             if with_norm { "_gn" } else { "" }
+        );
+
+        // slot 1080, the held walk: the same rows, the arena untouched
+        let mut st_hold = exec.to_device(&states0).expect("states");
+        let mut out_hold = exec.alloc(rows * hd).expect("out");
+        let held = exec
+            .gated_delta_recurrent_runs_slots_hold(
+                &dq,
+                &dk,
+                &dv,
+                &dg,
+                &db,
+                &mut st_hold,
+                &mut out_hold,
+                &d_off,
+                &d_len,
+                &d_slot,
+                gn,
+                run_len.len(),
+                h,
+                d,
+            )
+            .expect("held walk");
+        if !held {
+            common::missing("pack has no gated_delta_recurrent_runs_slots_hold (slot 1080)");
+            continue;
+        }
+        assert!(
+            exec.runs_slots_hold_ok(with_norm, h, d),
+            "probe declined a walk that ran"
+        );
+        let oh = exec.to_host(&out_hold).unwrap();
+        let sh = exec.to_host(&st_hold).unwrap();
+        for row in 0..rows {
+            let (a, b) = (&oh[row * hd..(row + 1) * hd], &ow[row * hd..(row + 1) * hd]);
+            let n = bits(a, b);
+            if n > 0 {
+                let m = a
+                    .iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                eprintln!(
+                    "held walk (norm {with_norm}): row {row}: {n} elements off, max |d| {m:e}"
+                );
+            }
+        }
+        let (dh, dsh) = (
+            bits(&oh[..rows * hd], &ow[..rows * hd]),
+            bits(&sh, &states0),
+        );
+        assert_eq!(
+            (dh, dsh),
+            (0, 0),
+            "held walk (norm {with_norm}): {dh} output elements off the store walk's, \
+             {dsh} state elements moved"
+        );
+        eprintln!("slot 1080 (norm {with_norm}): rows bit-identical to slot 599's, state held");
+
+        // slot 1087, the commit folded into the walk: each run's first
+        // `carry[r]` rows replayed as the previous round's kept rows, the rest
+        // walked held - the state must be the store form's after the carried
+        // rows and the walked rows the held walk's from there
+        if !exec.runs_slots_carry_ok(h, d) {
+            common::missing("pack has no gated_delta_recurrent_runs_slots_hold_carry (slot 1087)");
+            continue;
+        }
+        let carry: Vec<u32> = vec![1, 2, 0];
+        let walk_off: Vec<u32> = run_off.iter().zip(&carry).map(|(o, c)| o + c).collect();
+        let walk_len: Vec<u32> = run_len.iter().zip(&carry).map(|(l, c)| l - c).collect();
+        let (dc_len, dw_off, dw_len) = (
+            exec.to_device_u32(&carry).unwrap(),
+            exec.to_device_u32(&walk_off).unwrap(),
+            exec.to_device_u32(&walk_len).unwrap(),
+        );
+        // reference: the store form over the carried rows, then the held walk
+        let mut st_c = exec.to_device(&states0).expect("states");
+        let mut scratch = exec.alloc(rows * hd).expect("out");
+        exec.gated_delta_recurrent_runs_slots(
+            &dq,
+            &dk,
+            &dv,
+            &dg,
+            &db,
+            &mut st_c,
+            &mut scratch,
+            &d_off,
+            &dc_len,
+            &d_slot,
+            None,
+            run_len.len(),
+            h,
+            d,
+        )
+        .expect("store form over the carried rows");
+        let mut out_c = exec.alloc(rows * hd).expect("out");
+        exec.gated_delta_recurrent_runs_slots_hold(
+            &dq,
+            &dk,
+            &dv,
+            &dg,
+            &db,
+            &mut st_c,
+            &mut out_c,
+            &dw_off,
+            &dw_len,
+            &d_slot,
+            gn,
+            run_len.len(),
+            h,
+            d,
+        )
+        .expect("held walk after them");
+        let mut st_f = exec.to_device(&states0).expect("states");
+        let mut out_f = exec.alloc(rows * hd).expect("out");
+        let folded = exec
+            .gated_delta_recurrent_runs_slots_hold_carry(
+                [&dq, &dk, &dv, &dg, &db],
+                [&dq, &dk, &dv, &dg, &db],
+                &mut st_f,
+                &mut out_f,
+                (&dw_off, &dw_len, &d_slot),
+                &d_off,
+                &dc_len,
+                gn,
+                run_len.len(),
+                h,
+                d,
+            )
+            .expect("folded walk");
+        assert!(folded, "probe accepted a walk the launch declined");
+        let (of, oc) = (exec.to_host(&out_f).unwrap(), exec.to_host(&out_c).unwrap());
+        let mut off_rows = 0usize;
+        for (&o, &l) in walk_off.iter().zip(&walk_len) {
+            let span = o as usize * hd..(o + l) as usize * hd;
+            off_rows += bits(&of[span.clone()], &oc[span]);
+        }
+        let ds_f = bits(&exec.to_host(&st_f).unwrap(), &exec.to_host(&st_c).unwrap());
+        assert_eq!(
+            (off_rows, ds_f),
+            (0, 0),
+            "folded walk (norm {with_norm}): {off_rows} walked output elements / {ds_f} state \
+             elements off the store-then-held pair"
+        );
+        // the settle: no rows of its own, every row carried - the store form's state
+        let zeros = exec.to_device_u32(&vec![0u32; run_len.len()]).unwrap();
+        let mut st_s = exec.to_device(&states0).expect("states");
+        exec.gated_delta_recurrent_runs_slots_hold_carry(
+            [&dq, &dk, &dv, &dg, &db],
+            [&dq, &dk, &dv, &dg, &db],
+            &mut st_s,
+            &mut scratch,
+            (&zeros, &zeros, &d_slot),
+            &d_off,
+            &d_len,
+            None,
+            run_len.len(),
+            h,
+            d,
+        )
+        .expect("settle");
+        let ds_s = bits(&exec.to_host(&st_s).unwrap(), &sw);
+        assert_eq!(
+            ds_s, 0,
+            "settle: {ds_s} state elements off the store form's"
+        );
+        eprintln!(
+            "slot 1087 (norm {with_norm}): folded rows and state bit-identical to the store form \
+             + held walk, the settle to the store form"
         );
     }
 }

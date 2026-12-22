@@ -145,6 +145,23 @@ static inline bool pd_smem_fits(const void* fn, uint32_t dyn) {
 // fatbin picks the most specific image (probed: sm_120a does not load on
 // 12.1 at all; sm_121a does, with its feature macro), so the bodies the
 // host elects are the bodies the device runs.
+// Host half of the e4m3 gates (PD_F8W8_OK and the like): is the RUNNING
+// device cc 8.9 or newer, where e4m3 converts and e4m3 x e4m3 mma.sync have
+// bodies? The table resolution NULLs those families below 8.9, but only in a
+// PD_BS_HOST pack; a single-arch Ampere pack exports them with empty bodies,
+// so their launchers decline (-1) through this too - an empty kernel is a
+// silent no-op, a decline is an error the engine sees.
+static inline bool pd_dev_cc89() {
+    static const bool v = [] {
+        int dev = 0, cma = 0, cmi = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&cma, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&cmi, cudaDevAttrComputeCapabilityMinor, dev);
+        return cma > 8 || (cma == 8 && cmi >= 9);
+    }();
+    return v;
+}
+
 static inline bool pd_dev_bs_sass() {
     static const bool v = [] {
         int dev = 0, cma = 0, cmi = 0;
@@ -4658,6 +4675,198 @@ struct KernelTableV1 {
     // 1014: a short conv's carried state at a cut inside a run (inkling2.cuh)
     int (*inkling2_conv_capture)(const void*, uint32_t, uint32_t, uint32_t, const void*,
                                  const void*, uint32_t, void*, uint32_t, void*);
+    // 1015: NVFP4 rounding in place, groups of 16 (attn/kolibri11.cuh)
+    int (*kolibri11_round_nvfp4)(void*, uint32_t, void*);
+    // 1016-1020: Kolibri 1.1's selection - routing queries, block summaries, the indexer's
+    // scores, the top-k select, the sparse attention (attn/kolibri11.cuh)
+    int (*kolibri11_q_route)(const void*, void*, uint32_t, uint32_t, void*);
+    int (*kolibri11_block_summary)(const void*, void*, const void*, const void*, const void*,
+                                   uint32_t, uint32_t, uint32_t, void*);
+    int (*kolibri11_index_scores)(const void*, const void*, uint32_t, const void*, const void*,
+                                  const void*, uint32_t, uint32_t, const void*, uint32_t, float,
+                                  void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*kolibri11_topk)(const void*, uint32_t, uint32_t, const void*, const void*, uint32_t,
+                          uint32_t, void*, uint32_t, uint32_t, void*);
+    int (*kolibri11_sparse_attn)(const void*, const void*, const void*, const void*, const void*,
+                                 const void*, uint32_t, uint32_t, const void*, uint32_t, uint32_t,
+                                 uint32_t, float, void*, void*, void*, uint32_t, uint32_t, void*);
+    // 1021-1023: the prompt passes' fast arms - one slot's mode 0 scores 8 rows a key tile,
+    // the 4-row key union and its attention (attn/kolibri11.cuh)
+    int (*kolibri11_index_scores_rows)(const void*, const void*, const void*, const void*,
+                                       const void*, uint32_t, uint32_t, float, void*, uint32_t,
+                                       uint32_t, uint32_t, void*);
+    int (*kolibri11_union)(const void*, const void*, const void*, uint32_t, const void*,
+                           uint32_t, uint32_t, void*, void*, void*, void*);
+    int (*kolibri11_union_attn)(const void*, const void*, const void*, uint32_t, const void*,
+                                const void*, const void*, uint32_t, uint32_t, float, uint32_t,
+                                void*, void*);
+    // faces lane (slots 1024-1032); the conv argument structs live in face/conv.cuh
+    int (*face_resize)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*, uint32_t,
+                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*face_warp)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, const void*,
+                     const void*, uint32_t, void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*face_similarity)(const void*, uint32_t, const void*, void*, uint32_t, void*);
+    int (*face_conv)(const struct PdFaceConv*, void*);
+    int (*face_dwconv)(const struct PdFaceConv*, void*);
+    int (*face_stem)(const struct PdFaceConv*, const struct PdFaceStem*, void*);
+    int (*face_retina_decode)(const void*, uint32_t, uint32_t, uint32_t, const void*, float,
+                              void*, uint32_t, void*, uint32_t, void*);
+    int (*face_nms)(const void*, uint32_t, const void*, void*, uint32_t, uint32_t, uint32_t,
+                    float, void*, void*, void*, uint32_t, void*);
+    int (*face_l2norm)(void*, uint32_t, uint32_t, void*);
+    int (*face_quality)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, const void*, uint32_t,
+                        void*, uint32_t, void*);
+    int (*video_nv12_rgb)(const void*, const void*, uint32_t, uint32_t, uint32_t,
+                          const struct PdVideoColor*, void*, uint32_t, uint32_t, void*);
+    int (*face_se_gate)(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t,
+                        uint32_t, void*);
+    int (*face_maxpool)(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                        uint32_t, uint32_t, void*);
+    int (*face_resize_at)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*, uint32_t,
+                          uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*face_conv_groups)(const struct PdFaceConv*, uint32_t, void*);
+    int (*face_scale)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*face_pipnet)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*,
+                       uint32_t, float, void*, void*);
+    int (*face_upsample)(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                         const void*, const void*, uint32_t, uint32_t, void*);
+    int (*face_seg_argmax)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                           uint32_t, void*, void*);
+    int (*face_conv_xs)(const struct PdFaceConv*, uint32_t, uint32_t, void*);
+    int (*face_dwconv_xs)(const struct PdFaceConv*, uint32_t, void*);
+    int (*face_layout)(const struct PdFaceLayout*, void*);
+    int (*ctc_subset)(const float*, uint32_t, uint32_t, uint32_t, const uint32_t*, uint32_t, float*, void*);
+    int (*vision_attn_x_f32)(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
+                             uint32_t, float, void*);
+    int (*kv_append_nvf4_paged)(const void*, void*, const void*, const void*, const void*, uint32_t, uint32_t,
+                                uint32_t, uint32_t, void*);
+    int (*q4x_qsa_attn_nvf4_paged)(const void*, const void*, const void*, const void*, const void*, const void*,
+                                   uint32_t, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t,
+                                   uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+    int (*q8_0_moe_gate_up_xm)(const void*, const void*, const void*, const void*, const void*, const void*,
+                               const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
+                               uint32_t, uint32_t, void*);
+    int (*q8_0_moe_down_xm)(const void*, const void*, const void*, const void*, const void*, const void*, const void*,
+                            const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*conv_runs_silu)(void*, const void*, const void*, void*, const void*, const void*, const void*, uint32_t,
+                          uint32_t, uint32_t, void*);
+    int (*q8_0_moe_gate_up_pm)(const void*, const void*, const void*, const void*, const void*, const void*,
+                               const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*q8_0_moe_down_pm)(const void*, const void*, const void*, const void*, const void*, const void*, const void*,
+                            void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_qsa_attn_pair_paged)(const void*, const void*, const void*, const void*, const void*, const void*,
+                                   uint32_t, const void*, const void*, void*, uint32_t, uint32_t, uint32_t,
+                                   uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+    int (*f8g_quant)(const void*, void*, uint32_t, uint32_t, void*);
+    int (*f8g_moe_gate_up)(const void*, const void*, const void*, const void*, const void*, const void*,
+                           const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*f8g_moe_down)(const void*, const void*, const void*, const void*, const void*, const void*,
+                        const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*bf16_gemv_mrow_exact_f32)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_gdn_inpass)(const void*, const void*, const void*, const void*, const void*, void*, void*,
+                          void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                          uint32_t, void*);
+    int (*gated_delta_recurrent_seg_gp)(const void*, const void*, const void*, const void*, void*, void*,
+                                        uint32_t, uint32_t, uint32_t, void*);
+    // 1062-1072: the hc state passes over an f16 state (a prompt walk's), each
+    // its f32 slot's arguments; 1065 the embedding broadcast, 1066 h += x,
+    // 1072 the state widened into f32
+    int (*q4x_group_norm_1p_h16)(const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t,
+                                 float, void*);
+    int (*q4x_hc_inject_rn_h16)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                                uint32_t, uint32_t, void*);
+    int (*q4x_hc_combine_h16)(void*, const void*, const void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_hc_bcast_h16)(const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_hc_add_h16)(void*, const void*, uint64_t, void*);
+    int (*q4x_combine_norm_h16)(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                                uint32_t, float, void*, void*);
+    int (*q4x_combine_norm_q8mmq_h16)(void*, const void*, const void*, const void*, void*, void*, void*,
+                                      uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+    int (*q4x_combine_norm_q8mmq_ns_h16)(void*, const void*, const void*, const void*, void*, void*,
+                                         uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+    int (*q4x_combine_norm_q8mmq_nsi_h16)(void*, const void*, const void*, const void*, void*, void*,
+                                          const void*, void*, void*, uint32_t, uint32_t, uint32_t, float,
+                                          uint32_t, void*);
+    int (*q8_0_gemm_mmq_pipe_hcmix_rn_h16)(const void*, const void*, const void*, const void*,
+                                           const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_hc_widen_h16)(const void*, void*, uint64_t, void*);
+    // 1073 q8_0_moe_down_pm with f16 partials; 1074 the MoE tail over them
+    // (slot combine + the shared expert's gated add, one pass)
+    int (*q8_0_moe_down_pm_h16)(const void*, const void*, const void*, const void*, const void*, const void*, const void*,
+                            void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*moe_slot_combine_gated_h16)(const void*, const void*, const void*, uint32_t, void*, uint32_t,
+                                      uint32_t, uint32_t, void*);
+    // 1075 the GDN gated norm into the out projection's mmq rows; 1076 the
+    // attention output's sigmoid gate into the o projection's
+    int (*q4x_gdn_gated_norm_q8mmq)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                                    uint32_t, float, void*);
+    int (*q4x_mul_sigmoid_q8mmq)(const void*, const void*, void*, uint32_t, uint32_t, void*);
+    // 1077 slot 1060 over a runs walk; 1078 slot 1061 over a runs walk with
+    // in-walk checkpoint stores
+    int (*q4x_gdn_inpass_runs)(const void*, const void*, const void*, const void*, const void*,
+                               const void*, uint32_t, const void*, const void*, void*, void*, void*,
+                               void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                               uint32_t, void*);
+    int (*gated_delta_recurrent_seg_gp_runs)(const void*, const void*, const void*, const void*,
+                                             void*, void*, const void*, const void*, const void*,
+                                             uint32_t, uint32_t, uint32_t, const void*,
+                                             const void*, void*, uint64_t, uint64_t, void*);
+    // 1079 the wide dp4a GEMM's per-row arithmetic for 1..8 rows
+    int (*q8_0_gemv_dp4a_rows)(const void*, const void*, const void*, const void*, void*, uint32_t,
+                               uint32_t, uint32_t, void*);
+    // 1080 slot 599's walk with the state held in registers (never stored)
+    int (*gated_delta_recurrent_runs_slots_hold)(const void*, const void*, const void*,
+                                                 const void*, const void*, void*, void*,
+                                                 const void*, const void*, const void*,
+                                                 const void*, const void*, float, uint32_t,
+                                                 uint32_t, uint32_t, void*);
+    // 1081 the int8 decode class's split-K form for narrow planes, an optional
+    // second plane of the same K in the same launch
+    int (*q8_0_gemv_dp4a_sk)(const void*, const void*, const void*, const void*, const void*,
+                             const void*, void*, void*, void*, void*, uint32_t, uint32_t,
+                             uint32_t, uint32_t, uint32_t, void*);
+    // 1082 the Q8_0 pipe GEMM over a joint [a | b] per-pair projection, landing split
+    int (*q8_0_gemm_mmq_pipe_2seg)(const void*, const void*, const void*, void*, void*, uint32_t,
+                                   uint32_t, uint32_t, uint32_t, void*);
+    // 1083 slot 1071 that also lands the output's mmq rows (the block input quantized)
+    int (*q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq)(const void*, const void*, const void*, const void*,
+                                               const void*, void*, void*, uint32_t, uint32_t,
+                                               uint32_t, void*);
+    // 1084 slot 631 with the SwiGLU output quantized against calibrated per-expert globals
+    int (*nvf4_moe_gu_swiglu_bs_gs)(const void*, const void*, const void*, const void*,
+                                    const void*, const void*, const void*, const void*,
+                                    const void*, const void*, void*, void*, uint32_t, uint32_t,
+                                    uint32_t, const void*, void*);
+    // 1085 relu^2 up of the prefill tile over sorted 64-token blocks (tiled or row-major planes)
+    int (*nvf4_pf_moe_r2)(const void*, const void*, const void*, const void*, const void*,
+                          const void*, const void*, uint32_t, void*, uint32_t, uint32_t,
+                          uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1086 slot 923 with a partial stride, first slot, act column and optional weights
+    int (*nvf4_pf_moe_dn_np)(const void*, const void*, const void*, const void*, const void*,
+                             const void*, const void*, const void*, uint32_t, uint32_t, void*,
+                             uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                             uint32_t, void*);
+    // 1087 slot 1080's held walk with the previous round's commit folded in (carry rows first)
+    int (*gated_delta_recurrent_runs_slots_hold_carry)(
+        const void*, const void*, const void*, const void*, const void*, const void*,
+        const void*, const void*, const void*, const void*, void*, void*, const void*,
+        const void*, const void*, const void*, const void*, const void*, const void*, float,
+        uint32_t, uint32_t, uint32_t, void*);
+    // 1088 slot 694 on the streaming scorer, also writing each row's group maxima (16 blocks)
+    int (*q4x_qsa_logits_gmax_paged)(const void*, const void*, const void*, const void*,
+                                     const void*, uint32_t, void*, void*, uint32_t, uint32_t,
+                                     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1089 slot 665 reading the scores once, bounded by slot 1088's group maxima
+    int (*q4x_qsa_topk_gmax)(const void*, const void*, const void*, void*, void*, uint32_t,
+                             uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1090 matvec_f32_batch's arguments in one f32 association at every row count
+    // (256-wide K windows, ascending chains, ascending window sum); -1 off its shapes
+    int (*matvec_f32_kwin)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t,
+                           void*);
+    // 1091 bf16_gemm_mma in one association at every row count: unsplit tiles only,
+    // one row admitted (w, bias, x, y, in_dim, out_dim, batch, stream); -2 declines
+    int (*bf16_gemm_mma_inv)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                             uint32_t, void*);
 };
 
 } // extern "C"

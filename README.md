@@ -31,7 +31,7 @@ and the Studio in one window and our Metal backend running the models. It lives 
 
 ## macOS support (pre-release)
 
-macOS support is available in [v0.1.22](https://github.com/truespar/paddock/releases/tag/v0.1.22)
+macOS support is available in [v0.1.25](https://github.com/truespar/paddock/releases/tag/v0.1.25)
 for Apple Silicon running **macOS 26 or later**. The native app is pre-release;
 expect visual glitches and incomplete features. The native Swift app is under
 active development and is not yet feature-complete.
@@ -98,7 +98,9 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 
 **Text, vision and tool use**
 
-- **Qwen** - 3.5 9B, 3.6 27B, 3.6 35B-A3B, 3.8 27B, and 3.8 Flash Next
+- **Qwen** - 3.5 9B, 3.6 27B, 3.6 35B-A3B, 3.8 27B, 3.8 Flash Next, and 4
+  35B-A3B; Qwen 4 reads pictures, on NVIDIA GPUs (its official FP8 build on
+  Ada or newer) and on the Mac from its MLX 4-bit build
 - **Gemma 4** - 31B, 26B-A4B, and 12B; the 12B also takes speech, on NVIDIA
   GPUs for now
 - **DiffusionGemma** - 26B-A4B, which writes a whole block of text per step
@@ -112,7 +114,8 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 - **Nemotron 3.5 Super VL** - 120B-A12B; reads pictures and documents. About
   75 GB of weights, on a DGX Spark or a 96 GB RTX PRO Blackwell card; not yet
   on the B200
-- **Kolibri 1** (Aleph Alpha) - 78B with 3.5B active, German and English, text only
+- **Kolibri 1** and **1.1** (Aleph Alpha) - 78B and 75B, each with about 3.5B
+  active, German and English, text only; 1.1 on NVIDIA GPUs for now
 - **Flint** (Recursive) - 40B with 2.5B active, for coding agents; text only, on
   NVIDIA GPUs (Ada or newer)
 - **Ripple 65B Preview** (Ricursive) - 65B dense, for agentic coding, with its
@@ -140,6 +143,14 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 - **Kumo Tabular** (NVIDIA) - small, medium and large, each for classification
   and regression: give it labelled rows and it predicts the missing column of
   new ones, with no training; it powers the Studio's Tables page
+
+**Faces**
+
+- **Faces** (UniFace's commercially usable set) - finds and recognises faces
+  in pictures, a camera or RTSP streams, behind InsightFace Server's `/v1` API,
+  with liveness, quality, age and gender, head pose and gaze, landmarks and
+  face mesh as add-ons, and reads the machine-readable zone of a passport or
+  ID card; it powers the Studio's Faces page. NVIDIA GPUs for now
 
 **Masks and maps**
 
@@ -351,6 +362,37 @@ open .build/Paddock.app
 
 `apps/macos/README.md` has the toolchain it needs, the supported chips and what
 each check covers.
+
+### Nix
+
+On x86_64-linux the flake builds the manager with the Studio, the runner and the
+CUDA kernel pack as separate packages; none needs a GPU to build. aarch64-linux
+is not declared (untested). The Rust toolchain is `rust-toolchain.toml`'s stable
+channel as of the pinned rust-overlay, so it can trail the newest stable that
+rustup installs. A release links the pack statically into the runner; the flake
+ships it as a separate `.so`.
+
+```sh
+nix build .#paddock            # the manager (`paddock`) with the Studio built in; the default
+nix build .#paddock-runner     # the runner; no CUDA toolkit; runs its tests too
+nix build .#paddock-cuda-pack  # the kernel pack for sm_86, sm_100 and sm_120 (the release arch set), as a .so
+```
+
+The runner loads the pack at runtime:
+
+```sh
+./result/bin/paddock-runner --kernel-pack <pack>/lib/paddock/pd-cuda-sm86-sm100-sm120.so
+```
+
+where `<pack>` is the output path of `nix build .#paddock-cuda-pack` (the file
+name follows the arch list). The version comes from `Cargo.toml`. To build the
+pack for other GPUs, override `cudaArches` (`nix/cuda-pack.nix`), from the
+checkout:
+
+```sh
+nix build --impure --expr \
+  '((builtins.getFlake (toString ./.)).packages.x86_64-linux.paddock-cuda-pack.override { cudaArches = [ "120" ]; })'
+```
 
 ## Benchmarking
 
