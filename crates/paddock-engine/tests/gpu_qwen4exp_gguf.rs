@@ -960,13 +960,17 @@ fn gguf_slot_cache_wave_block_matches_pair() {
 /// groups at any width) at 320 and on both sides of the floor, 256 and 255,
 /// where the class must not switch. Both sides run the tensor-core gate/up
 /// on a k-quant pair (the tiled or grouped one on an i-quant pair) and the
-/// same down over the same expert bytes, and differ only in the order a
-/// row's experts are summed (wave order against slot order): rel L2 < 1e-5,
-/// the bound of the LIST block gate above. The cache's group-height counter
+/// same tiled or grouped down over the same expert bytes - the tested downs
+/// are k-quants, asserted, because a flat-32 down takes the expert-major
+/// kernel on the uncached lane only - and differ only in the order a row's
+/// experts are summed (wave order against slot order): rel L2 < 1e-5, the
+/// bound of the LIST block gate above. The cache's group-height counter
 /// proves the grouped arm ran at the group the walk elects, and
-/// `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give the LIST class back. Below the
-/// floor (255 tokens, not a prompt walk) the waves must stay on the LIST
-/// kernels, bit for bit.
+/// `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give the LIST class back (a dev
+/// switch: not checked under `hardened`). Below the floor (255 tokens, not a
+/// prompt walk) the waves stay on the LIST kernels, bit for bit, and match
+/// the uncached lane in that class (`PADDOCK_Q38FN_MOE_GRP=0`: the pair
+/// kernels) within the same bound.
 #[test]
 fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
     if !common::heavy() {
@@ -983,11 +987,29 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         common::missing("pack slot 1092 (moe_part_fold_wave) - rebuild packs/cuda");
         return;
     }
+    let layers = [0usize, 8, 32];
+    {
+        let map = MappedGguf::open(&path).expect("open gguf");
+        for li in layers {
+            let name = format!("blk.{li}.ffn_down_exps.weight");
+            let ty = map.tensor_info(&name).expect(&name).ggml_type;
+            assert!(
+                !matches!(
+                    ty,
+                    GgmlType::Iq4Nl | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0
+                ),
+                "layer {li}: a flat-32 down ({ty:?}) takes the expert-major down on the \
+                 uncached lane only, which this gate does not compare"
+            );
+        }
+    }
     let _lane = moe_lane();
     let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
-    let headroom = exec.vram_headroom().unwrap_or(0);
+    let headroom = exec
+        .vram_headroom()
+        .expect("vram headroom: the driver reported no memory info");
     let seated = m
         .enable_moe_cache(headroom.saturating_sub(512 << 20))
         .expect("seat expert cache");
@@ -1006,6 +1028,7 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         let den: f64 = y.iter().map(|p| (*p as f64).powi(2)).sum();
         (num.sqrt() / den.sqrt().max(1e-12)) as f32
     };
+    let kill_switch = !cfg!(feature = "hardened");
     for (n, inv) in [
         (4096usize, false),
         (320, false),
@@ -1035,57 +1058,77 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
             true => GpuExecutor::KQ_MOE_TILE_BM,
             false => GpuExecutor::kq_moe_group_for(n * k, n_expert),
         } as u64;
-        for li in [0usize, 8, 32] {
+        for li in layers {
+            let at = format!("n {n} inv {inv} layer {li}");
             let before = m.moe_wave_grouped_heights();
             let waves = m
                 .routed_experts_probe(li, &x, &idx, &topw, true, inv)
                 .expect("wave path");
             let ran = m.moe_wave_grouped_heights() - before;
-            let list = {
+            let list = kill_switch.then(|| {
                 let _off = EnvGuard::set(&[("PADDOCK_Q38FN_NO_WAVE_MMA", "1")]);
-                m.routed_experts_probe(li, &x, &idx, &topw, true, inv)
-                    .expect("wave LIST path")
-            };
-            assert_eq!(
-                m.moe_wave_grouped_heights() - before,
-                ran,
-                "n {n} inv {inv} layer {li}: the kill switch left the grouped arm on"
-            );
-            if !grouped_arm {
+                let list = m
+                    .routed_experts_probe(li, &x, &idx, &topw, true, inv)
+                    .expect("wave LIST path");
                 assert_eq!(
-                    ran, 0,
-                    "n {n} inv {inv} layer {li}: grouped arm below the floor"
+                    m.moe_wave_grouped_heights() - before,
+                    ran,
+                    "{at}: the kill switch left the grouped arm on"
                 );
-                let n_diff = waves.iter().zip(&list).filter(|(a, b)| a != b).count();
-                assert_eq!(
-                    n_diff, 0,
-                    "n {n} inv {inv} layer {li}: {n_diff} outputs differ from the LIST waves"
+                list
+            });
+            if !grouped_arm {
+                assert_eq!(ran, 0, "{at}: grouped arm below the floor");
+                if let Some(list) = &list {
+                    let n_diff = waves.iter().zip(list).filter(|(a, b)| a != b).count();
+                    assert_eq!(
+                        n_diff, 0,
+                        "{at}: {n_diff} outputs differ from the LIST waves"
+                    );
+                }
+                let pair = {
+                    let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
+                    m.routed_experts_probe(li, &x, &idx, &topw, false, inv)
+                        .expect("uncached pair lane")
+                };
+                let r = rel(&waves, &pair);
+                eprintln!("SLOT CACHE LIST waves, {at}: rel {r:.2e} vs the uncached pair lane");
+                assert!(
+                    pair.iter().all(|v| v.is_finite()) && pair.iter().any(|v| *v != 0.0),
+                    "{at}: the uncached pair lane gave no output"
+                );
+                assert!(
+                    r < 1e-5,
+                    "{at}: LIST waves vs the uncached pair lane rel {r:.2e}"
                 );
                 continue;
             }
             assert_eq!(
                 ran, bm,
-                "n {n} inv {inv} layer {li}: the grouped wave arm did not run at group {bm}"
+                "{at}: the grouped wave arm did not run at group {bm}"
             );
             let grouped = m
                 .routed_experts_probe(li, &x, &idx, &topw, false, inv)
                 .expect("uncached grouped lane");
             let r = rel(&waves, &grouped);
-            eprintln!(
-                "SLOT CACHE grouped waves, n {n} inv {inv} layer {li}: rel {r:.2e} (LIST waves {:.2e})",
-                rel(&list, &grouped)
-            );
+            eprintln!("SLOT CACHE grouped waves, {at}: rel {r:.2e}");
             assert!(
                 grouped.iter().all(|v| v.is_finite()) && grouped.iter().any(|v| *v != 0.0),
-                "n {n} inv {inv} layer {li}: the uncached grouped lane gave no output"
+                "{at}: the uncached grouped lane gave no output"
             );
-            assert!(
-                waves.iter().zip(&list).any(|(a, b)| a != b),
-                "n {n} inv {inv} layer {li}: the grouped wave arm gave the LIST path's bits"
-            );
+            if let Some(list) = &list {
+                eprintln!(
+                    "SLOT CACHE LIST waves, {at}: rel {:.2e} vs the uncached grouped lane",
+                    rel(list, &grouped)
+                );
+                assert!(
+                    waves.iter().zip(list).any(|(a, b)| a != b),
+                    "{at}: the grouped wave arm gave the LIST path's bits"
+                );
+            }
             assert!(
                 r < 1e-5,
-                "n {n} inv {inv} layer {li}: grouped waves vs the uncached grouped lane rel {r:.2e}"
+                "{at}: grouped waves vs the uncached grouped lane rel {r:.2e}"
             );
         }
     }
