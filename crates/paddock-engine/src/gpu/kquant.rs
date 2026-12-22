@@ -1963,6 +1963,10 @@ impl GpuExecutor {
             .kernels
             .moe_part_fold_wave
             .ok_or(GpuError::MissingOp("moe_part_fold_wave"))?;
+        debug_assert!(part.len() >= batch * n_active * ocols);
+        debug_assert!(idx.len() >= batch * n_active);
+        debug_assert!(rows.len() >= batch && !n_rows.is_empty());
+        debug_assert!(out.len() >= batch * embd);
         let (pp, _g1) = part.device_ptr(&self.stream);
         let (ip, _g2) = idx.device_ptr(&self.stream);
         let (rp, _g3) = rows.device_ptr(&self.stream);
