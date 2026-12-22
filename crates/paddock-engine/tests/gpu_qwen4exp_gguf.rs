@@ -941,6 +941,102 @@ fn gguf_slot_cache_wave_block_matches_pair() {
     }
 }
 
+/// The wave path's grouped arms against the uncached grouped lane, one MoE
+/// block at the serving walk's shape: 4096 tokens x top-k over a
+/// pseudo-random routing, 8 slots (32 waves). Both run the tensor-core gate/up
+/// on a k-quant pair (the register-tiled one on an i-quant pair) and the tiled
+/// down over the same expert bytes, the cached side over the slot copies;
+/// they differ only in the order a row's experts are summed (wave order
+/// against slot order): rel L2 < 1e-5, the bound of the LIST block gate
+/// above, on the 35B-A3B's three layer classes (IQ4_XS/Q5_K, Q4_K/Q5_K,
+/// Q5_K/Q6_K). `PADDOCK_Q38FN_NO_WAVE_MMA=1` must bring the LIST kernels back,
+/// a different class, so identical bits there mean the grouped arm never ran.
+#[test]
+fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(path) = common::model("QWEN38FN_GGUF", &[]) else {
+        common::missing("QWEN38FN_GGUF");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    if !exec.has_moe_part_fold_wave() {
+        common::missing("pack slot 1092 (moe_part_fold_wave) - rebuild packs/cuda");
+        return;
+    }
+    moe_lane();
+    let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
+    common::qwen4exp_exact_kv();
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
+    let headroom = exec.vram_headroom().unwrap_or(0);
+    let seated = m
+        .enable_moe_cache(headroom.saturating_sub(512 << 20))
+        .expect("seat expert cache");
+    assert!(seated > 0, "no layer seated a slot cache");
+    let c = m.config();
+    let (h, k, n_expert) = (c.hidden, c.n_active, c.n_expert);
+    let n = 4096;
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let x: Vec<f32> = (0..n * h)
+        .map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0)
+        .collect();
+    let mut idx = Vec::with_capacity(n * k);
+    for _ in 0..n {
+        let row = idx.len();
+        while idx.len() < row + k {
+            let e = (next() % n_expert as u64) as u32;
+            if !idx[row..].contains(&e) {
+                idx.push(e);
+            }
+        }
+    }
+    let topw: Vec<f32> = (0..n * k)
+        .map(|i| (1 + i % k) as f32 / (k * (k + 1) / 2) as f32)
+        .collect();
+    let rel = |x: &[f32], y: &[f32]| {
+        let num: f64 = x.iter().zip(y).map(|(p, q)| ((p - q) as f64).powi(2)).sum();
+        let den: f64 = y.iter().map(|p| (*p as f64).powi(2)).sum();
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    };
+    for li in [0usize, 8, 32] {
+        let grouped = m
+            .routed_experts_probe(li, &x, &idx, &topw, false)
+            .expect("uncached grouped lane");
+        let waves = m
+            .routed_experts_probe(li, &x, &idx, &topw, true)
+            .expect("wave grouped arm");
+        let list = {
+            let _off = EnvGuard::set(&[("PADDOCK_Q38FN_NO_WAVE_MMA", "1")]);
+            m.routed_experts_probe(li, &x, &idx, &topw, true)
+                .expect("wave LIST path")
+        };
+        let r = rel(&waves, &grouped);
+        let r_list = rel(&list, &grouped);
+        eprintln!("SLOT CACHE grouped waves, layer {li}: rel {r:.2e} (LIST waves {r_list:.2e})");
+        assert!(
+            grouped.iter().all(|v| v.is_finite()) && grouped.iter().any(|v| *v != 0.0),
+            "layer {li}: the uncached grouped lane gave no output"
+        );
+        assert!(
+            waves.iter().zip(&list).any(|(a, b)| a != b),
+            "layer {li}: the grouped wave arm gave the LIST path's bits - it did not run"
+        );
+        assert!(
+            r < 1e-5,
+            "layer {li}: grouped waves vs the uncached grouped lane rel {r:.2e}"
+        );
+    }
+}
+
 /// The expert slot cache (`[moe_offload] slot_cache`) against the uncached
 /// lane on the same file. Rows within the slots take the plain path, which
 /// fills the routed experts and runs the same pair kernels over the copies:

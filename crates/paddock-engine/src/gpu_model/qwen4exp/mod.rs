@@ -806,6 +806,13 @@ pub(crate) fn moe_mma_enabled() -> bool {
     })
 }
 
+/// `PADDOCK_Q38FN_NO_WAVE_MMA=1`: the expert-cache waves of a prompt-width
+/// MoE launch run the LIST pair kernels again instead of the grouped and
+/// tensor-core arms (A/B). Read per launch, so a test can switch it.
+pub(crate) fn moe_wave_grp_enabled() -> bool {
+    !paddock_models::dev_on!("PADDOCK_Q38FN_NO_WAVE_MMA")
+}
+
 /// `PADDOCK_Q38FN_MOE_DOWN_MMA=0|off` keeps the routed down on the register
 /// tile (slot 593, behind the unsort) when the tensor-core gate/up runs,
 /// instead of the expert-major tensor-core down over its sorted rows (slot

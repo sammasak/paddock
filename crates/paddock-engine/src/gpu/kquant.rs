@@ -1935,6 +1935,55 @@ impl GpuExecutor {
         })
     }
 
+    /// True when the pack carries [`Self::moe_part_fold_wave`] (slot 1092).
+    pub fn has_moe_part_fold_wave(&self) -> bool {
+        self.kernels.moe_part_fold_wave.is_some()
+    }
+
+    /// [`Self::moe_part_fold_at`] for one expert-cache wave (slot 1092):
+    /// ACCUMULATES into `out` over the wave's token list (`rows` / device
+    /// count `n_rows`), each token's slots that `idx` (the wave's routing)
+    /// does not mark absent, in ascending order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_part_fold_wave(
+        &self,
+        part: &CudaSlice<f32>,
+        idx: &CudaSlice<u32>,
+        rows: &CudaSlice<u32>,
+        n_rows: &CudaSlice<u32>,
+        out: &mut CudaSlice<f32>,
+        embd: usize,
+        o0: usize,
+        ocols: usize,
+        n_active: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .moe_part_fold_wave
+            .ok_or(GpuError::MissingOp("moe_part_fold_wave"))?;
+        let (pp, _g1) = part.device_ptr(&self.stream);
+        let (ip, _g2) = idx.device_ptr(&self.stream);
+        let (rp, _g3) = rows.device_ptr(&self.stream);
+        let (np, _g4) = n_rows.device_ptr(&self.stream);
+        let (op, _g5) = out.device_ptr_mut(&self.stream);
+        // SAFETY: pack ABI v1 contract (slot 1092); the lists are the wave
+        // mask's device outputs, sized at the cache's creation
+        check(unsafe {
+            f(
+                pp as *const _,
+                ip as *const _,
+                rp as *const _,
+                np as *const _,
+                op as *mut _,
+                embd as u32,
+                o0 as u32,
+                ocols as u32,
+                n_active as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// True when the pack carries the column-tiled routed down (slot 587).
     pub fn has_kquant_moe_down_cols(&self) -> bool {
         self.kernels.kquant_moe_down_cols.is_some()

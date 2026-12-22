@@ -1781,6 +1781,45 @@ int pd_kquant_moe_down_list(const void* down_data, const void* down_scales,
     return pd_launch_status();
 }
 
+// slot 1092: pd_moe_part_fold_at for one wave of the expert-major prefill, after
+// a grouped down over the wave's CSR (moe_align over its slot routing):
+// ACCUMULATES into `out` over the tokens in rows/n_rows, each token's
+// in-wave slots (idx != PD_MOE_PAD) in ascending order - the other slots'
+// partials belong to another wave or are stale. One writer per (token,
+// column) per wave and the waves in sequence: slot 584's class.
+__global__ void pd_moe_part_fold_wave_kernel(const float* __restrict__ part,
+                                             const unsigned int* __restrict__ idx,
+                                             const unsigned int* __restrict__ rows_list,
+                                             const unsigned int* __restrict__ n_rows,
+                                             float* __restrict__ out, uint32_t embd,
+                                             uint32_t o0, uint32_t ocols, uint32_t n_active) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ocols) return;
+    const uint32_t i_hi = *n_rows;
+    for (uint32_t i = blockIdx.y; i < i_hi; i += gridDim.y) {
+        const size_t b = rows_list[i];
+        float v = 0.0f;
+        for (uint32_t s = 0; s < n_active; ++s)
+            if (idx[b * n_active + s] != PD_MOE_PAD) v += part[(b * n_active + s) * ocols + c];
+        out[b * embd + o0 + c] += v;
+    }
+}
+
+PD_EXPORT
+int pd_moe_part_fold_wave(const void* part, const void* idx, const void* rows,
+                          const void* n_rows, void* out, uint32_t embd, uint32_t o0,
+                          uint32_t ocols, uint32_t n_active, void* stream) {
+    if (ocols == 0 || n_active == 0) return 0;
+    if (part == nullptr || idx == nullptr || rows == nullptr || n_rows == nullptr ||
+        o0 + ocols > embd)
+        return cudaErrorInvalidValue;
+    dim3 grid((ocols + 255u) / 256u, PD_KQ_MOE_LIST_R);
+    pd_moe_part_fold_wave_kernel<<<grid, 256u, 0, (cudaStream_t)stream>>>(
+        (const float*)part, (const unsigned int*)idx, (const unsigned int*)rows,
+        (const unsigned int*)n_rows, (float*)out, embd, o0, ocols, n_active);
+    return pd_launch_status();
+}
+
 // ---- sorted k-quant MoE mma (the prefill/serving class) ---------------------
 // The ks v2 machinery (quant/kquant_w4a8.cuh's pd_kquant_mma_ks_kernel: ST-deep
 // cp.async ring holding RAW compressed strips + 24 B scale records, nibbles

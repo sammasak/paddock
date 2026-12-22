@@ -130,7 +130,7 @@ pub(super) fn kq_moe_routed(
         && rows <= cc.max_rows
         && e.has_moe_wave()
     {
-        return kq_moe_routed_waves(e, c, cc, sc, n);
+        return kq_moe_routed_waves(e, c, cc, sc, n, inv);
     }
     let cache = cache.filter(|cc| rows <= cc.slots && rows <= cc.max_rows);
     if let Some(cc) = cache {
@@ -485,18 +485,32 @@ pub(super) fn kq_moe_routed(
 /// has one writer per wave and the waves run in sequence, so the result is
 /// deterministic. Waves are a fixed count so the launch sequence is
 /// capture-stable; an empty wave resolves nothing, its lists are empty and
-/// its LIST launches return at the count.
+/// its LIST launches return at the count. At the widths `kq_moe_routed`
+/// groups (`rows > n_expert`, or a prompt walk) a wave runs its grouped arms
+/// instead ([`kq_moe_wave_grouped`]).
 fn kq_moe_routed_waves(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
     cc: &ExpertCache,
     sc: &mut Scratch,
     n: usize,
+    inv: bool,
 ) -> Result<(), GpuModelError> {
     let (h, k, ff) = (c.hidden, c.n_active, c.moe_ff);
     let rows = n * k;
     let needs = crate::gpu::kq_needs_sums;
     let (g, u, d) = (&cc.gate, &cc.up, &cc.down);
+    let grp = ((rows > c.n_expert || inv)
+        && super::super::moe_wave_grp_enabled()
+        && super::super::moe_grp_enabled()
+        && e.has_kquant_moe_grp()
+        && e.has_moe_align_bm()
+        && e.has_kquant_moe_down_grp()
+        && e.has_moe_part_fold_wave())
+    .then(|| match inv {
+        true => GpuExecutor::KQ_MOE_TILE_BM,
+        false => GpuExecutor::kq_moe_group_for(rows, c.n_expert),
+    });
     e.moe_wave_plan(cc, &sc.d_idx, rows)?;
     // block input -> int8 per 32, once for every wave
     e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;
@@ -506,12 +520,16 @@ fn kq_moe_routed_waves(
     for w in 0..cc.n_waves {
         // gate/up's activation sums share `d_ssums` with down's, which the
         // previous wave left there: compute them again for this wave
-        if ng {
+        if ng && (grp.is_none() || w == 0 || nd) {
             e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
         }
         e.moe_wave_resolve(cc, w)?;
         e.moe_cache_fill(cc, cc.slots)?;
         e.moe_wave_mask(cc, &sc.d_idx, rows, k, w)?;
+        if let Some(bm) = grp {
+            kq_moe_wave_grouped(e, c, cc, sc, n, bm, ng, nd)?;
+            continue;
+        }
         let idx = cc.idx_wave();
         let (pairs, n_pairs, rws, n_rws) = cc.wave_lists();
         e.kquant_moe_gate_up_list(
@@ -545,6 +563,188 @@ fn kq_moe_routed_waves(
             rws,
             n_rws,
         )?;
+    }
+    Ok(())
+}
+
+/// One wave of [`kq_moe_routed_waves`] on the grouped arms of
+/// `kq_moe_routed`: the wave's routing holds slot ids (absent pairs
+/// `MOE_CACHE_NONE`, which moe_align skips), so the CSRs are built over the
+/// cache's `slots` experts and the kernels read the slot planes as a
+/// `slots`-expert seat. The tensor-core gate/up where the pair takes it, else
+/// the register-tiled or grouped pair; the tiled or grouped down, whose
+/// partials fold into `d_mix` over the wave's tokens. Per (pair, column) the
+/// arithmetic of the uncached grouped lane over the same expert bytes; a
+/// row's experts are summed in wave order, the class the LIST waves carry.
+#[allow(clippy::too_many_arguments)]
+fn kq_moe_wave_grouped(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    cc: &ExpertCache,
+    sc: &mut Scratch,
+    n: usize,
+    bm: usize,
+    ng: bool,
+    nd: bool,
+) -> Result<(), GpuModelError> {
+    let (h, k, ff) = (c.hidden, c.n_active, c.moe_ff);
+    let rows = n * k;
+    let (g, u, d) = (&cc.gate, &cc.up, &cc.down);
+    let idx = cc.idx_wave();
+    let (_, _, rws, n_rws) = cc.wave_lists();
+    let blocks = grp_align_blocks(rows, cc.slots, bm);
+    if blocks * bm > sc.d_msrow.len() || blocks > sc.d_mbexp.len() {
+        return Err(GpuModelError::Unsupported(format!(
+            "moe wave align: {rows} pairs at group {bm} need {} sorted entries and {blocks} \
+             blocks; the scratch holds {} and {}",
+            blocks * bm,
+            sc.d_msrow.len(),
+            sc.d_mbexp.len()
+        )));
+    }
+    e.moe_align_bm(
+        idx,
+        &mut sc.d_msrow,
+        &mut sc.d_msslot,
+        &mut sc.d_mbexp,
+        n,
+        k,
+        cc.slots,
+        bm,
+        blocks,
+    )?;
+    let mma = super::super::moe_mma_enabled()
+        && g.ty == u.ty
+        && !crate::gpu::kq_is_iq(g.ty)
+        && h.is_multiple_of(256)
+        && ff.is_multiple_of(32)
+        && e.has_kquant_moe_mma()
+        && e.has_moe_q8_rows_unsort()
+        && e.kernels().is_ok_and(|kt| kt.moe_align.is_some());
+    if mma {
+        let mb = grp_align_blocks(rows, cc.slots, 32);
+        e.moe_align(
+            idx,
+            &mut sc.d_srow32,
+            &mut sc.d_sslot32,
+            &mut sc.d_bexp32,
+            n,
+            k,
+            cc.slots,
+            mb,
+        )?;
+        e.kquant_moe_gate_up_mma(
+            g,
+            u,
+            &sc.d_srow32,
+            &sc.d_bexp32,
+            &sc.d_xq,
+            &sc.d_xs,
+            ng.then_some(&sc.d_ssums),
+            &mut sc.d_sfq,
+            &mut sc.d_sfs,
+            mb,
+        )?;
+        e.moe_q8_rows_unsort(
+            &sc.d_sfq,
+            &sc.d_sfs,
+            &sc.d_srow32,
+            &sc.d_sslot32,
+            &sc.d_bexp32,
+            &mut sc.d_fq,
+            &mut sc.d_fs,
+            ff,
+            k,
+            mb,
+        )?;
+    } else {
+        if bm == GpuExecutor::KQ_MOE_TILE_BM
+            && h.is_multiple_of(128)
+            && super::super::moe_tile_enabled()
+            && e.has_kquant_moe_gate_up_tile()
+        {
+            e.kquant_moe_gate_up_tile(
+                g,
+                u,
+                &sc.d_msrow,
+                &sc.d_msslot,
+                &sc.d_mbexp,
+                &sc.d_xq,
+                &sc.d_xs,
+                ng.then_some(&sc.d_ssums),
+                &mut sc.d_act,
+                k,
+                n,
+                blocks,
+            )?;
+        } else {
+            e.kquant_moe_gate_up_grp(
+                g,
+                u,
+                &sc.d_msrow,
+                &sc.d_msslot,
+                &sc.d_mbexp,
+                &sc.d_xq,
+                &sc.d_xs,
+                ng.then_some(&sc.d_ssums),
+                &mut sc.d_act,
+                k,
+                n,
+                blocks,
+                bm,
+            )?;
+        }
+        // the act rows of absent pairs hold stale values; the down skips them
+        e.quantize_q8(&sc.d_act, &mut sc.d_fq, &mut sc.d_fs, rows * ff)?;
+    }
+    if nd {
+        e.q8_sums_strided(&sc.d_fq, &mut sc.d_ssums, ff, rows)?;
+    }
+    let tile = bm == GpuExecutor::KQ_MOE_TILE_BM
+        && ff.is_multiple_of(128)
+        && super::super::moe_tile_enabled()
+        && e.has_kquant_moe_down_tile();
+    let mut o0 = 0;
+    while o0 < h {
+        let ocols = (h - o0).min(MOE_DOWN_CHUNK);
+        if tile {
+            e.kquant_moe_down_tile(
+                d,
+                &sc.d_msrow,
+                &sc.d_msslot,
+                &sc.d_mbexp,
+                &sc.d_topw,
+                &sc.d_fq,
+                &sc.d_fs,
+                nd.then_some(&sc.d_ssums),
+                &mut sc.d_dpart,
+                o0,
+                ocols,
+                k,
+                n,
+                blocks,
+            )?;
+        } else {
+            e.kquant_moe_down_grp(
+                d,
+                &sc.d_msrow,
+                &sc.d_msslot,
+                &sc.d_mbexp,
+                &sc.d_topw,
+                &sc.d_fq,
+                &sc.d_fs,
+                nd.then_some(&sc.d_ssums),
+                &mut sc.d_dpart,
+                o0,
+                ocols,
+                k,
+                n,
+                blocks,
+                bm,
+            )?;
+        }
+        e.moe_part_fold_wave(&sc.d_dpart, idx, rws, n_rws, &mut sc.d_mix, h, o0, ocols, k)?;
+        o0 += ocols;
     }
     Ok(())
 }

@@ -10548,6 +10548,12 @@ pub struct KernelTableV1 {
     /// depend on the rows beside it (a packed prompt walk's bf16 planes).
     /// -2 = declined (in_dim % 16).
     pub bf16_gemm_mma_inv: Option<Bf16GemmF32Fn>,
+    /// Slot 1092: `pd_moe_part_fold_wave` - [`Self::moe_part_fold_at`] for
+    /// one wave of the expert-major prefill (part, idx, rows, n_rows, out,
+    /// embd, o0, ocols, n_active, stream): ACCUMULATES into out over the
+    /// wave's device-counted token list, each token's in-wave slots (idx not
+    /// absent) in ascending order.
+    pub moe_part_fold_wave: Option<MoePartFoldWaveFn>,
 }
 
 type CVoid = core::ffi::c_void;
@@ -14812,6 +14818,20 @@ pub type MoePartFoldAtFn = unsafe extern "C" fn(
     *mut core::ffi::c_void,
 ) -> i32;
 
+/// Wave fold (see `KernelTableV1::moe_part_fold_wave`).
+pub type MoePartFoldWaveFn = unsafe extern "C" fn(
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *mut core::ffi::c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut core::ffi::c_void,
+) -> i32;
+
 /// K-split Q8_0 GEMV (see `KernelTableV1::q8_0_gemv_sk`).
 pub type Q80GemvSkFn = unsafe extern "C" fn(
     *const core::ffi::c_void,
@@ -15332,7 +15352,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1077;
+pub const KERNEL_TABLE_SLOTS: usize = 1078;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
