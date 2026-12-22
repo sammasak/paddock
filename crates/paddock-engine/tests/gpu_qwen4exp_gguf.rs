@@ -17,9 +17,10 @@ mod common;
 /// (GB10, 2026-09-12) whose serve puts every expert in device memory. Set
 /// `QWEN38FN_MOE_DEVICE=1` there to test the lane that actually serves.
 ///
-/// Every test here that sets an environment variable calls this first and
-/// holds the guard to its end: libtest runs the tests on parallel threads,
-/// and the engine and the pack read the environment at load and per launch.
+/// Every test here calls this first and holds the guard to its end, the
+/// ones that only launch the pack too: libtest runs the tests on parallel
+/// threads, and the engine and the pack read the environment at load and per
+/// launch while another test may be setting it.
 #[must_use]
 fn moe_lane() -> std::sync::MutexGuard<'static, ()> {
     static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -207,6 +208,7 @@ fn gguf_q8_dense_lanes_match() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let rel = |a: &[f32], b: &[f32]| {
         let (mut n, mut d) = (0f64, 0f64);
@@ -325,6 +327,7 @@ fn gguf_kq_dense_lanes_match() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let rel = |a: &[f32], b: &[f32]| {
         let (mut n, mut d) = (0f64, 0f64);
@@ -414,6 +417,7 @@ fn gguf_l0_outproj_check() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     let dir = std::path::PathBuf::from(dir);
     let rd = |n: &str| -> Vec<f32> {
         let b = std::fs::read(dir.join(n)).expect(n);
@@ -568,6 +572,7 @@ fn gguf_kq_dense_tile_matches_dp4a() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     if !exec.has_kquant_gemm_w4a8_pipe2() {
         eprintln!("pack lacks kquant_gemm_w4a8_pipe2 - skipping");
         return;
