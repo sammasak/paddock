@@ -24,6 +24,7 @@ fn moe_lane() {
 
 use std::time::Instant;
 
+use paddock_engine::gpu::GpuExecutor;
 use paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu;
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
@@ -951,8 +952,8 @@ fn gguf_slot_cache_wave_block_matches_pair() {
 /// tiled or grouped one on an i-quant pair) and the same down over the same
 /// expert bytes, and differ only in the order a row's experts are summed
 /// (wave order against slot order): rel L2 < 1e-5, the bound of the LIST
-/// block gate above. The cache's launch counter proves the grouped arm ran,
-/// and `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give the LIST class back. Below
+/// block gate above. The cache's group-height counter proves the grouped
+/// arm ran at the group the walk elects, and `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give the LIST class back. Below
 /// the floor (128 tokens) the waves must stay on the LIST kernels, bit for
 /// bit.
 #[test]
@@ -1018,19 +1019,23 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
             .map(|i| (1 + i % k) as f32 / (k * (k + 1) / 2) as f32)
             .collect();
         let grouped_arm = n >= 256;
+        let bm = match inv {
+            true => GpuExecutor::KQ_MOE_TILE_BM,
+            false => GpuExecutor::kq_moe_group_for(n * k, n_expert),
+        } as u64;
         for li in [0usize, 8, 32] {
-            let before = m.moe_wave_grouped_launches();
+            let before = m.moe_wave_grouped_heights();
             let waves = m
                 .routed_experts_probe(li, &x, &idx, &topw, true, inv)
                 .expect("wave path");
-            let ran = m.moe_wave_grouped_launches() - before;
+            let ran = m.moe_wave_grouped_heights() - before;
             let list = {
                 let _off = EnvGuard::set(&[("PADDOCK_Q38FN_NO_WAVE_MMA", "1")]);
                 m.routed_experts_probe(li, &x, &idx, &topw, true, inv)
                     .expect("wave LIST path")
             };
             assert_eq!(
-                m.moe_wave_grouped_launches() - before,
+                m.moe_wave_grouped_heights() - before,
                 ran,
                 "n {n} inv {inv} layer {li}: the kill switch left the grouped arm on"
             );
@@ -1047,8 +1052,8 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                 continue;
             }
             assert_eq!(
-                ran, 1,
-                "n {n} inv {inv} layer {li}: the grouped wave arm did not run"
+                ran, bm,
+                "n {n} inv {inv} layer {li}: the grouped wave arm did not run at group {bm}"
             );
             let grouped = m
                 .routed_experts_probe(li, &x, &idx, &topw, false, inv)

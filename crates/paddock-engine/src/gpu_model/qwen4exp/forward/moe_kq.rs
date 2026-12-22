@@ -510,9 +510,6 @@ fn kq_moe_routed_waves(
         true => GpuExecutor::KQ_MOE_TILE_BM,
         false => GpuExecutor::kq_moe_group_for(rows, c.n_expert),
     });
-    if grp.is_some() {
-        cc.note_grouped_launch();
-    }
     e.moe_wave_plan(cc, &sc.d_idx, rows)?;
     // block input -> int8 per 32, once for every wave
     e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;
@@ -565,6 +562,9 @@ fn kq_moe_routed_waves(
             rws,
             n_rws,
         )?;
+    }
+    if let Some(bm) = grp {
+        cc.note_grouped(bm);
     }
     Ok(())
 }
