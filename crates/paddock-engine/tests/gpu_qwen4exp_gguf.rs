@@ -16,10 +16,19 @@ mod common;
 /// host memory takes the better part of an hour on a unified-memory box
 /// (GB10, 2026-09-12) whose serve puts every expert in device memory. Set
 /// `QWEN38FN_MOE_DEVICE=1` there to test the lane that actually serves.
-fn moe_lane() {
+///
+/// Every test here that sets an environment variable calls this first and
+/// holds the guard to its end: libtest runs the tests on parallel threads,
+/// and the engine and the pack read the environment at load and per launch.
+#[must_use]
+fn moe_lane() -> std::sync::MutexGuard<'static, ()> {
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("QWEN38FN_MOE_DEVICE").is_none() {
+        // SAFETY: the tests that set variables hold `lock`
         unsafe { std::env::set_var("PADDOCK_MOE_HOST", "1") };
     }
+    lock
 }
 
 use std::time::Instant;
@@ -45,7 +54,7 @@ fn gguf_greedy_continuation() {
         return;
     };
     // host-mapped experts + the slot cache are what this lane exists for
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -140,7 +149,7 @@ fn gguf_incremental_matches_prefill() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -284,7 +293,7 @@ fn gguf_dump_prefill() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -479,7 +488,7 @@ fn gguf_teacher_forced_agreement() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -684,7 +693,7 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -839,8 +848,8 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
 }
 
 /// Sets environment variables for one test and puts the previous values
-/// back when dropped (a panic included), so a parallel test runner does not
-/// see them leak into other tests of this binary.
+/// back when dropped (a panic included), so they do not leak into the next
+/// test of this binary. Hold [`moe_lane`]'s guard across it.
 struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl EnvGuard {
@@ -850,7 +859,7 @@ impl EnvGuard {
             .map(|(k, _)| (*k, std::env::var_os(k)))
             .collect();
         for (k, v) in vars {
-            // SAFETY: these tests read the variables only on this thread
+            // SAFETY: the caller holds `moe_lane`'s guard
             unsafe { std::env::set_var(k, v) };
         }
         Self(saved)
@@ -891,7 +900,7 @@ fn gguf_slot_cache_wave_block_matches_pair() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
@@ -974,7 +983,7 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         common::missing("pack slot 1092 (moe_part_fold_wave) - rebuild packs/cuda");
         return;
     }
-    moe_lane();
+    let _lane = moe_lane();
     let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
@@ -1110,7 +1119,7 @@ fn gguf_slot_cache_matches_uncached() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     // the pair-kernel class on both sides (see the doc above)
     let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
     let map = MappedGguf::open(&path).expect("open gguf");
