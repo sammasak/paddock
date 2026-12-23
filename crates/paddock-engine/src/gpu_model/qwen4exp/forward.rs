@@ -953,18 +953,6 @@ impl Qwen4ExpGpu {
         Ok(seated)
     }
 
-    /// [`ExpertCache::grouped_heights`] summed over the layers' slot caches
-    /// (the parity gates' proof of which grouped wave arm ran).
-    pub fn moe_wave_grouped_heights(&self) -> u64 {
-        self.layers
-            .iter()
-            .filter_map(|l| match &l.moe.seats {
-                ExpertSeats::Kq { cache: Some(c), .. } => Some(c.grouped_heights()),
-                _ => None,
-            })
-            .sum()
-    }
-
     /// Slot-cache counters summed over the layers: (rows resolved, misses).
     pub fn moe_cache_stats(&self) -> Result<(u64, u64), GpuModelError> {
         let mut acc = (0u64, 0u64);

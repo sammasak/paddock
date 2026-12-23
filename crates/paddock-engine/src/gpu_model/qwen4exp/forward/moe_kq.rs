@@ -277,14 +277,13 @@ enum Fold<'a> {
     /// `n_expert` experts, every token's slots folded into `d_mix` (written).
     At,
     /// One wave of [`kq_moe_routed_waves`]: the wave's slot routing (absent
-    /// pairs `MOE_CACHE_NONE`, which moe_align skips) over the cache's
+    /// pairs `MOE_CACHE_NONE`) over the cache's
     /// `slots` experts, the wave's slots ACCUMULATED into `d_mix` over its
     /// token list.
     Wave(&'a ExpertCache),
 }
 
 impl Fold<'_> {
-    /// Fold one down column chunk's partials into `mix`.
     #[allow(clippy::too_many_arguments)]
     fn chunk(
         self,
@@ -326,8 +325,7 @@ impl Fold<'_> {
 /// only), else the tiled or grouped down, its partials folded per `fold`.
 /// One body for the uncached lane and the expert-cache waves, so per (pair,
 /// column) a wave runs the uncached lane's kernels over the same expert
-/// bytes - except a flat-32 down, which the uncached lane runs on the
-/// expert-major kernel and the waves on the tiled or grouped one.
+/// bytes, a flat-32 down excepted (`down_e` below).
 #[allow(clippy::too_many_arguments)]
 fn kq_moe_grouped(
     e: &GpuExecutor,
@@ -620,7 +618,7 @@ fn kq_moe_grouped(
 /// (`pd_moe_wave_plan_kernel`), so other prompts in the batch move a
 /// token's pairs between waves and change their summation order. Waves are a fixed count so the launch sequence is
 /// capture-stable; an empty wave resolves nothing, its lists are empty and
-/// its LIST launches return at the count. From `WAVE_GRP_MIN_ROWS`
+/// its LIST launches return at the count. From `WAVE_GRP_MIN_TOKENS`
 /// tokens, and on every prompt walk (`inv`), a wave runs its grouped arms
 /// instead ([`kq_moe_grouped`]).
 fn kq_moe_routed_waves(
@@ -635,7 +633,7 @@ fn kq_moe_routed_waves(
     let rows = n * k;
     let needs = crate::gpu::kq_needs_sums;
     let (g, u, d) = (&cc.gate, &cc.up, &cc.down);
-    let grp = ((inv || n >= super::super::WAVE_GRP_MIN_ROWS)
+    let grp = ((inv || n >= super::super::WAVE_GRP_MIN_TOKENS)
         && super::super::moe_wave_grp_enabled()
         && super::super::moe_grp_enabled()
         && e.has_kquant_moe_grp()
@@ -654,8 +652,8 @@ fn kq_moe_routed_waves(
     e.zero_region(&mut sc.d_mix, 0, n * h)?;
     for w in 0..cc.n_waves {
         // gate/up's activation sums share `d_ssums` with down's, which the
-        // previous wave left there: compute them again for this wave
-        if ng && (grp.is_none() || w == 0 || nd) {
+        // previous wave overwrote when the down needs sums
+        if ng && (w == 0 || nd) {
             e.q8_sums_strided(&sc.d_xq, &mut sc.d_ssums, h, n)?;
         }
         e.moe_wave_resolve(cc, w)?;
@@ -698,9 +696,6 @@ fn kq_moe_routed_waves(
             rws,
             n_rws,
         )?;
-    }
-    if let Some(bm) = grp {
-        cc.note_grouped(bm);
     }
     Ok(())
 }

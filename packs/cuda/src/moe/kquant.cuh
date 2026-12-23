@@ -1787,8 +1787,9 @@ int pd_kquant_moe_down_list(const void* down_data, const void* down_scales,
 // in-wave slots (idx < n_slots; the absent ones are PD_MOE_CACHE_NONE, which
 // moe_align skips) in ascending order - the other slots' partials belong to
 // another wave or are stale. One writer per (token, column) per wave and the
-// waves in sequence: slot 584's class. `batch` (the walk's tokens) bounds the
-// device count, the token ids and the grid.
+// waves in sequence, so deterministic. `batch` (the walk's tokens) bounds the
+// device count and the token ids; the y blocks stride the wave's rows, capped
+// at PD_FOLD_WAVE_Y because a wave holds far fewer rows than the walk.
 __global__ void pd_moe_part_fold_wave_kernel(const float* __restrict__ part,
                                              const unsigned int* __restrict__ idx,
                                              const unsigned int* __restrict__ rows_list,
@@ -1818,7 +1819,8 @@ int pd_moe_part_fold_wave(const void* part, const void* idx, const void* rows,
     if (part == nullptr || idx == nullptr || rows == nullptr || n_rows == nullptr ||
         out == nullptr || n_slots == 0 || o0 >= embd || ocols > embd - o0)
         return cudaErrorInvalidValue;
-    dim3 grid((ocols + 255u) / 256u, batch < 65535u ? batch : 65535u);
+    constexpr uint32_t PD_FOLD_WAVE_Y = 512u;
+    dim3 grid((ocols + 255u) / 256u, batch < PD_FOLD_WAVE_Y ? batch : PD_FOLD_WAVE_Y);
     pd_moe_part_fold_wave_kernel<<<grid, 256u, 0, (cudaStream_t)stream>>>(
         (const float*)part, (const unsigned int*)idx, (const unsigned int*)rows,
         (const unsigned int*)n_rows, (float*)out, embd, o0, ocols, n_active, n_slots, batch);

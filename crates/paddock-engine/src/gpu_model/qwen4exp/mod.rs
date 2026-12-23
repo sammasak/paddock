@@ -825,7 +825,7 @@ pub(crate) fn moe_wave_grp_enabled() -> bool {
 /// there. The class is invariant, the bits are not: the waves sum a token's
 /// pairs in wave order, and the wave plan ranks experts over the whole
 /// launch (see `kq_moe_routed_waves`).
-pub(crate) const WAVE_GRP_MIN_ROWS: usize = 256;
+pub(crate) const WAVE_GRP_MIN_TOKENS: usize = 256;
 
 /// `PADDOCK_Q38FN_MOE_DOWN_MMA=0|off` keeps the routed down on the register
 /// tile (slot 593, behind the unsort) when the tensor-core gate/up runs,
