@@ -21,7 +21,7 @@ mod load_gguf;
 mod pages;
 mod prefix;
 
-pub use forward::{QsaMode, Qwen4ExpGpu};
+pub use forward::{QsaMode, Qwen4ExpGpu, WaveArm};
 pub use load::{load_layer, load_ple_projections, load_ple_table};
 pub use pages::KvPoolShape;
 
