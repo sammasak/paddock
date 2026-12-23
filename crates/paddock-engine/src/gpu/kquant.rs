@@ -1961,21 +1961,27 @@ impl GpuExecutor {
             .kernels
             .moe_part_fold_wave
             .ok_or(GpuError::MissingOp("moe_part_fold_wave"))?;
+        let pairs = batch.checked_mul(n_active);
+        let need = [
+            (pairs.and_then(|p| p.checked_mul(ocols)), part.len()),
+            (pairs, idx.len()),
+            (Some(batch), rows.len()),
+            (Some(1), n_rows.len()),
+            (batch.checked_mul(embd), out.len()),
+        ];
         let fits = |v: usize| u32::try_from(v).is_ok();
-        if part.len() < batch * n_active * ocols
-            || idx.len() < batch * n_active
-            || rows.len() < batch
-            || n_rows.is_empty()
-            || out.len() < batch * embd
-            || o0 + ocols > embd
-            || ![embd, n_active, n_slots, batch].into_iter().all(fits)
+        if need.iter().any(|&(n, len)| n.is_none_or(|n| len < n))
+            || ![embd, o0, ocols, n_active, n_slots, batch]
+                .into_iter()
+                .all(fits)
         {
-            return Err(GpuError::Unsupported(format!(
-                "moe_part_fold_wave: part {} idx {} rows {} out {} against batch {batch} x \
-                 top-{n_active}, columns {o0}+{ocols} of {embd}",
+            return Err(GpuError::Driver(format!(
+                "moe_part_fold_wave: part {} idx {} rows {} n_rows {} out {} against batch \
+                 {batch} x top-{n_active} over {n_slots} slots, columns {o0}+{ocols} of {embd}",
                 part.len(),
                 idx.len(),
                 rows.len(),
+                n_rows.len(),
                 out.len()
             )));
         }
@@ -1984,9 +1990,10 @@ impl GpuExecutor {
         let (rp, _g3) = rows.device_ptr(&self.stream);
         let (np, _g4) = n_rows.device_ptr(&self.stream);
         let (op, _g5) = out.device_ptr_mut(&self.stream);
-        // SAFETY: pack ABI v1 contract (slot 1092); the buffer lengths are
-        // checked above, and the kernel reads at most `*n_rows <= batch` row
-        // ids, which `moe_wave_plan` bounds by the cache's `max_rows`
+        // SAFETY: pack ABI v1 contract (slot 1092); the kernel clamps the row
+        // count and every token id to `batch`, so its reads and writes stay
+        // inside the lengths checked above, and the launcher refuses
+        // o0 + ocols > embd
         check(unsafe {
             f(
                 pp as *const _,

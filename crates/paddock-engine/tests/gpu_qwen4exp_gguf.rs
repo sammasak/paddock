@@ -34,7 +34,8 @@ fn moe_lane() -> std::sync::MutexGuard<'static, ()> {
 
 use std::time::Instant;
 
-use paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu;
+use paddock_engine::gpu::GpuExecutor;
+use paddock_engine::gpu_model::qwen4exp::{Qwen4ExpGpu, WaveArm};
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
 use paddock_tokenizer::GgufTokenizer;
@@ -936,10 +937,10 @@ fn gguf_slot_cache_wave_block_matches_pair() {
         (num.sqrt() / den.sqrt().max(1e-12)) as f32
     };
     for li in [0usize, 8, 32] {
-        let pair = m
+        let (pair, _) = m
             .routed_experts_probe(li, &x, &idx, &topw, false, false)
             .expect("pair path");
-        let waves = m
+        let (waves, _) = m
             .routed_experts_probe(li, &x, &idx, &topw, true, false)
             .expect("wave path");
         let r = rel(&waves, &pair);
@@ -1060,16 +1061,36 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
             .map(|i| (1 + i % k) as f32 / (k * (k + 1) / 2) as f32)
             .collect();
         // rows within the slots never reach the waves (`kq_moe_routed`)
-        let grouped_arm = n * k > SLOTS && (inv || n >= 256);
+        let past = n * k > SLOTS;
+        let grouped_arm = past && (inv || n >= 256);
+        let want = match (past, grouped_arm) {
+            (false, _) => WaveArm::NoWaves,
+            (true, false) => WaveArm::List,
+            (true, true) => WaveArm::Grouped {
+                bm: match inv {
+                    true => GpuExecutor::KQ_MOE_TILE_BM,
+                    false => GpuExecutor::kq_moe_group_for(n * k, n_expert),
+                },
+            },
+        };
         for li in layers {
             let at = format!("n {n} inv {inv} layer {li}");
-            let waves = m
+            let (waves, arm) = m
                 .routed_experts_probe(li, &x, &idx, &topw, true, inv)
                 .expect("wave path");
+            assert_eq!(arm, want, "{at}: the launch elected the wrong arm");
             let list = kill_switch.then(|| {
                 let _off = EnvGuard::set(&[("PADDOCK_Q38FN_NO_WAVE_MMA", "1")]);
-                m.routed_experts_probe(li, &x, &idx, &topw, true, inv)
-                    .expect("wave LIST path")
+                let (list, arm) = m
+                    .routed_experts_probe(li, &x, &idx, &topw, true, inv)
+                    .expect("wave LIST path");
+                let want = if past {
+                    WaveArm::List
+                } else {
+                    WaveArm::NoWaves
+                };
+                assert_eq!(arm, want, "{at}: the kill switch left the grouped arm on");
+                list
             });
             if !grouped_arm {
                 if let Some(list) = &list {
@@ -1083,6 +1104,7 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                     let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
                     m.routed_experts_probe(li, &x, &idx, &topw, false, inv)
                         .expect("uncached pair lane")
+                        .0
                 };
                 let r = rel(&waves, &pair);
                 eprintln!("SLOT CACHE pair class, {at}: rel {r:.2e} vs the uncached pair lane");
@@ -1096,7 +1118,7 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                 );
                 continue;
             }
-            let grouped = m
+            let (grouped, _) = m
                 .routed_experts_probe(li, &x, &idx, &topw, false, inv)
                 .expect("uncached grouped lane");
             let r = rel(&waves, &grouped);
@@ -1114,7 +1136,12 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                     let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
                     m.routed_experts_probe(li, &x, &idx, &topw, false, inv)
                         .expect("uncached pair lane")
+                        .0
                 };
+                assert!(
+                    pair.iter().all(|v| v.is_finite()) && pair.iter().any(|v| *v != 0.0),
+                    "{at}: the uncached pair lane gave no output"
+                );
                 let r = rel(list, &pair);
                 eprintln!("SLOT CACHE LIST waves, {at}: rel {r:.2e} vs the uncached pair lane");
                 assert!(

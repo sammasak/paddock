@@ -103,6 +103,64 @@ fn route_census(e: &GpuExecutor, sc: &Scratch, n: usize, k: usize) {
     }
 }
 
+/// The arm a routed launch elects: off the expert-cache waves (the cached
+/// lane within the slots, or zero-copy), or the waves on the LIST kernels,
+/// or the waves on the grouped arms at group height `bm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveArm {
+    NoWaves,
+    List,
+    Grouped { bm: usize },
+}
+
+/// [`WaveArm`] from the launch's shape alone: `waves` is a cache whose
+/// `max_rows` holds the rows on a pack with the wave kernels, `grp` the
+/// grouped arms' switches and kernels. The one decision `kq_moe_routed` and
+/// the parity probe share.
+pub(super) fn wave_grp(
+    n: usize,
+    k: usize,
+    n_expert: usize,
+    slots: usize,
+    waves: bool,
+    grp: bool,
+    inv: bool,
+) -> WaveArm {
+    let rows = n * k;
+    if !waves || rows <= slots {
+        WaveArm::NoWaves
+    } else if grp && (inv || n >= super::super::WAVE_GRP_MIN_TOKENS) {
+        WaveArm::Grouped {
+            bm: match inv {
+                true => GpuExecutor::KQ_MOE_TILE_BM,
+                false => GpuExecutor::kq_moe_group_for(rows, n_expert),
+            },
+        }
+    } else {
+        WaveArm::List
+    }
+}
+
+/// [`wave_grp`] for this launch on this executor and cache.
+pub(super) fn wave_arm(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    cache: Option<&ExpertCache>,
+    n: usize,
+    inv: bool,
+) -> WaveArm {
+    let rows = n * c.n_active;
+    let waves = cache.is_some_and(|cc| rows <= cc.max_rows) && e.has_moe_wave();
+    let grp = super::super::moe_wave_grp_enabled()
+        && super::super::moe_grp_enabled()
+        && e.has_kquant_moe_grp()
+        && e.has_moe_align_bm()
+        && e.has_kquant_moe_down_grp()
+        && e.has_moe_part_fold_wave();
+    let slots = cache.map_or(0, |cc| cc.slots);
+    wave_grp(n, c.n_active, c.n_expert, slots, waves, grp, inv)
+}
+
 pub(super) fn kq_moe_routed(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
@@ -130,12 +188,12 @@ pub(super) fn kq_moe_routed(
     // this launch touches (<= n_expert x slot bytes per layer), never by the
     // rows - a 256-token prompt on the 5060 Ti went from 46 s of zero-copy
     // reads to bulk fills once per expert. See `ExpertCache::n_waves`.
-    if let Some(cc) = cache
-        && rows > cc.slots
-        && rows <= cc.max_rows
-        && e.has_moe_wave()
-    {
-        return kq_moe_routed_waves(e, c, cc, sc, n, inv);
+    if let Some(cc) = cache {
+        match wave_arm(e, c, cache, n, inv) {
+            WaveArm::NoWaves => {}
+            WaveArm::List => return kq_moe_routed_waves(e, c, cc, sc, n, None),
+            WaveArm::Grouped { bm } => return kq_moe_routed_waves(e, c, cc, sc, n, Some(bm)),
+        }
     }
     let cache = cache.filter(|cc| rows <= cc.slots && rows <= cc.max_rows);
     if let Some(cc) = cache {
@@ -620,30 +678,20 @@ fn kq_moe_grouped(
 /// capture-stable; an empty wave resolves nothing, its lists are empty and
 /// its LIST launches return at the count. From `WAVE_GRP_MIN_TOKENS`
 /// tokens, and on every prompt walk (`inv`), a wave runs its grouped arms
-/// instead ([`kq_moe_grouped`]).
+/// instead ([`kq_moe_grouped`] at `grp`, elected by [`wave_grp`]).
 fn kq_moe_routed_waves(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
     cc: &ExpertCache,
     sc: &mut Scratch,
     n: usize,
-    inv: bool,
+    // the grouped arms' group height, `None` for the LIST kernels (`wave_grp`)
+    grp: Option<usize>,
 ) -> Result<(), GpuModelError> {
     let (h, k, ff) = (c.hidden, c.n_active, c.moe_ff);
     let rows = n * k;
     let needs = crate::gpu::kq_needs_sums;
     let (g, u, d) = (&cc.gate, &cc.up, &cc.down);
-    let grp = ((inv || n >= super::super::WAVE_GRP_MIN_TOKENS)
-        && super::super::moe_wave_grp_enabled()
-        && super::super::moe_grp_enabled()
-        && e.has_kquant_moe_grp()
-        && e.has_moe_align_bm()
-        && e.has_kquant_moe_down_grp()
-        && e.has_moe_part_fold_wave())
-    .then(|| match inv {
-        true => GpuExecutor::KQ_MOE_TILE_BM,
-        false => GpuExecutor::kq_moe_group_for(rows, c.n_expert),
-    });
     e.moe_wave_plan(cc, &sc.d_idx, rows)?;
     // block input -> int8 per 32, once for every wave
     e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;

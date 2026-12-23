@@ -1788,8 +1788,8 @@ int pd_kquant_moe_down_list(const void* down_data, const void* down_scales,
 // moe_align skips) in ascending order - the other slots' partials belong to
 // another wave or are stale. One writer per (token, column) per wave and the
 // waves in sequence, so deterministic. `batch` (the walk's tokens) bounds the
-// device count and the token ids; the y blocks stride the wave's rows, capped
-// at PD_FOLD_WAVE_Y because a wave holds far fewer rows than the walk.
+// device count and the token ids; the y blocks stride the wave's rows, at most
+// PD_FOLD_WAVE_Y of them, so any row count is covered.
 __global__ void pd_moe_part_fold_wave_kernel(const float* __restrict__ part,
                                              const unsigned int* __restrict__ idx,
                                              const unsigned int* __restrict__ rows_list,
