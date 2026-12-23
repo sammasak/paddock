@@ -590,19 +590,27 @@ impl Diarizer {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                for mut job in rx {
-                    if job.reply.is_closed() {
+                for job in rx {
+                    let Job {
+                        mut stream,
+                        final_chunk,
+                        reply,
+                        _permit: permit,
+                    } = job;
+                    if reply.is_closed() {
                         continue;
                     }
                     m.active_slots.store(1, Relaxed);
                     m.phase.store(crate::metrics::PHASE_PREFILL, Relaxed);
-                    let result = job
-                        .stream
-                        .process(&mut b, &fe, job.final_chunk)
-                        .map(|probs| (job.stream, probs));
+                    let result = stream
+                        .process(&mut b, &fe, final_chunk)
+                        .map(|probs| (stream, probs));
                     m.active_slots.store(0, Relaxed);
                     m.phase.store(crate::metrics::PHASE_IDLE, Relaxed);
-                    let _ = job.reply.send(result);
+                    // the step has ended: release before the reply, so a
+                    // caller that saw its reply never sees this reservation
+                    drop(permit);
+                    let _ = reply.send(result);
                 }
             })
             .map_err(|e| e.to_string())?;
