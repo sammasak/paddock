@@ -16,15 +16,26 @@ mod common;
 /// host memory takes the better part of an hour on a unified-memory box
 /// (GB10, 2026-09-12) whose serve puts every expert in device memory. Set
 /// `QWEN38FN_MOE_DEVICE=1` there to test the lane that actually serves.
-fn moe_lane() {
+///
+/// Every test here calls this first and holds the guard to its end, the
+/// ones that only launch the pack too: libtest runs the tests on parallel
+/// threads, and the engine and the pack read the environment at load and per
+/// launch while another test may be setting it.
+#[must_use]
+fn moe_lane() -> std::sync::MutexGuard<'static, ()> {
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("QWEN38FN_MOE_DEVICE").is_none() {
+        // SAFETY: the tests that set variables hold `lock`
         unsafe { std::env::set_var("PADDOCK_MOE_HOST", "1") };
     }
+    lock
 }
 
 use std::time::Instant;
 
-use paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu;
+use paddock_engine::gpu::GpuExecutor;
+use paddock_engine::gpu_model::qwen4exp::{Qwen4ExpGpu, WaveArm};
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
 use paddock_tokenizer::GgufTokenizer;
@@ -44,7 +55,7 @@ fn gguf_greedy_continuation() {
         return;
     };
     // host-mapped experts + the slot cache are what this lane exists for
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -139,7 +150,7 @@ fn gguf_incremental_matches_prefill() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -197,6 +208,7 @@ fn gguf_q8_dense_lanes_match() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let rel = |a: &[f32], b: &[f32]| {
         let (mut n, mut d) = (0f64, 0f64);
@@ -283,7 +295,7 @@ fn gguf_dump_prefill() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -315,6 +327,7 @@ fn gguf_kq_dense_lanes_match() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let rel = |a: &[f32], b: &[f32]| {
         let (mut n, mut d) = (0f64, 0f64);
@@ -404,6 +417,7 @@ fn gguf_l0_outproj_check() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     let dir = std::path::PathBuf::from(dir);
     let rd = |n: &str| -> Vec<f32> {
         let b = std::fs::read(dir.join(n)).expect(n);
@@ -478,7 +492,7 @@ fn gguf_teacher_forced_agreement() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -558,6 +572,7 @@ fn gguf_kq_dense_tile_matches_dp4a() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     if !exec.has_kquant_gemm_w4a8_pipe2() {
         eprintln!("pack lacks kquant_gemm_w4a8_pipe2 - skipping");
         return;
@@ -683,7 +698,7 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
@@ -838,8 +853,8 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
 }
 
 /// Sets environment variables for one test and puts the previous values
-/// back when dropped (a panic included), so a parallel test runner does not
-/// see them leak into other tests of this binary.
+/// back when dropped (a panic included), so they do not leak into the next
+/// test of this binary. Hold [`moe_lane`]'s guard across it.
 struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl EnvGuard {
@@ -849,7 +864,7 @@ impl EnvGuard {
             .map(|(k, _)| (*k, std::env::var_os(k)))
             .collect();
         for (k, v) in vars {
-            // SAFETY: these tests read the variables only on this thread
+            // SAFETY: the caller holds `moe_lane`'s guard
             unsafe { std::env::set_var(k, v) };
         }
         Self(saved)
@@ -890,7 +905,7 @@ fn gguf_slot_cache_wave_block_matches_pair() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", "8")]);
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
@@ -922,11 +937,11 @@ fn gguf_slot_cache_wave_block_matches_pair() {
         (num.sqrt() / den.sqrt().max(1e-12)) as f32
     };
     for li in [0usize, 8, 32] {
-        let pair = m
-            .routed_experts_probe(li, &x, &idx, &topw, false)
+        let (pair, _) = m
+            .routed_experts_probe(li, &x, &idx, &topw, false, false)
             .expect("pair path");
-        let waves = m
-            .routed_experts_probe(li, &x, &idx, &topw, true)
+        let (waves, _) = m
+            .routed_experts_probe(li, &x, &idx, &topw, true, false)
             .expect("wave path");
         let r = rel(&waves, &pair);
         eprintln!("SLOT CACHE block, layer {li}: rel {r:.2e}");
@@ -938,6 +953,199 @@ fn gguf_slot_cache_wave_block_matches_pair() {
             r < 1e-5,
             "layer {li}: wave path vs pair kernels rel {r:.2e}"
         );
+    }
+}
+
+/// The wave path's grouped arms against the uncached grouped lane: one MoE
+/// block, pseudo-random top-k routing, 8 slots, on three layer classes, at
+/// the widths serving takes them (4096, 320, 256 tokens; prompt walks at 320,
+/// 256 and 255, where the class must not switch; and both sides of the slot
+/// count, where it does). Each side matches the uncached lane of its class
+/// within rel L2 < 1e-5 (only the order a row's experts are summed differs).
+/// The downs must be k-quants. `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give
+/// the LIST class back - other bits than the grouped arm, the pair lane's
+/// result - and below the floor the waves are those bits already (a dev
+/// switch: not checked under `hardened`).
+#[test]
+fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(path) = common::model("QWEN38FN_GGUF", &[]) else {
+        common::missing("QWEN38FN_GGUF");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    let _lane = moe_lane();
+    if !exec.has_moe_part_fold_wave() {
+        common::missing("pack slot 1092 (moe_part_fold_wave) - rebuild packs/cuda");
+        return;
+    }
+    let layers = [0usize, 8, 32];
+    {
+        let map = MappedGguf::open(&path).expect("open gguf");
+        for li in layers {
+            let name = format!("blk.{li}.ffn_down_exps.weight");
+            let ty = map.tensor_info(&name).expect(&name).ggml_type;
+            assert!(
+                !matches!(
+                    ty,
+                    GgmlType::Iq4Nl | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0
+                ),
+                "layer {li}: a flat-32 down ({ty:?}) takes the expert-major down on the \
+                 uncached lane only, which this gate does not compare"
+            );
+        }
+    }
+    const SLOTS: usize = 8;
+    let pin = SLOTS.to_string();
+    let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", &pin)]);
+    common::qwen4exp_exact_kv();
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 1).expect("load gguf");
+    let headroom = exec
+        .vram_headroom()
+        .expect("vram headroom: the driver reported no memory info");
+    let seated = m
+        .enable_moe_cache(headroom.saturating_sub(512 << 20))
+        .expect("seat expert cache");
+    assert!(seated > 0, "no layer seated a slot cache");
+    let c = m.config();
+    let (h, k, n_expert) = (c.hidden, c.n_active, c.n_expert);
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let rel = |x: &[f32], y: &[f32]| {
+        let num: f64 = x.iter().zip(y).map(|(p, q)| ((p - q) as f64).powi(2)).sum();
+        let den: f64 = y.iter().map(|p| (*p as f64).powi(2)).sum();
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    };
+    let live = |v: &[f32], at: &str, what: &str| {
+        assert!(
+            v.iter().all(|v| v.is_finite()) && v.iter().any(|v| *v != 0.0),
+            "{at}: the {what} gave no output"
+        );
+    };
+    let kill_switch = !cfg!(feature = "hardened");
+    // the widest walk whose routed rows the 8 slots hold
+    let fit = SLOTS / k;
+    assert!(
+        fit > 0,
+        "top-{k} routes more rows than the {SLOTS} slots hold"
+    );
+    for (n, inv) in [
+        (4096usize, false),
+        (320, false),
+        (256, false),
+        (320, true),
+        (256, true),
+        (255, true),
+        (255, false),
+        (fit, true),
+        (fit + 1, true),
+    ] {
+        let x: Vec<f32> = (0..n * h)
+            .map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0)
+            .collect();
+        let mut idx = Vec::with_capacity(n * k);
+        for _ in 0..n {
+            let row = idx.len();
+            while idx.len() < row + k {
+                let e = (next() % n_expert as u64) as u32;
+                if !idx[row..].contains(&e) {
+                    idx.push(e);
+                }
+            }
+        }
+        let topw: Vec<f32> = (0..n * k)
+            .map(|i| (1 + i % k) as f32 / (k * (k + 1) / 2) as f32)
+            .collect();
+        let pair_lane = |m: &mut Qwen4ExpGpu, li: usize, at: &str| {
+            let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
+            let (pair, _) = m
+                .routed_experts_probe(li, &x, &idx, &topw, false, inv)
+                .expect("uncached pair lane");
+            live(&pair, at, "uncached pair lane");
+            pair
+        };
+        // rows within the slots never reach the waves (`kq_moe_routed`)
+        let past = n * k > SLOTS;
+        let grouped_arm = past && (inv || n >= 256);
+        let want = match (past, grouped_arm) {
+            (false, _) => WaveArm::NoWaves,
+            (true, false) => WaveArm::List,
+            (true, true) => WaveArm::Grouped {
+                bm: match inv {
+                    true => GpuExecutor::KQ_MOE_TILE_BM,
+                    false => GpuExecutor::kq_moe_group_for(n * k, n_expert),
+                },
+            },
+        };
+        for li in layers {
+            let at = format!("n {n} inv {inv} layer {li}");
+            let (waves, arm) = m
+                .routed_experts_probe(li, &x, &idx, &topw, true, inv)
+                .expect("wave path");
+            assert_eq!(arm, want, "{at}: the launch elected the wrong arm");
+            let list = kill_switch.then(|| {
+                let _off = EnvGuard::set(&[("PADDOCK_Q38FN_NO_WAVE_MMA", "1")]);
+                let (list, arm) = m
+                    .routed_experts_probe(li, &x, &idx, &topw, true, inv)
+                    .expect("wave LIST path");
+                let want = if past {
+                    WaveArm::List
+                } else {
+                    WaveArm::NoWaves
+                };
+                assert_eq!(arm, want, "{at}: the kill switch left the grouped arm on");
+                list
+            });
+            if !grouped_arm {
+                if let Some(list) = &list {
+                    let n_diff = waves.iter().zip(list).filter(|(a, b)| a != b).count();
+                    assert_eq!(
+                        n_diff, 0,
+                        "{at}: {n_diff} outputs differ from the LIST waves"
+                    );
+                }
+                let pair = pair_lane(&mut m, li, &at);
+                let r = rel(&waves, &pair);
+                eprintln!("SLOT CACHE pair class, {at}: rel {r:.2e} vs the uncached pair lane");
+                assert!(
+                    r < 1e-5,
+                    "{at}: cached pair class vs the uncached pair lane rel {r:.2e}"
+                );
+                continue;
+            }
+            let (grouped, _) = m
+                .routed_experts_probe(li, &x, &idx, &topw, false, inv)
+                .expect("uncached grouped lane");
+            let r = rel(&waves, &grouped);
+            eprintln!("SLOT CACHE grouped waves, {at}: rel {r:.2e}");
+            live(&grouped, &at, "uncached grouped lane");
+            if let Some(list) = &list {
+                assert!(
+                    waves.iter().zip(list).any(|(a, b)| a != b),
+                    "{at}: the grouped wave arm gave the LIST path's bits"
+                );
+                let pair = pair_lane(&mut m, li, &at);
+                let r = rel(list, &pair);
+                eprintln!("SLOT CACHE LIST waves, {at}: rel {r:.2e} vs the uncached pair lane");
+                assert!(
+                    r < 1e-5,
+                    "{at}: LIST waves vs the uncached pair lane rel {r:.2e}"
+                );
+            }
+            assert!(
+                r < 1e-5,
+                "{at}: grouped waves vs the uncached grouped lane rel {r:.2e}"
+            );
+        }
     }
 }
 
@@ -969,7 +1177,7 @@ fn gguf_slot_cache_matches_uncached() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
-    moe_lane();
+    let _lane = moe_lane();
     // the pair-kernel class on both sides (see the doc above)
     let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
     let map = MappedGguf::open(&path).expect("open gguf");

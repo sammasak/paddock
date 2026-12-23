@@ -30,6 +30,8 @@
 // link's practical ceiling for this access pattern.
 
 #define PD_MOE_CACHE_NONE 0xFFFFFFFFu
+// a wave's absent pairs reach moe_align and the down's PAD checks as this id
+static_assert(PD_MOE_CACHE_NONE == PD_MOE_PAD, "the cache's absent id is moe_align's PAD");
 
 __global__ void pd_moe_cache_resolve_kernel(
     const unsigned int* __restrict__ idx, uint32_t rows, uint32_t n_slots,

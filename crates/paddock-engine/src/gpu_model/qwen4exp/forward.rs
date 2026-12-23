@@ -113,6 +113,7 @@ const QSA_DENSE_EXACT: usize = 512 * 4 + 3;
 const QSA_RING: usize = 16;
 use crate::gpu::qsa::{QSA_BLOCK, QsaRoute};
 
+pub use moe_kq::WaveArm;
 pub use qsa::QsaMode;
 use qsa::qsa_mode_env;
 
@@ -784,9 +785,11 @@ impl Qwen4ExpGpu {
     /// One layer's routed experts over `x` (`[n, hidden]` block input) with a
     /// given routing (`idx`, `topw`: `[n, n_active]`), through the slot cache
     /// when `cached` (the wave path once `n * n_active` passes the slots) or
-    /// zero-copy otherwise, the walk's own `kq_moe_routed` either way. Returns
-    /// the `[n, hidden]` output. A test seam: the parity test feeds both paths
-    /// the same input, which no end-to-end walk can.
+    /// zero-copy otherwise, the walk's own `kq_moe_routed` either way, `inv`
+    /// as a prompt walk passes it (`DenseStage::inv`). Returns the
+    /// `[n, hidden]` output and the arm the launch elected. A test seam: the
+    /// parity test feeds both paths the same input, which no end-to-end walk
+    /// can.
     #[doc(hidden)]
     pub fn routed_experts_probe(
         &mut self,
@@ -795,7 +798,8 @@ impl Qwen4ExpGpu {
         idx: &[u32],
         topw: &[f32],
         cached: bool,
-    ) -> Result<Vec<f32>, GpuModelError> {
+        inv: bool,
+    ) -> Result<(Vec<f32>, WaveArm), GpuModelError> {
         let (h, k) = (self.cfg.hidden, self.cfg.n_active);
         let n = x.len() / h;
         if n == 0
@@ -824,8 +828,9 @@ impl Qwen4ExpGpu {
             ));
         };
         let cache = cache.as_deref().filter(|_| cached);
-        kq_moe_routed(&e, &self.cfg, gate, up, down, cache, &mut self.sc, n, false)?;
-        Ok(e.to_host_len(&self.sc.d_mix, n * h)?)
+        let arm = moe_kq::wave_arm(&e, &self.cfg, cache, n, inv);
+        kq_moe_routed(&e, &self.cfg, gate, up, down, cache, &mut self.sc, n, inv)?;
+        Ok((e.to_host_len(&self.sc.d_mix, n * h)?, arm))
     }
 
     /// `[moe_offload]`: seat the VRAM slot cache over the host-mapped expert

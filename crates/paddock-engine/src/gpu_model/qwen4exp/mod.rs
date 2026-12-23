@@ -21,7 +21,7 @@ mod load_gguf;
 mod pages;
 mod prefix;
 
-pub use forward::{QsaMode, Qwen4ExpGpu};
+pub use forward::{QsaMode, Qwen4ExpGpu, WaveArm};
 pub use load::{load_layer, load_ple_projections, load_ple_table};
 pub use pages::KvPoolShape;
 
@@ -805,6 +805,27 @@ pub(crate) fn moe_mma_enabled() -> bool {
         )
     })
 }
+
+/// `PADDOCK_Q38FN_NO_WAVE_MMA=1`: the expert-cache waves of a prompt-width
+/// MoE launch run the LIST pair kernels again instead of the grouped and
+/// tensor-core arms (A/B). Read per launch: the parity gate runs both arms
+/// in one process.
+pub(crate) fn moe_wave_grp_enabled() -> bool {
+    !paddock_models::dev_on!("PADDOCK_Q38FN_NO_WAVE_MMA")
+}
+
+/// Walk tokens from which the expert-cache waves take the grouped arms: a
+/// grouped wave is ~20 launches, 32 waves a layer on an 8-slot card, which a
+/// verify, spec or decode walk has no rows to pay back, so those keep the
+/// LIST kernels. A prompt walk (`DenseStage::inv`) takes the grouped arms at
+/// any width the waves serve, so its kernel class does not depend on what
+/// walks beside it - except at the slot count: a walk whose routed rows
+/// (tokens x active experts) fit the slots takes the cached lane's pair
+/// kernels, so the same prompt alone or packed past the slots changes class
+/// there. The class is invariant, the bits are not: the waves sum a token's
+/// pairs in wave order, and the wave plan ranks experts over the whole
+/// launch (see `kq_moe_routed_waves`).
+pub(crate) const WAVE_GRP_MIN_TOKENS: usize = 256;
 
 /// `PADDOCK_Q38FN_MOE_DOWN_MMA=0|off` keeps the routed down on the register
 /// tile (slot 593, behind the unsort) when the tensor-core gate/up runs,

@@ -1935,6 +1935,83 @@ impl GpuExecutor {
         })
     }
 
+    /// True when the pack carries [`Self::moe_part_fold_wave`] (slot 1092).
+    pub fn has_moe_part_fold_wave(&self) -> bool {
+        self.kernels.moe_part_fold_wave.is_some()
+    }
+
+    /// [`Self::moe_part_fold_at`] for one expert-cache wave (slot 1092; the
+    /// contract is the kernel's, `pd_moe_part_fold_wave` in moe/kquant.cuh).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_part_fold_wave(
+        &self,
+        part: &CudaSlice<f32>,
+        idx: &CudaSlice<u32>,
+        rows: &CudaSlice<u32>,
+        n_rows: &CudaSlice<u32>,
+        out: &mut CudaSlice<f32>,
+        embd: usize,
+        o0: usize,
+        ocols: usize,
+        n_active: usize,
+        n_slots: usize,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .moe_part_fold_wave
+            .ok_or(GpuError::MissingOp("moe_part_fold_wave"))?;
+        let pairs = batch.checked_mul(n_active);
+        let need = [
+            (pairs.and_then(|p| p.checked_mul(ocols)), part.len()),
+            (pairs, idx.len()),
+            (Some(batch), rows.len()),
+            (Some(1), n_rows.len()),
+            (batch.checked_mul(embd), out.len()),
+        ];
+        let fits = |v: usize| u32::try_from(v).is_ok();
+        if need.iter().any(|&(n, len)| n.is_none_or(|n| len < n))
+            || ![embd, o0, ocols, n_active, n_slots, batch]
+                .into_iter()
+                .all(fits)
+        {
+            return Err(GpuError::Driver(format!(
+                "moe_part_fold_wave: part {} idx {} rows {} n_rows {} out {} against batch \
+                 {batch} x top-{n_active} over {n_slots} slots, columns {o0}+{ocols} of {embd}",
+                part.len(),
+                idx.len(),
+                rows.len(),
+                n_rows.len(),
+                out.len()
+            )));
+        }
+        let (pp, _g1) = part.device_ptr(&self.stream);
+        let (ip, _g2) = idx.device_ptr(&self.stream);
+        let (rp, _g3) = rows.device_ptr(&self.stream);
+        let (np, _g4) = n_rows.device_ptr(&self.stream);
+        let (op, _g5) = out.device_ptr_mut(&self.stream);
+        // SAFETY: pack ABI v1 contract (slot 1092); the kernel clamps the row
+        // count and every token id to `batch`, so its reads and writes stay
+        // inside the lengths checked above, and the launcher refuses
+        // o0 + ocols > embd
+        check(unsafe {
+            f(
+                pp as *const _,
+                ip as *const _,
+                rp as *const _,
+                np as *const _,
+                op as *mut _,
+                embd as u32,
+                o0 as u32,
+                ocols as u32,
+                n_active as u32,
+                n_slots as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// True when the pack carries the column-tiled routed down (slot 587).
     pub fn has_kquant_moe_down_cols(&self) -> bool {
         self.kernels.kquant_moe_down_cols.is_some()

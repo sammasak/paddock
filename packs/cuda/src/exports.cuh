@@ -639,6 +639,7 @@ extern "C" int pd_kquant_moe_down_cols(const void*, const void*, const void*, co
 extern "C" int pd_q8_0_gemv_sk(const void*, const void*, const void*, const void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_kquant_moe_down_grp(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_moe_part_fold_at(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_moe_part_fold_wave(const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_kquant_moe_gate_up_tile(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_kquant_moe_down_tile(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_gated_delta_recurrent_pn(const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, void*, void*);
@@ -2247,6 +2248,7 @@ static const KernelTableV1 PD_KERNELS = {
     pd_q4x_qsa_topk_gmax,
     pd_matvec_f32_kwin,
     pd_bf16_gemm_mma_inv,
+    pd_moe_part_fold_wave,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {
