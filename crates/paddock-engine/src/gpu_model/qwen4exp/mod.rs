@@ -818,11 +818,13 @@ pub(crate) fn moe_wave_grp_enabled() -> bool {
 /// grouped wave is ~20 launches, 32 waves a layer on an 8-slot card, which a
 /// verify, spec or decode walk has no rows to pay back, so those keep the
 /// LIST kernels. A prompt walk (`DenseStage::inv`) takes the grouped arms at
-/// any width the waves serve, so its class does not depend on what walks
-/// beside it - except at the slot count: a walk whose routed rows fit the
-/// slots (rows <= slots; with 8 slots a 1-token walk) takes the cached
-/// lane's pair kernels, so the same prompt alone or packed past the slots
-/// changes class there.
+/// any width the waves serve, so its kernel class does not depend on what
+/// walks beside it - except at the slot count: a walk whose routed rows
+/// (tokens x active experts) fit the slots takes the cached lane's pair
+/// kernels, so the same prompt alone or packed past the slots changes class
+/// there. The class is invariant, the bits are not: the waves sum a token's
+/// pairs in wave order, and the wave plan ranks experts over the whole
+/// launch (see `kq_moe_routed_waves`).
 pub(crate) const WAVE_GRP_MIN_ROWS: usize = 256;
 
 /// `PADDOCK_Q38FN_MOE_DOWN_MMA=0|off` keeps the routed down on the register
