@@ -806,3 +806,185 @@ mod tests {
         assert_eq!(radix.resume_state_at(&prompt, from), Some(idx));
     }
 }
+
+#[cfg(test)]
+mod ladder {
+    use super::*;
+    use crate::kv_pool::{BlockTable, KvPool};
+    use std::collections::HashMap;
+
+    struct Sim {
+        pool: KvPool,
+        radix: PagedRadix,
+        table: BlockTable,
+        src: HashMap<u32, (usize, u64, Option<Origin>)>,
+        gens: HashMap<u32, u64>,
+        next: u64,
+        fix: bool,
+        log: bool,
+    }
+
+    impl Sim {
+        fn back(&mut self, upto: usize) {
+            while self.table.ensure(upto - 1, &mut self.pool).is_err() {
+                let want = self.pool.free_blocks() + 1;
+                assert!(self.radix.make_room(&mut self.pool, want, 0), "pool backs context");
+            }
+        }
+        fn stamp(&mut self, idx: u32) -> u64 {
+            self.next += 1;
+            self.gens.insert(idx, self.next);
+            self.next
+        }
+        fn publish(&mut self, tokens: &[u32], upto: usize, snap: bool) -> Option<Origin> {
+            let full = upto / BLOCK_TOKENS;
+            self.radix.insert_for(0, &tokens[..full * BLOCK_TOKENS], &self.table.blocks()[..full], &mut self.pool);
+            if !snap {
+                return None;
+            }
+            let idx = self.radix.attach_state_with_pool(tokens, upto, &mut self.pool)?;
+            self.src.insert(idx, (0, 0, None));
+            let stamp = self.stamp(idx);
+            Some(Origin { pos: upto, idx, stamp })
+        }
+        fn resume(&mut self, t: &[u32]) -> usize {
+            let m = self.radix.match_full(t);
+            let Some((mut pos, mut idx)) = m.ckpt else { return 0 };
+            let matched = m.blocks.len() * BLOCK_TOKENS;
+            if let Some(&(len, h, from)) = self.src.get(&idx).filter(|s| s.0 == t.len() && s.1 == prompt_hash(t)) {
+                let _ = (len, h);
+                let again = from.filter(|o| o.pos >= MIN_RESUME && o.pos < t.len() && matched >= o.pos && self.gens.get(&o.idx) == Some(&o.stamp));
+                match again.filter(|o| self.radix.resume_state_at(t, o.pos) == Some(o.idx)) {
+                    Some(o) => (pos, idx) = (o.pos, o.idx),
+                    None => {
+                        if self.log { eprintln!("  resend cold: deepest ckpt {pos} origin {:?}", from.map(|o| o.pos)); }
+                        return 0;
+                    }
+                }
+            }
+            let _ = idx;
+            if pos < MIN_RESUME || pos >= t.len() || matched < pos { return 0; }
+            self.table.share_prefix(&m.blocks[..pos / BLOCK_TOKENS], &mut self.pool);
+            pos
+        }
+        fn turn(&mut self, t: &[u32], reply: &[u32]) -> usize {
+            self.table.clear(&mut self.pool);
+            let n = t.len();
+            let start = self.resume(t);
+            let mut repeat_at: (usize, Option<Origin>) = (start, None);
+            if start > 0 {
+                let m = self.radix.resume_state_at(t, start).unwrap();
+                repeat_at.1 = Some(Origin { pos: start, idx: m, stamp: self.gens[&m] });
+            }
+            let w = 4096;
+            let cuts = ckpt_cuts(n);
+            let mut a = start;
+            loop {
+                let b = n.min((a / w + 1) * w);
+                let mut reserved = Vec::new();
+                for c in cuts {
+                    if c > a && c < b && let Some(i) = self.radix.reserve_state_slot_with_pool(&mut self.pool) {
+                        reserved.push((c, i));
+                    }
+                }
+                let mut from = None;
+                if !reserved.is_empty() {
+                    if repeat_at.0 == a {
+                        from = repeat_at.1;
+                    } else if let Some(o) = self.publish(t, a, true) {
+                        repeat_at = (a, Some(o));
+                        from = Some(o);
+                    }
+                }
+                self.back(b);
+                if b == n {
+                    self.publish(t, n, false);
+                }
+                for (c, i) in reserved {
+                    if self.radix.attach_state_at(t, c, i) {
+                        if self.fix && let Some(o) = from {
+                            self.radix.resume_state_at(t, o.pos);
+                        }
+                        self.src.insert(i, (n, prompt_hash(t), from));
+                        self.stamp(i);
+                    } else {
+                        self.radix.recycle_state(i);
+                        self.radix.reclaim(&mut self.pool);
+                    }
+                }
+                if b == n { break; }
+                a = b;
+            }
+            let mut seq = t.to_vec();
+            let mut rolling: Option<(usize, u32)> = None;
+            for &r in reply {
+                self.back(seq.len() + 1);
+                seq.push(r);
+                if seq.len().is_multiple_of(BLOCK_TOKENS) {
+                    let cut = seq.len();
+                    if let Some(o) = self.publish(&seq.clone(), cut, true)
+                        && let Some((c, old)) = rolling.replace((cut, o.idx))
+                        && self.radix.detach_state_if(&seq, c, old)
+                    {
+                        self.radix.recycle_state(old);
+                        self.radix.reclaim(&mut self.pool);
+                    }
+                }
+            }
+            self.table.clear(&mut self.pool);
+            start
+        }
+    }
+
+    fn ladder(blocks: u32, ppc: usize, fix: bool, log: bool, extra: Option<usize>) -> Vec<(usize, usize)> {
+        let mut s = Sim {
+            pool: KvPool::with_blocks(blocks),
+            radix: PagedRadix::new(),
+            table: BlockTable::new(),
+            src: HashMap::new(),
+            gens: HashMap::new(),
+            next: 0,
+            fix,
+            log,
+        };
+        s.radix.set_state_paged(blocks / ppc as u32, ppc);
+        let mut out = Vec::new();
+        for (k, n) in [6923usize, 31560, 64301, 80776, 129786].into_iter().enumerate() {
+            let base = (k as u32 + 1) << 24;
+            let t: Vec<u32> = (0..n as u32).map(|i| base | i).collect();
+            let reply: Vec<u32> = (0..128u32).map(|i| base | 1 << 23 | i).collect();
+            let cold = s.turn(&t, &reply);
+            if n == 80_776 && let Some(e) = extra {
+                let mut q: Vec<u32> = (0..e.min(6_000) as u32).map(|i| 1 << 24 | i).collect();
+                q.extend((q.len() as u32..e as u32).map(|i| 9 << 24 | i));
+                let got = s.turn(&q, &(0..128u32).map(|i| 9 << 24 | 1 << 23 | i).collect::<Vec<_>>());
+                if log { eprintln!("  extra {e}: cached {got}"); }
+            }
+            let warm = s.turn(&t, &reply);
+            if log { eprintln!("{n}: cold {cold} repeat {warm} (free {}, steals {})", s.pool.free_blocks(), s.radix.state_stats().1); }
+            out.push((cold, warm));
+        }
+        out
+    }
+
+    #[test]
+    fn sweep() {
+        let ppc = 380;
+        let extra = std::env::var("SIM_EXTRA").ok().and_then(|v| v.parse().ok());
+        for blocks in (9_333..=10_900).step_by(20) {
+            let without: Vec<usize> = ladder(blocks, ppc, false, false, extra).iter().map(|r| r.1).collect();
+            let with: Vec<usize> = ladder(blocks, ppc, true, false, extra).iter().map(|r| r.1).collect();
+            eprintln!("pool {blocks}: without {without:?} with {with:?}");
+        }
+    }
+
+    #[test]
+    fn asus() {
+        let b: u32 = std::env::var("SIM_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(14_273);
+        let extra = std::env::var("SIM_EXTRA").ok().and_then(|v| v.parse().ok());
+        eprintln!("--- without");
+        ladder(b, 380, false, true, extra);
+        eprintln!("--- with");
+        ladder(b, 380, true, true, extra);
+    }
+}
