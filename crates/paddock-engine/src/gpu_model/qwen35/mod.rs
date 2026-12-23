@@ -811,7 +811,7 @@ fn w8_min_batch() -> usize {
 /// overrides.
 /// Non-Q8 files ignore this (the ab plane is their only path).
 fn ab_f32_min_rows() -> usize {
-    paddock_models::dev_var!("PADDOCK_AB_F32_MIN")
+    std::env::var("PADDOCK_AB_F32_MIN")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(128)

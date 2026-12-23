@@ -1953,7 +1953,11 @@ mod tests {
             assert!(s.contains(&format!("# TYPE {name} histogram")));
             let count = line(&format!("{name}_count{{"));
             assert!(count.ends_with(" 1"), "successes only: {count}");
-            assert_eq!(labels(count).flatten(), ttft, "TTFT's labels less its prompt kind");
+            assert_eq!(
+                labels(count).flatten(),
+                ttft,
+                "TTFT's labels less its prompt kind"
+            );
             assert!(line(&format!("{name}_sum{{")).ends_with(&format!(" {sum}")));
             let bucket = |le: &str| {
                 s.lines()
