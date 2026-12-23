@@ -1961,17 +1961,32 @@ impl GpuExecutor {
             .kernels
             .moe_part_fold_wave
             .ok_or(GpuError::MissingOp("moe_part_fold_wave"))?;
-        debug_assert!(part.len() >= batch * n_active * ocols);
-        debug_assert!(idx.len() >= batch * n_active);
-        debug_assert!(rows.len() >= batch && !n_rows.is_empty());
-        debug_assert!(out.len() >= batch * embd);
+        let fits = |v: usize| u32::try_from(v).is_ok();
+        if part.len() < batch * n_active * ocols
+            || idx.len() < batch * n_active
+            || rows.len() < batch
+            || n_rows.is_empty()
+            || out.len() < batch * embd
+            || o0 + ocols > embd
+            || ![embd, n_active, n_slots, batch].into_iter().all(fits)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "moe_part_fold_wave: part {} idx {} rows {} out {} against batch {batch} x \
+                 top-{n_active}, columns {o0}+{ocols} of {embd}",
+                part.len(),
+                idx.len(),
+                rows.len(),
+                out.len()
+            )));
+        }
         let (pp, _g1) = part.device_ptr(&self.stream);
         let (ip, _g2) = idx.device_ptr(&self.stream);
         let (rp, _g3) = rows.device_ptr(&self.stream);
         let (np, _g4) = n_rows.device_ptr(&self.stream);
         let (op, _g5) = out.device_ptr_mut(&self.stream);
-        // SAFETY: pack ABI v1 contract (slot 1092); the lists are the wave
-        // mask's device outputs, sized at the cache's creation
+        // SAFETY: pack ABI v1 contract (slot 1092); the buffer lengths are
+        // checked above, and the kernel reads at most `*n_rows <= batch` row
+        // ids, which `moe_wave_plan` bounds by the cache's `max_rows`
         check(unsafe {
             f(
                 pp as *const _,

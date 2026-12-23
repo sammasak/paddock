@@ -89,10 +89,6 @@ pub struct ExpertCache {
     stats: CudaSlice<u32>,
     /// Host totals of `stats`, wrap-safe (see [`SlotLedger`]).
     ledger: std::sync::Mutex<SlotLedger>,
-    /// The group height (8 or 16 rows) of every launch the grouped wave arms
-    /// (`kq_moe_routed_waves`) completed, summed: the parity gate's proof of
-    /// which arm and which group ran.
-    grouped_heights: std::sync::atomic::AtomicU64,
     /// Expert-major prefill (waves): a prefill launch whose routed rows
     /// exceed `slots` is served in `n_waves` (= ceil(n_expert / slots))
     /// passes over the token-batched pair, each pass marking every
@@ -152,19 +148,6 @@ impl ExpertCache {
         let v = exec.to_host_u32(&self.stats)?;
         let mut l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
         Ok(l.absorb([v[0], v[1]]))
-    }
-
-    /// Count one launch the grouped wave arms completed at group height `bm`.
-    pub fn note_grouped(&self, bm: usize) {
-        self.grouped_heights
-            .fetch_add(bm as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The group heights of the launches the grouped wave arms completed
-    /// since load, summed.
-    pub fn grouped_heights(&self) -> u64 {
-        self.grouped_heights
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sum of several caches' [`Self::stats`]; `None` when no cache
@@ -302,7 +285,6 @@ impl GpuExecutor {
             n_jobs: self.to_device_u32(&[0u32])?,
             stats: self.to_device_u32(&[0u32, 0u32])?,
             ledger: Default::default(),
-            grouped_heights: Default::default(),
             n_waves,
             wave_of: self.to_device_u32(&vec![MOE_CACHE_NONE; n_expert])?,
             wave_ids: self.to_device_u32(&vec![0u32; n_waves * slots])?,
