@@ -674,11 +674,12 @@ fn kq_moe_grouped(
 /// deterministic for a given launch. It is not batch-invariant: an expert's
 /// wave is its rank among the experts the whole launch touches
 /// (`pd_moe_wave_plan_kernel`), so other prompts in the batch move a
-/// token's pairs between waves and change their summation order. Waves are a fixed count so the launch sequence is
-/// capture-stable; an empty wave resolves nothing, its lists are empty and
-/// its LIST launches return at the count. From `WAVE_GRP_MIN_TOKENS`
-/// tokens, and on every prompt walk (`inv`), a wave runs its grouped arms
-/// instead ([`kq_moe_grouped`] at `grp`, elected by [`wave_grp`]).
+/// token's pairs between waves and change their summation order. Waves are
+/// a fixed count so the launch sequence is capture-stable; an empty wave
+/// resolves nothing, its lists are empty and its LIST launches return at the
+/// count. From `WAVE_GRP_MIN_TOKENS` tokens, and on every prompt walk
+/// (`inv`), a wave runs its grouped arms instead ([`kq_moe_grouped`] at
+/// `grp`, elected by [`wave_grp`]).
 fn kq_moe_routed_waves(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
