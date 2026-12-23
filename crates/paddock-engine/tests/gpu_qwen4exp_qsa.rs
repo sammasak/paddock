@@ -17,6 +17,7 @@ mod common;
 use paddock_engine::generator::Generator;
 use paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu;
 use paddock_models::mapped::MappedGguf;
+use paddock_models::qwen4exp::Qwen4ExpBlock;
 use paddock_tokenizer::GgufTokenizer;
 
 fn argmax(v: &[f32]) -> usize {
@@ -34,9 +35,10 @@ fn rel(x: &[f32], y: &[f32]) -> f32 {
 fn load(
     exec: &std::sync::Arc<paddock_engine::gpu::GpuExecutor>,
     path: &std::path::Path,
+    slots: usize,
 ) -> Qwen4ExpGpu {
     common::qwen4exp_exact_kv();
-    let mut m = Qwen4ExpGpu::load_gguf_with_slots(exec, path, 4096, 3).expect("load gguf");
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(exec, path, 4096, slots).expect("load gguf");
     let headroom = exec.vram_headroom().unwrap_or(0);
     m.enable_moe_cache(headroom.saturating_sub(512 << 20))
         .expect("cache");
@@ -57,9 +59,15 @@ fn chunk(m: &mut Qwen4ExpGpu, slot: usize, budget: usize) -> Vec<f32> {
 
 const HD: usize = 128;
 
-/// The attention layers this checkpoint has (every 4th of 48).
-fn attn_layers() -> Vec<usize> {
-    (3..48).step_by(4).collect()
+/// The attention layers the loaded checkpoint has.
+fn attn_layers(m: &Qwen4ExpGpu) -> Vec<usize> {
+    m.config()
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, Qwen4ExpBlock::Attention))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Per-block rel L2 of `got` against `want` ([blocks, HD] each).
@@ -106,13 +114,14 @@ fn gguf_qsa_index_cache_agrees_across_walks() {
         .expect("enc");
     // 221 tokens: 55 blocks close in the prompt, token 220 is the tail
     let a: Vec<u32> = base.iter().copied().cycle().take(221).collect();
-    let layers = attn_layers();
 
     // ---- load A, prefix cache off: whole / decoded / chunked walks
-    let full = {
+    let (full, layers) = {
         unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };
-        let mut m = load(&exec, &path);
+        let mut m = load(&exec, &path, 3);
         unsafe { std::env::remove_var("PADDOCK_NO_PREFIX_CACHE") };
+        let layers = attn_layers(&m);
+        assert!(!layers.is_empty(), "the checkpoint has no attention layer");
         // slot 0: the prompt, then three decoded tokens - the third closes
         // block 55 from 220 (the prompt walk's ring entry) and 221-222 (the
         // decode walks' ones)
@@ -179,11 +188,12 @@ fn gguf_qsa_index_cache_agrees_across_walks() {
                 );
             }
         }
-        full
+        (full, layers)
     };
 
-    // ---- load B, prefix cache on: a resume hands the keys back
-    let mut m = load(&exec, &path);
+    // ---- load B, prefix cache on: a resume hands the keys back; two slots,
+    // as three with resume checkpoints at 4096 do not fit an 8 GiB card
+    let mut m = load(&exec, &path, 2);
     m.prefill_slot(0, &a).expect("prefill");
     let resumed = {
         m.prefill_slot(1, &full).expect("prefill resumed");
@@ -244,7 +254,7 @@ fn gguf_bounded_walks_match_the_whole_walk() {
         .expect("enc");
     let p: Vec<u32> = base.iter().copied().cycle().take(1500).collect();
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };
-    let mut m = load(&exec, &path);
+    let mut m = load(&exec, &path, 3);
     unsafe { std::env::remove_var("PADDOCK_NO_PREFIX_CACHE") };
     let chain = |m: &mut Qwen4ExpGpu, slot: usize, first: &[f32]| -> Vec<u32> {
         let mut t = vec![argmax(first) as u32];
@@ -350,7 +360,7 @@ fn gguf_qsa_sparse_matches_dense_inside_the_window() {
         )
         .expect("enc");
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };
-    let mut m = load(&exec, &path);
+    let mut m = load(&exec, &path, 3);
     unsafe { std::env::remove_var("PADDOCK_NO_PREFIX_CACHE") };
     let run = |m: &mut Qwen4ExpGpu, slot: usize, p: &[u32]| -> (Vec<f32>, Vec<u32>) {
         let l = m.prefill_slot(slot, p).expect("prefill");
@@ -492,7 +502,8 @@ fn gguf_resume_survives_a_release_into_another_slot() {
     // history + reply + a new message in `slot2`, slot 0 released first when
     // asked. Returns (resume point, the next turn's logits).
     let turn2 = |release: bool, slot2: usize| -> (usize, Vec<f32>) {
-        let mut m = load(&exec, &path);
+        // two slots: three with resume checkpoints at 4096 do not fit 8 GiB
+        let mut m = load(&exec, &path, 2);
         let l = m.prefill_slot(0, &a).expect("prefill");
         let mut reply = vec![argmax(&l) as u32];
         for _ in 1..40 {
@@ -502,7 +513,7 @@ fn gguf_resume_survives_a_release_into_another_slot() {
             reply.push(argmax(&d[0]) as u32);
         }
         if release {
-            m.release_inactive_slots(&[false, false, false]);
+            m.release_inactive_slots(&[false, false]);
         }
         let mut b = a.clone();
         b.extend(&reply);
