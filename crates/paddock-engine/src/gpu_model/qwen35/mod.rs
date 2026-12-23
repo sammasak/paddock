@@ -809,12 +809,16 @@ fn w8_min_batch() -> usize {
 /// ab_gate winning at every tested span, with the default-span cells in
 /// noise. Default 128 (the lowest probed row count); `PADDOCK_AB_F32_MIN`
 /// overrides.
-/// Non-Q8 files ignore this (the ab plane is their only path).
+/// Non-Q8 files ignore this (the ab plane is their only path). Read once,
+/// on the first walk, after `apply_default_stack` elected it at load.
 fn ab_f32_min_rows() -> usize {
-    std::env::var("PADDOCK_AB_F32_MIN")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(128)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("PADDOCK_AB_F32_MIN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128)
+    })
 }
 
 /// Batch (tokens) from which the fp4 W4A8 grouped MoE is chosen over the Q8_0
