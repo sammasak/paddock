@@ -787,8 +787,9 @@ impl Qwen4ExpGpu {
     /// when `cached` (the wave path once `n * n_active` passes the slots) or
     /// zero-copy otherwise, the walk's own `kq_moe_routed` either way, `inv`
     /// as a prompt walk passes it (`DenseStage::inv`). Returns the
-    /// `[n, hidden]` output and the arm the launch elected. A test seam: the parity test feeds both paths
-    /// the same input, which no end-to-end walk can.
+    /// `[n, hidden]` output and the arm the launch elected. A test seam: the
+    /// parity test feeds both paths the same input, which no end-to-end walk
+    /// can.
     #[doc(hidden)]
     pub fn routed_experts_probe(
         &mut self,

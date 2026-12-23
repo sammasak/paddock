@@ -962,8 +962,7 @@ fn gguf_slot_cache_wave_block_matches_pair() {
 /// 256 and 255, where the class must not switch; and both sides of the slot
 /// count, where it does). Each side matches the uncached lane of its class
 /// within rel L2 < 1e-5 (only the order a row's experts are summed differs).
-/// The downs are k-quants, asserted: a flat-32 down takes the expert-major
-/// kernel on the uncached lane only. `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give
+/// The downs must be k-quants. `PADDOCK_Q38FN_NO_WAVE_MMA=1` must give
 /// the LIST class back - other bits than the grouped arm, the pair lane's
 /// result - and below the floor the waves are those bits already (a dev
 /// switch: not checked under `hardened`).
@@ -979,6 +978,7 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
     let Some(exec) = common::gpu_arc() else {
         return;
     };
+    let _lane = moe_lane();
     if !exec.has_moe_part_fold_wave() {
         common::missing("pack slot 1092 (moe_part_fold_wave) - rebuild packs/cuda");
         return;
@@ -999,7 +999,6 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
             );
         }
     }
-    let _lane = moe_lane();
     const SLOTS: usize = 8;
     let pin = SLOTS.to_string();
     let _env = EnvGuard::set(&[("PADDOCK_MOE_CACHE_SLOTS", &pin)]);
@@ -1025,6 +1024,12 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         let num: f64 = x.iter().zip(y).map(|(p, q)| ((p - q) as f64).powi(2)).sum();
         let den: f64 = y.iter().map(|p| (*p as f64).powi(2)).sum();
         (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    };
+    let live = |v: &[f32], at: &str, what: &str| {
+        assert!(
+            v.iter().all(|v| v.is_finite()) && v.iter().any(|v| *v != 0.0),
+            "{at}: the {what} gave no output"
+        );
     };
     let kill_switch = !cfg!(feature = "hardened");
     // the widest walk whose routed rows the 8 slots hold
@@ -1060,6 +1065,14 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
         let topw: Vec<f32> = (0..n * k)
             .map(|i| (1 + i % k) as f32 / (k * (k + 1) / 2) as f32)
             .collect();
+        let pair_lane = |m: &mut Qwen4ExpGpu, li: usize, at: &str| {
+            let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
+            let (pair, _) = m
+                .routed_experts_probe(li, &x, &idx, &topw, false, inv)
+                .expect("uncached pair lane");
+            live(&pair, at, "uncached pair lane");
+            pair
+        };
         // rows within the slots never reach the waves (`kq_moe_routed`)
         let past = n * k > SLOTS;
         let grouped_arm = past && (inv || n >= 256);
@@ -1100,18 +1113,9 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                         "{at}: {n_diff} outputs differ from the LIST waves"
                     );
                 }
-                let pair = {
-                    let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
-                    m.routed_experts_probe(li, &x, &idx, &topw, false, inv)
-                        .expect("uncached pair lane")
-                        .0
-                };
+                let pair = pair_lane(&mut m, li, &at);
                 let r = rel(&waves, &pair);
                 eprintln!("SLOT CACHE pair class, {at}: rel {r:.2e} vs the uncached pair lane");
-                assert!(
-                    pair.iter().all(|v| v.is_finite()) && pair.iter().any(|v| *v != 0.0),
-                    "{at}: the uncached pair lane gave no output"
-                );
                 assert!(
                     r < 1e-5,
                     "{at}: cached pair class vs the uncached pair lane rel {r:.2e}"
@@ -1123,25 +1127,13 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
                 .expect("uncached grouped lane");
             let r = rel(&waves, &grouped);
             eprintln!("SLOT CACHE grouped waves, {at}: rel {r:.2e}");
-            assert!(
-                grouped.iter().all(|v| v.is_finite()) && grouped.iter().any(|v| *v != 0.0),
-                "{at}: the uncached grouped lane gave no output"
-            );
+            live(&grouped, &at, "uncached grouped lane");
             if let Some(list) = &list {
                 assert!(
                     waves.iter().zip(list).any(|(a, b)| a != b),
                     "{at}: the grouped wave arm gave the LIST path's bits"
                 );
-                let pair = {
-                    let _grp = EnvGuard::set(&[("PADDOCK_Q38FN_MOE_GRP", "0")]);
-                    m.routed_experts_probe(li, &x, &idx, &topw, false, inv)
-                        .expect("uncached pair lane")
-                        .0
-                };
-                assert!(
-                    pair.iter().all(|v| v.is_finite()) && pair.iter().any(|v| *v != 0.0),
-                    "{at}: the uncached pair lane gave no output"
-                );
+                let pair = pair_lane(&mut m, li, &at);
                 let r = rel(list, &pair);
                 eprintln!("SLOT CACHE LIST waves, {at}: rel {r:.2e} vs the uncached pair lane");
                 assert!(
