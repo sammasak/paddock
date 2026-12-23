@@ -25,8 +25,10 @@
 //! the index plane stays on the card. Same block ids, same addressing, same
 //! kernels: QSA reads the top 2048 keys a layer, so a decode step moves
 //! ~22 MB over the bus whatever the context, and the context is bounded by
-//! RAM instead of VRAM. The plan then charges the card only the index rows
-//! and checks the K/V bytes against the RAM budget.
+//! RAM instead of VRAM. A prompt walk, whose rows re-read the same keys,
+//! attends to a card-side copy of one slot's pages instead
+//! (forward/kv_stage.rs). The plan then charges the card the index rows and
+//! that copy, and checks the K/V bytes against the RAM budget.
 
 use std::sync::Arc;
 
@@ -166,7 +168,9 @@ fn host_ram_check(pinned: u64, kv_bytes: u64, limit: Option<(u64, String)>) -> R
 /// budget is trimmed to it, down to full context and the live turns'
 /// checkpoints - below that it refuses, with the arithmetic, as it does when
 /// the pinned bytes pass the process's memory limit. `mtp_kv_bytes` is the
-/// MTP head's dense K/V the runner allocates on the card after the pool.
+/// MTP head's dense K/V the runner allocates on the card after the pool,
+/// `kv_stage_bytes` the card-side staging prompt walks read host K/V from
+/// (forward/kv_stage.rs), allocated beside the pool.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_pool(
     e: &GpuExecutor,
@@ -178,6 +182,7 @@ pub(super) fn plan_pool(
     ckpt: Option<(u64, u64)>,
     host_kv_budget: Option<u64>,
     mtp_kv_bytes: u64,
+    kv_stage_bytes: u64,
 ) -> Result<PoolPlan, GpuModelError> {
     let bps = blocks_per_slot(max_tokens);
     let (kv_block_bytes, payload, block_bytes) = block_costs(
@@ -194,6 +199,12 @@ pub(super) fn plan_pool(
     ];
     if mtp_kv_bytes > 0 {
         reserves.push(kv_plan::Reserve::new("the MTP head's K/V", mtp_kv_bytes));
+    }
+    if kv_stage_bytes > 0 {
+        reserves.push(kv_plan::Reserve::new(
+            "host K/V prefill staging",
+            kv_stage_bytes,
+        ));
     }
     let (mut ckpt_blocks, mut retention, mut ppc) = (0, 0, None);
     if let Some((cb, staging)) = ckpt {

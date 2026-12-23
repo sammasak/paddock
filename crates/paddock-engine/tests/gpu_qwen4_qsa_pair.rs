@@ -266,13 +266,9 @@ fn reference(f: &Fixture, slot: usize, p: usize) -> Vec<f64> {
     out
 }
 
-#[test]
-fn qsa_pairs_match_the_reference_and_their_rows() {
-    let Some(e) = common::gpu() else { return };
-    if !e.has_qsa_attn_pair() || !e.has_qsa_paged() || !e.has_qsa_attn_mma() {
-        common::missing("pack has no QSA row-pair attention (slot 1055; rebuild packs/cuda)");
-        return;
-    }
+/// The pool, tables and walk both gates read.
+#[allow(clippy::type_complexity)]
+fn fixture(e: &GpuExecutor) -> (Fixture, Walk, [(usize, std::ops::Range<usize>); 4]) {
     // slot 0: 64 rows from an even start; slot 1: 30 rows from an odd start
     // (ends even); slot 2: positions 0-20 (tails, then every block); slot 3:
     // one decode-like row
@@ -344,6 +340,17 @@ fn qsa_pairs_match_the_reference_and_their_rows() {
             .flat_map(|(s, r)| r.clone().map(move |p| (*s, p)))
             .collect(),
     };
+    (f, walk, runs)
+}
+
+#[test]
+fn qsa_pairs_match_the_reference_and_their_rows() {
+    let Some(e) = common::gpu() else { return };
+    if !e.has_qsa_attn_pair() || !e.has_qsa_paged() || !e.has_qsa_attn_mma() {
+        common::missing("pack has no QSA row-pair attention (slot 1055; rebuild packs/cuda)");
+        return;
+    }
+    let (f, walk, runs) = fixture(&e);
     let got = run(&e, &f, &walk, true);
     let per_row = run(&e, &f, &walk, false);
     let (mut worst, mut worst_mma) = (0f64, 0f64);
@@ -398,6 +405,106 @@ fn qsa_pairs_match_the_reference_and_their_rows() {
                 row.0,
                 row.1
             );
+        }
+    }
+}
+
+/// The per-row kernel + combine over the rows from an offset (the sm86
+/// fallback of a prompt walk crossing the QSA line, rows `[first, n)`):
+/// every row from the offset bit for bit the whole launch's, at either route
+/// and split count, and nothing written below it.
+fn run_rows(
+    e: &GpuExecutor,
+    f: &Fixture,
+    w: &Walk,
+    route: QsaRoute,
+    splits: usize,
+    row0: usize,
+) -> Vec<f32> {
+    let n = w.rows.len();
+    let mut sel = vec![0u32; n * K];
+    let mut cnt = vec![0u32; n];
+    let mut q = Vec::with_capacity(n * NH * HD);
+    for (r, &(s, p)) in w.rows.iter().enumerate() {
+        let (sl, qr) = row_inputs(f, s, p);
+        sel[r * K..r * K + sl.len()].copy_from_slice(&sl);
+        cnt[r] = sl.len() as u32;
+        q.extend(qr);
+    }
+    let d_q = e.to_device(&q).unwrap();
+    let d_pos = e
+        .to_device_u32(&w.rows.iter().map(|r| r.1 as u32).collect::<Vec<_>>())
+        .unwrap();
+    let d_sl = e
+        .to_device_u32(&w.rows.iter().map(|r| r.0 as u32).collect::<Vec<_>>())
+        .unwrap();
+    let d_sel = e.to_device_u32(&sel).unwrap();
+    let d_cnt = e.to_device_u32(&cnt).unwrap();
+    let mut d_out = e.to_device(&vec![f32::NAN; n * NH * HD]).unwrap();
+    let mut d_po = e.to_device(&vec![f32::NAN; n * NH * HD * splits]).unwrap();
+    let mut d_pml = e.to_device(&vec![f32::NAN; n * NH * 2 * splits]).unwrap();
+    let scale = 1.0 / (HD as f32).sqrt();
+    let span = (row0, n - row0);
+    e.q4x_qsa_attn_paged_at(
+        route,
+        &d_q,
+        &f.d_k,
+        &f.d_v,
+        &d_pos,
+        &d_sl,
+        &f.d_bt,
+        f.lay.bps,
+        &d_sel,
+        &d_cnt,
+        &mut d_po,
+        &mut d_pml,
+        span,
+        NH,
+        NKV,
+        HD,
+        K,
+        CR,
+        splits,
+        scale,
+        KvDtype::Fp8E4m3,
+    )
+    .unwrap();
+    e.q4x_qsa_combine_at(&d_po, &d_pml, &mut d_out, span, NH, NKV, HD, splits)
+        .unwrap();
+    e.to_host(&d_out).unwrap()
+}
+
+#[test]
+fn qsa_per_row_rows_from_an_offset_match_the_whole_launch() {
+    let Some(e) = common::gpu() else { return };
+    if !e.has_qsa_paged() || !e.has_qsa_attn_mma() {
+        common::missing("pack has no paged QSA attention (slots 695-696; rebuild packs/cuda)");
+        return;
+    }
+    let (f, walk, _) = fixture(&e);
+    let n = walk.rows.len();
+    let row = NH * HD;
+    for route in [QsaRoute::Mma, QsaRoute::Simt] {
+        for splits in [1usize, 3] {
+            let whole = run_rows(&e, &f, &walk, route, splits, 0);
+            assert!(
+                whole.iter().all(|v| v.is_finite()),
+                "{route:?}: unwritten rows"
+            );
+            for row0 in [1usize, 37, n - 1] {
+                let part = run_rows(&e, &f, &walk, route, splits, row0);
+                assert!(
+                    part[..row0 * row].iter().all(|v| v.is_nan()),
+                    "{route:?} x{splits} from {row0}: wrote a row below the offset"
+                );
+                assert!(
+                    part[row0 * row..]
+                        .iter()
+                        .zip(&whole[row0 * row..])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{route:?} x{splits} from {row0}: a row moved"
+                );
+            }
         }
     }
 }

@@ -39,6 +39,10 @@ pub(super) fn attn_pass(
     // product is the cache (the same kernels in the same order up to the
     // appends, so the cached bytes are the full pass's)
     kv_only: bool,
+    // the walk's card-side K/V staging and this layer's index: a prompt walk
+    // over host K/V attends to this layer's copy (kv_stage.rs); None reads
+    // `kc` / `vc` where they live
+    kv_stage: Option<(&mut super::kv_stage::KvStage, usize)>,
 ) -> Result<(), GpuModelError> {
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let (kv_dim, q_dim) = (nkv * hd, nh * hd);
@@ -247,7 +251,23 @@ pub(super) fn attn_pass(
     if kv_only {
         return Ok(());
     }
+    // from here on K/V is only read: from the staged copy - the appends above
+    // in it - through its table, or from the pool through the pool's
+    let staged = match kv_stage {
+        Some((st, li)) => st.layer(e, li)?,
+        None => None,
+    };
+    let (kc, vc, kv_tab) = match staged {
+        Some(planes) => {
+            pm_lap(e, "attn-kv-stage");
+            planes
+        }
+        None => (&*kc, &*vc, tab),
+    };
     let scale = 1.0 / (hd as f32).sqrt();
+    // the rows below the QSA line skip QSA only where the dense kernel then
+    // covers them: else they would keep whatever d_attn held
+    let below = stage.inv && !kv4 && dense_below_ok(e, hd);
     let sparse = match idx {
         Some((cache, ring)) => {
             qsa_index(e, c, w, sc, stage, cache, ring, tab, bps, n)?;
@@ -262,6 +282,7 @@ pub(super) fn attn_pass(
                     vc,
                     max_ctx,
                     tab,
+                    kv_tab,
                     bps,
                     n,
                     scale,
@@ -272,9 +293,12 @@ pub(super) fn attn_pass(
                     // the even position before the line, since the pair
                     // kernel pairs (even, even + 1) by position and the first
                     // deep row's partner sits just below it (a runs walk
-                    // keeps every row, so the pair forms there too)
+                    // keeps every row, so the pair forms there too). Without
+                    // that dense route every row stays on the pair route.
                     (stage.inv && !kv4).then(|| match phase {
-                        Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
+                        Phase::Prefill if below => {
+                            (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n)
+                        }
                         _ => 0,
                     }),
                 )?;
@@ -284,8 +308,8 @@ pub(super) fn attn_pass(
         }
         None => false,
     };
-    if sparse && stage.inv && !kv4 {
-        dense_below_qsa(e, c, sc, kc, vc, tab, bps, n, phase, runs, row0, scale)?;
+    if sparse && below {
+        dense_below_qsa(e, c, sc, kc, vc, kv_tab, bps, n, phase, runs, row0, scale)?;
     }
     if kv4 && !sparse {
         return Err(GpuModelError::Unsupported(
@@ -308,7 +332,7 @@ pub(super) fn attn_pass(
             kc,
             vc,
             max_ctx,
-            tab,
+            kv_tab,
             bps,
             n,
             Phase::DecodeBatch,
@@ -329,7 +353,7 @@ pub(super) fn attn_pass(
             kc,
             vc,
             max_ctx,
-            tab,
+            kv_tab,
             bps,
             lead,
             Phase::DecodeBatch,
@@ -337,10 +361,14 @@ pub(super) fn attn_pass(
             scale,
         )?;
         if !runs.is_empty() {
-            attn_core(e, c, sc, kc, vc, max_ctx, tab, bps, n, phase, runs, scale)?;
+            attn_core(
+                e, c, sc, kc, vc, max_ctx, kv_tab, bps, n, phase, runs, scale,
+            )?;
         }
     } else {
-        attn_core(e, c, sc, kc, vc, max_ctx, tab, bps, n, phase, runs, scale)?;
+        attn_core(
+            e, c, sc, kc, vc, max_ctx, kv_tab, bps, n, phase, runs, scale,
+        )?;
     }
     pm_lap(e, "attn-core");
     // the gate lands as the o projection's rows (bi_q.rs): the multiply was a
@@ -357,7 +385,7 @@ pub(super) fn attn_pass(
 /// runs, each prompt's shallow rows one launch. Below the line QSA selects
 /// every block, so this is the same attention; what it fixes is which
 /// kernel's association a row gets, which otherwise followed the deepest
-/// row beside it. Only where the dense route is the f16 prefill kernel.
+/// row beside it. Only where [`dense_below_ok`].
 #[allow(clippy::too_many_arguments)]
 fn dense_below_qsa(
     e: &GpuExecutor,
@@ -374,13 +402,6 @@ fn dense_below_qsa(
     scale: f32,
 ) -> Result<(), GpuModelError> {
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
-    if !(hd == 256
-        && e.pack_version() >= [0, 25, 0]
-        && super::super::attn_pf16_enabled()
-        && e.has_attn_prefill_f16_paged())
-    {
-        return Ok(());
-    }
     // rows [off, off + k) of the walk see at most QSA_DENSE_EXACT tokens
     let below = |row0: usize, len: usize| len.min(QSA_DENSE_EXACT.saturating_sub(row0));
     let spans: Vec<(usize, usize)> = match phase {
@@ -411,6 +432,16 @@ fn dense_below_qsa(
         )?;
     }
     Ok(())
+}
+
+/// The dense route [`dense_below_qsa`] re-attends the rows below the QSA
+/// line on: the f16 prefill kernel, where the pack has it and it is not
+/// pinned off (`PADDOCK_Q38FN_ATTN_PF16=0`).
+fn dense_below_ok(e: &GpuExecutor, hd: usize) -> bool {
+    hd == 256
+        && e.pack_version() >= [0, 25, 0]
+        && super::super::attn_pf16_enabled()
+        && e.has_attn_prefill_f16_paged()
 }
 
 /// The attention core of `attn_pass`: rows [0, n) against the carried KV,
