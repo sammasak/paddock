@@ -112,11 +112,14 @@ pub(super) fn kq_moe_routed(
     cache: Option<&ExpertCache>,
     sc: &mut Scratch,
     n: usize,
-    // a batch-invariant prompt walk (`DenseStage::inv`): the 16-row group at
-    // every width, so the register-tiled pair (or the tensor-core pair on a
-    // non-i-quant seat) serves every row - one association whatever walks
-    // beside it, where the group size by fill switched classes mid-band;
-    // the cached lane (rows <= slots) keeps the pair kernels
+    // a prompt walk (`DenseStage::inv`): the 16-row group at every width, so
+    // the register-tiled pair (or the tensor-core pair on a non-i-quant seat)
+    // serves every row - one kernel class whatever walks beside it, where the
+    // group size by fill switched classes mid-band; the cached lane
+    // (rows <= slots) keeps the pair kernels. Class, not bits: on the
+    // expert-cache waves a token's k pairs are summed in wave order, and an
+    // expert's wave is its rank among every expert the launch touches, so
+    // the same rows alone or packed can differ in the last bits
     inv: bool,
 ) -> Result<(), GpuModelError> {
     let (h, k, ff) = (c.hidden, c.n_active, c.moe_ff);
@@ -612,7 +615,10 @@ fn kq_moe_grouped(
 /// are summed in wave order instead of pair order, the same f32
 /// reassociation class the sorted MoE path carries; every (token, column)
 /// has one writer per wave and the waves run in sequence, so the result is
-/// deterministic. Waves are a fixed count so the launch sequence is
+/// deterministic for a given launch. It is not batch-invariant: an expert's
+/// wave is its rank among the experts the whole launch touches
+/// (`pd_moe_wave_plan_kernel`), so other prompts in the batch move a
+/// token's pairs between waves and change their summation order. Waves are a fixed count so the launch sequence is
 /// capture-stable; an empty wave resolves nothing, its lists are empty and
 /// its LIST launches return at the count. From `WAVE_GRP_MIN_ROWS`
 /// tokens, and on every prompt walk (`inv`), a wave runs its grouped arms
