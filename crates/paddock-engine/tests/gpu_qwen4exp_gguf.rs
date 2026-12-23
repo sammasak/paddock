@@ -21,7 +21,6 @@ mod common;
 /// ones that only launch the pack too: libtest runs the tests on parallel
 /// threads, and the engine and the pack read the environment at load and per
 /// launch while another test may be setting it.
-#[must_use]
 fn moe_lane() -> std::sync::MutexGuard<'static, ()> {
     static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let lock = ENV.lock().unwrap_or_else(|e| e.into_inner());

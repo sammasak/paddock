@@ -7,12 +7,15 @@
 //! the QSA line (its first rows re-attend on the dense kernel), one past it.
 //! A packed wave (`PrefillRuns`) does not stage, and a load with
 //! `PADDOCK_Q4X_NO_KV_STAGE=1` has no staging and gives the RAM walk's bits.
+//! A resumed prompt (the prefix cache's reuse) stages its tail walk over the
+//! reused pages and gives the RAM resume's bits.
 //! Own binary: host K/V is a load-time switch (`PADDOCK_KV_TIER_RAM_GB`).
 //! Heavy: `QWEN38FN_GGUF=<first shard>`; `QWEN38FN_MOE_DEVICE=1` on a
 //! unified-memory box.
 
 mod common;
 
+use paddock_engine::generator::Generator;
 use paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu;
 use paddock_models::mapped::MappedGguf;
 use paddock_models::qwen4exp::Qwen4ExpBlock;
@@ -23,6 +26,9 @@ fn argmax(v: &[f32]) -> usize {
         .enumerate()
         .fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b })
 }
+
+/// The two tests load the model and set load-time variables: one at a time.
+static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn same_bits(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
@@ -44,6 +50,7 @@ fn gguf_staged_host_kv_walks_match_the_ram_walks_bit_for_bit() {
     if !common::heavy() {
         return;
     }
+    let _one = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = common::model("QWEN38FN_GGUF", &[]) else {
         common::missing("QWEN38FN_GGUF");
         return;
@@ -199,4 +206,123 @@ fn gguf_staged_host_kv_walks_match_the_ram_walks_bit_for_bit() {
              walk in slot 0 differ"
         );
     }
+}
+
+#[test]
+fn gguf_staged_walk_after_a_resume_matches_the_ram_resume() {
+    if !common::heavy() {
+        return;
+    }
+    let _one = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = common::model("QWEN38FN_GGUF", &[]) else {
+        common::missing("QWEN38FN_GGUF");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    if std::env::var_os("QWEN38FN_MOE_DEVICE").is_none() {
+        unsafe { std::env::set_var("PADDOCK_MOE_HOST", "1") };
+    }
+    // SAFETY: before the loads, under `HEAVY`; the prefix cache stays on
+    unsafe {
+        if std::env::var_os("PADDOCK_KV_TIER_RAM_GB").is_none() {
+            std::env::set_var("PADDOCK_KV_TIER_RAM_GB", "1");
+        }
+    }
+    let map = MappedGguf::open(&path).expect("open gguf");
+    let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
+    drop(map);
+    let base = tok
+        .encode(
+            "The tide tables list every port's high and low water, the moon's phase, \
+             the pilot on call and the hour the harbour gates close for the night. ",
+        )
+        .expect("enc");
+    let p: Vec<u32> = base.iter().copied().cycle().take(5000).collect();
+    let msg = tok
+        .encode("Now name the port whose gates close first and the hour they close.")
+        .expect("enc");
+
+    // one conversation on a fresh load: the prompt and a 40-token greedy
+    // reply in slot 0 (its decode closes pages, so the reply checkpoint
+    // rolls), then prompt + reply + message in slot 0, resumed from the
+    // cache. Returns (resume point, (layers its tail walk staged, attention
+    // layers), its logits).
+    let mut budget = None;
+    let mut turn2 = |stage: bool| -> Option<(usize, (u64, u64), Vec<f32>)> {
+        let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, 2).expect("load gguf");
+        if !m.kv_pool_shape().host_kv {
+            common::missing("K/V did not load into host RAM ([kv_offload])");
+            return None;
+        }
+        if !m.set_kv_stage(stage) {
+            common::missing("no K/V staging on this load");
+            return None;
+        }
+        let free = exec.vram_headroom().unwrap_or(0).saturating_sub(512 << 20);
+        // both loads on the first one's budget: the same waves and slots
+        let b = *budget.get_or_insert(free);
+        if free < b {
+            common::missing("the second load has less headroom than the first");
+            return None;
+        }
+        m.enable_moe_cache(b).expect("cache");
+        m.cap_walk_rows(2048).expect("cap");
+        let l = m.prefill_slot(0, &p).expect("prefill");
+        let mut reply = vec![argmax(&l) as u32];
+        for _ in 1..40 {
+            let d = m
+                .decode_step_batch(&[(0, *reply.last().expect("a token"))])
+                .expect("decode");
+            reply.push(argmax(&d[0]) as u32);
+        }
+        let mut next = p.clone();
+        next.extend(&reply);
+        next.extend(&msg);
+        m.take_prefill_reused(0);
+        let s0 = m.kv_stage_layers();
+        let l2 = m.prefill_slot(0, &next).expect("prefill turn 2");
+        let n_attn = m
+            .config()
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Qwen4ExpBlock::Attention))
+            .count() as u64;
+        Some((
+            m.take_prefill_reused(0),
+            (m.kv_stage_layers() - s0, n_attn),
+            l2,
+        ))
+    };
+    let Some((at_staged, (staged, n_attn), l_staged)) = turn2(true) else {
+        return;
+    };
+    let Some((at_ram, (ram, _), l_ram)) = turn2(false) else {
+        return;
+    };
+    eprintln!(
+        "KV STAGE RESUME: staged resume at {at_staged} ({staged} layers staged), RAM \
+         resume at {at_ram} ({ram}); logits bit-equal {}",
+        same_bits(&l_staged, &l_ram)
+    );
+    assert!(
+        at_staged > p.len(),
+        "the resume did not reach into the reply ({at_staged})"
+    );
+    assert_eq!(at_ram, at_staged, "the two resume points differ");
+    // the tail is one walk (under 2048 rows) over the reused pages
+    assert_eq!(
+        staged, n_attn,
+        "the resumed tail walk did not stage every layer"
+    );
+    assert_eq!(ram, 0, "the RAM resume staged");
+    assert!(
+        l_staged.iter().all(|v| v.is_finite()),
+        "staged resume logits not finite"
+    );
+    assert!(
+        same_bits(&l_staged, &l_ram),
+        "the staged walk after a resume differs from the RAM resume"
+    );
 }
