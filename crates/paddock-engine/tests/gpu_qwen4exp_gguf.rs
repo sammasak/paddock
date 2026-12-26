@@ -979,7 +979,7 @@ fn gguf_slot_cache_wave_grouped_matches_uncached_grouped() {
     };
     let _lane = moe_lane();
     if !exec.has_moe_part_fold_wave() {
-        common::missing("pack slot 1092 (moe_part_fold_wave) - rebuild packs/cuda");
+        common::missing("pack slot 1123 (moe_part_fold_wave) - rebuild packs/cuda");
         return;
     }
     let layers = [0usize, 8, 32];

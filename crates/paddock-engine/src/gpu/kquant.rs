@@ -1935,12 +1935,12 @@ impl GpuExecutor {
         })
     }
 
-    /// True when the pack carries [`Self::moe_part_fold_wave`] (slot 1092).
+    /// True when the pack carries [`Self::moe_part_fold_wave`] (slot 1123).
     pub fn has_moe_part_fold_wave(&self) -> bool {
         self.kernels.moe_part_fold_wave.is_some()
     }
 
-    /// [`Self::moe_part_fold_at`] for one expert-cache wave (slot 1092; the
+    /// [`Self::moe_part_fold_at`] for one expert-cache wave (slot 1123; the
     /// contract is the kernel's, `pd_moe_part_fold_wave` in moe/kquant.cuh).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_part_fold_wave(
@@ -1990,7 +1990,7 @@ impl GpuExecutor {
         let (rp, _g3) = rows.device_ptr(&self.stream);
         let (np, _g4) = n_rows.device_ptr(&self.stream);
         let (op, _g5) = out.device_ptr_mut(&self.stream);
-        // SAFETY: pack ABI v1 contract (slot 1092); the kernel clamps the row
+        // SAFETY: pack ABI v1 contract (slot 1123); the kernel clamps the row
         // count and every token id to `batch`, so its reads and writes stay
         // inside the lengths checked above, and the launcher refuses
         // o0 + ocols > embd
